@@ -86,6 +86,7 @@ class KVCacheHandle(LayerCacheHandle):
         super().__init__()
         self._cache = cache
         self._span = span
+
         # Read by layers that share this cache.
         self._fetched: tuple[mx.array, mx.array] | None = None
 
@@ -128,6 +129,7 @@ def _resized(stored: mx.array, capacity: int, num_slots: int) -> mx.array:
     kept = stored[:capacity, :, :num_slots]
     kept_sequences = kept.shape[0]
     kept_slots = kept.shape[2]
+
     padding = [
         (0, capacity - kept_sequences),
         (0, 0),
@@ -154,17 +156,19 @@ class KVCache(LayerCache):
         super().__init__()
         self._window = window
         self._max_rollback = max_rollback
+
         self._ring_size: int | None = None
         length = 0
         if window is not None:
             self._ring_size = window + max_rollback
             length = self._ring_size
+
         if value_dim is None:
             value_dim = key_dim
         self._num_heads = num_heads
         self._key_dim = key_dim
         self._value_dim = value_dim
-        self._dtype = dtype
+
         self.keys = mx.zeros((0, num_heads, length, key_dim), dtype)
         self.values = mx.zeros((0, num_heads, length, value_dim), dtype)
 
@@ -183,18 +187,20 @@ class KVCache(LayerCache):
                 f"Cannot copy a ring of {source._ring_size} slots into one of "
                 f"{self._ring_size}."
             )
+
         source_slots = source.keys.shape[2]
         num_slots = self.keys.shape[2]
         if source_slots > num_slots:
             capacity = self.keys.shape[0]
             self._resize(capacity, source_slots)
+
         for name, stored, given, dim in (
             ("keys", self.keys, source.keys, self._key_dim),
             ("values", self.values, source.values, self._value_dim),
         ):
             part = given[source_sequence : source_sequence + 1]
             shape = (1, self._num_heads, source_slots, dim)
-            _check_array(name, part, shape=shape, dtype=self._dtype)
+            _check_array(name, part, shape=shape, dtype=self.keys.dtype)
             stored[sequence : sequence + 1, :, :source_slots] = part
 
     def begin(self, span: TokenSpan) -> KVCacheHandle:
@@ -210,7 +216,8 @@ class KVCache(LayerCache):
             ("values", values, self._value_dim),
         ):
             shape = (num_sequences, self._num_heads, span.num_tokens, dim)
-            _check_array(name, given, shape=shape, dtype=self._dtype)
+            _check_array(name, given, shape=shape, dtype=self.keys.dtype)
+
         if not self._is_ordered(span):
             self._store(span, keys, values)
             size = self._size(span)
@@ -218,6 +225,7 @@ class KVCache(LayerCache):
                 self.keys[:num_sequences, :, :size],
                 self.values[:num_sequences, :, :size],
             )
+
         # Read before storing, which overwrites part of it.
         old_keys, old_values = self._history(span)
         self._store(span, keys, values)
@@ -240,8 +248,10 @@ class KVCache(LayerCache):
             raise ValueError(
                 f"The model's window is {window_size}, the cache's {self._window}."
             )
+
         if self._is_ordered(span):
             return self._ordered_mask(span, N, return_array=return_array)
+
         end = max(span.starts) + N
         wrapped = self._ring_size is not None and end > self._ring_size
         if len(set(span.starts)) == 1 and not wrapped:
@@ -250,6 +260,7 @@ class KVCache(LayerCache):
                     return None
                 if not return_array:
                     return "causal"
+
         queries = span.offset[:, None, None] + mx.arange(N)[:, None]
         if wrapped:
             # Each slot's latest position up to the last query; negative if unwritten.
@@ -258,6 +269,7 @@ class KVCache(LayerCache):
             positions = slots + self._ring_size * ((last - slots) // self._ring_size)
         else:
             positions = mx.arange(end)
+
         mask = (positions <= queries) & (positions >= 0)
         if self._window is not None:
             mask = mask & (positions > queries - self._window)
@@ -270,7 +282,7 @@ class KVCache(LayerCache):
             return True
         return all(
             new_length >= most - self._max_rollback
-            for new_length, most in zip(new_lengths, longest)
+            for new_length, most in zip(new_lengths, longest, strict=True)
         )
 
     def keep_sequences(self, sequences: list[int]) -> None:
@@ -284,6 +296,7 @@ class KVCache(LayerCache):
             mx.eval(keys, values)
             self.keys[mx.array(targets)] = keys
             self.values[mx.array(targets)] = values
+
         capacity = self.keys.shape[0]
         if 2 * len(sequences) < capacity:
             num_slots = self.keys.shape[2]
@@ -311,6 +324,7 @@ class KVCache(LayerCache):
             keys = keys[:, :, -self._ring_size :]
             values = values[:, :, -self._ring_size :]
             starts = [start + span.num_tokens - self._ring_size for start in starts]
+
         self.keys = self._write_into(self.keys, starts, keys)
         self.values = self._write_into(self.values, starts, values)
 
@@ -332,21 +346,25 @@ class KVCache(LayerCache):
             slots = list(starts)
         else:
             slots = [start % self._ring_size for start in starts]
+
         if len(set(slots)) == 1:
             # One run of slots, or two if it wraps around the ring.
             slot = slots[0]
             first = num_tokens
             if self._ring_size is not None:
                 first = min(num_tokens, self._ring_size - slot)
+
             stored[:num_sequences, :, slot : slot + first] = new[:, :, :first]
             if first < num_tokens:
                 stored[:num_sequences, :, : num_tokens - first] = new[:, :, first:]
             return stored
+
         # The sequences start at different slots: one scatter over the whole
         # buffer, with zeros at slot 0 of the spare entries.
         indices = mx.array(starts)[:, None] + mx.arange(num_tokens)
         if self._ring_size is not None:
             indices = indices % self._ring_size
+
         capacity = stored.shape[0]
         spare = capacity - num_sequences
         indices = mx.pad(indices, [(0, spare), (0, 0)])[:, None, :, None]
@@ -366,6 +384,7 @@ class KVCache(LayerCache):
         # Negative for sequences with a shorter history; the mask hides them.
         positions = span.offset[:, None] - length + mx.arange(length)
         slots = (positions % self._ring_size)[:, None, :, None]
+
         num_sequences = len(span.starts)
         return (
             mx.take_along_axis(self.keys[:num_sequences], slots, axis=2),
@@ -379,6 +398,7 @@ class KVCache(LayerCache):
         length = self._history_length(span)
         if length == 0 and N <= self._window and not return_array:
             return "causal"
+
         queries = span.offset[:, None, None] + mx.arange(N)[:, None]
         keys = span.offset[:, None, None] - length + mx.arange(length + N)
         mask = (keys >= 0) & (keys <= queries) & (keys > queries - self._window)
@@ -414,29 +434,26 @@ class StateCache(LayerCache):
     def __init__(self, shapes: Sequence[tuple[int, ...]], dtypes: Sequence[mx.Dtype]):
         super().__init__()
         self._shapes = [tuple(shape) for shape in shapes]
-        self._dtypes = list(dtypes)
         self.states = [
             mx.zeros((0, *shape), dtype)
-            for shape, dtype in zip(self._shapes, self._dtypes)
+            for shape, dtype in zip(self._shapes, dtypes, strict=True)
         ]
 
     def add_sequence(self, sequence: int) -> None:
         self.states = [
-            mx.concatenate([state, mx.zeros((1, *shape), dtype)])
-            for state, shape, dtype in zip(self.states, self._shapes, self._dtypes)
+            mx.concatenate([state, mx.zeros((1, *shape), state.dtype)])
+            for state, shape in zip(self.states, self._shapes, strict=True)
         ]
 
     def copy_sequence(
         self, sequence: int, *, source: "StateCache", source_sequence: int
     ) -> None:
-        if len(source.states) != len(self.states):
-            raise ValueError(
-                f"Cannot copy {len(source.states)} states into {len(self.states)}."
-            )
-        for index, (state, source_state) in enumerate(zip(self.states, source.states)):
+        for index, (state, source_state) in enumerate(
+            zip(self.states, source.states, strict=True)
+        ):
             part = source_state[source_sequence : source_sequence + 1]
             shape = (1, *self._shapes[index])
-            _check_array(f"state {index}", part, shape=shape, dtype=self._dtypes[index])
+            _check_array(f"state {index}", part, shape=shape, dtype=state.dtype)
             state[sequence : sequence + 1] = part
 
     def begin(self, span: TokenSpan) -> StateCacheHandle:
@@ -450,6 +467,7 @@ class StateCache(LayerCache):
         _check_array(
             f"state {index}", value, shape=tuple(state.shape), dtype=state.dtype
         )
+
         self.states[index] = value
 
     def can_rollback(

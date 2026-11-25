@@ -1,5 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
+import copy
 import unittest
 
 import mlx.core as mx
@@ -11,6 +12,7 @@ from mlx_lm.cache import (
     LayerCacheHandle,
     ModelCache,
     StateCache,
+    StateCacheHandle,
 )
 from mlx_lm.models import gemma3n, llama, qwen3_next
 from mlx_lm.models.cache import make_prompt_cache
@@ -139,7 +141,8 @@ class Sequences:
         self.model = model
         self.make_layers = make_layers
         self.chunk = chunk
-        self.cache = ModelCache(make_layers())
+        self.layers = make_layers()
+        self.cache = ModelCache(self.layers)
         self.history = []
 
     def alone(self, history, new):
@@ -186,11 +189,9 @@ def tokens(*shape):
 
 
 def write_zeros(cache, num_tokens):
-    handles = cache.begin(num_tokens)
-    for layer, handle in zip(cache.layers, handles):
-        shape = (cache.num_sequences, layer.num_heads, num_tokens, layer.key_dim)
-        zeros = mx.zeros(shape)
-        handle.update_and_fetch(zeros, zeros)
+    """A forward over a cache of one ``KVCache(1, 4, mx.float32)``."""
+    zeros = mx.zeros((cache.num_sequences, 1, num_tokens, 4))
+    cache.begin(num_tokens)[0].update_and_fetch(zeros, zeros)
 
 
 class CountCache(StateCache):
@@ -228,16 +229,19 @@ class TestCache(unittest.TestCase):
     def test_default_layer_caches(self):
         layers = self.llama.layer_caches(max_rollback=2)
         self.assertEqual([type(c) for c in layers], [KVCache] * 4)
-        self.assertEqual([c.window for c in layers], [None, 4, 4, None])
-        self.assertEqual([c.ring_size for c in layers], [None, 6, 6, None])
-        keys = layers[1].keys
-        self.assertEqual((keys.shape, keys.dtype), ((0, 2, 6, 16), mx.float32))
+        # The sliding layers get rings of window + max_rollback slots.
+        shapes = [c.keys.shape for c in layers]
+        self.assertEqual(
+            shapes, [(0, 2, 0, 16), (0, 2, 6, 16), (0, 2, 6, 16), (0, 2, 0, 16)]
+        )
+        self.assertEqual(layers[1].keys.dtype, mx.float32)
 
     def test_state_arrays(self):
-        cache = ModelCache(qwen3_next_layers(self.qwen3_next))
-        self.assertEqual([type(c) for c in cache.layers], [StateCache] * 3 + [KVCache])
+        layers = qwen3_next_layers(self.qwen3_next)
+        self.assertEqual([type(c) for c in layers], [StateCache] * 3 + [KVCache])
+        cache = ModelCache(layers)
         cache.add_sequence()
-        conv, state = cache.layers[0].states
+        conv, state = layers[0].states
         self.assertEqual((conv.shape, state.shape), ((1, 2, 96), (1, 2, 16, 16)))
         self.assertFalse(mx.any(state).item())
 
@@ -281,8 +285,8 @@ class TestCache(unittest.TestCase):
         for _ in range(3):
             sequences.decode(tokens(3, 6))
             sequences.decode(tokens(3, 1))
-        ring_size = sequences.cache.layers[1].ring_size
-        self.assertGreater(min(sequences.cache.lengths), ring_size)  # wrapped
+        # The rings of 4 + 1 slots wrapped.
+        self.assertGreater(min(sequences.cache.lengths), 5)
 
     def test_rollback_limits(self):
         cache = ModelCache(self.llama.layer_caches(max_rollback=2))
@@ -346,13 +350,17 @@ class TestCache(unittest.TestCase):
         cache = ModelCache([(attention, state)])
         for _ in range(3):
             cache.add_sequence()
+
         handles = cache.begin(2)
         attention_handle, state_handle = handles[0]
-        self.assertIs(attention_handle.cache, attention)
+        self.assertIsInstance(attention_handle, KVCacheHandle)
+        self.assertIsInstance(state_handle, StateCacheHandle)
         for handle in handles[0]:
             self.assertIsInstance(handle, LayerCacheHandle)
+
         attention_handle.update_and_fetch(mx.ones((3, 1, 2, 8)), mx.ones((3, 1, 2, 8)))
         state_handle[0] = mx.arange(3, dtype=mx.float32)[:, None] * mx.ones((3, 4))
+
         self.assertEqual(cache.remove_sequences([0]), [2, 1])
         self.assertTrue(mx.array_equal(state.states[0][0], 2 * mx.ones(4)))
         self.assertEqual(cache.lengths, [2, 2])
@@ -362,6 +370,7 @@ class TestCache(unittest.TestCase):
         cache = ModelCache([KVCache(2, 8, mx.float32), state])
         cache.add_sequence()
         handles = cache.begin(1)
+
         good = mx.zeros((1, 2, 1, 8))
         bad_keys = (
             mx.zeros((1, 3, 1, 8)),
@@ -371,9 +380,11 @@ class TestCache(unittest.TestCase):
         for keys in bad_keys:
             with self.assertRaises(ValueError):
                 handles[0].update_and_fetch(keys, good)
+
         for wrong in (mx.zeros((1, 2, 2, 8)), mx.zeros((2, 2, 1, 8))):
             with self.assertRaises(ValueError):
                 handles[0].update_and_fetch(wrong, wrong)  # 1 token, 1 sequence
+
         with self.assertRaises(ValueError):
             # The recurrent state is 2 x 16 x 16.
             handles[1][1] = mx.zeros((1, 2, 16, 8))
@@ -384,11 +395,13 @@ class TestCache(unittest.TestCase):
         for _ in range(3):
             cache.add_sequence()
         cache.begin(2)
+
         other = ModelCache([CountCache(), KVCache(1, 4, mx.float32)])
         other.add_sequence()
         other.begin(5)
         cache.add_sequence_from(other, 0)
         self.assertEqual(counts.states[0].tolist(), [2, 2, 2, 5])
+
         self.assertEqual(cache.remove_sequences([0]), [3, 1, 2])
         self.assertEqual(counts.states[0].tolist(), [5, 2, 2])
         with self.assertRaises(ValueError):
@@ -406,10 +419,12 @@ class TestCache(unittest.TestCase):
         cache = ModelCache(self.llama.layer_caches())
         with self.assertRaises(ValueError):
             cache.begin(1)  # no sequences
+
         cache.add_sequence()
         cache.add_sequence()
         with self.assertRaises(ValueError):
             cache.begin(0)
+
         handles = cache.begin(2)
         self.assertIsInstance(handles[0], KVCacheHandle)
         with self.assertRaises(ValueError):
@@ -418,16 +433,19 @@ class TestCache(unittest.TestCase):
             handles[1].make_mask(2, window_size=8)  # the model and cache disagree
         with self.assertRaises(ValueError):
             handles[0].keys_and_values()  # nothing written yet
+
         with self.assertRaises(ValueError):
             cache.rollback([1])  # one count per sequence
         for sequences in ([-1], [2]):
             with self.assertRaises(ValueError):
                 cache.remove_sequences(sequences)
+
         self.assertEqual(cache.lengths, [2, 2])
 
     def test_copy_refusals(self):
         cache = ModelCache([KVCache(1, 4, mx.float32, window=4)])
         cache.add_sequence()
+
         others = (
             ModelCache([StateCache([(4,)], [mx.float32])]),  # another kind
             ModelCache([KVCache(1, 4, mx.float32, window=4, max_rollback=2)]),
@@ -436,20 +454,32 @@ class TestCache(unittest.TestCase):
         )
         for other in others:
             other.add_sequence()
-        for other, sequence in zip(others, (0, 0, 0, 1)):
+
+        for other, sequence in zip(others, (0, 0, 0, 1), strict=True):
             with self.assertRaises(ValueError):
                 cache.add_sequence_from(other, sequence)
         self.assertEqual(cache.num_sequences, 1)  # the refused copies changed nothing
+
+    def test_deep_copy(self):
+        cache = ModelCache(qwen3_next_layers(self.qwen3_next))
+        cache.add_sequence()
+        self.qwen3_next(mx.array(tokens(1, 3)), cache=cache.begin(3))
+
+        clone = copy.deepcopy(cache)
+        self.qwen3_next(mx.array(tokens(1, 1)), cache=clone.begin(1))
+        self.assertEqual((cache.lengths, clone.lengths), ([3], [4]))
 
     def test_storage_grows_and_shrinks(self):
         layer = KVCache(1, 4, mx.float32)
         cache = ModelCache([layer])
         for _ in range(8):
             cache.add_sequence()
+
         # Room for a quarter more sequences, then slots in chunks of 256.
         self.assertEqual(layer.keys.shape, (10, 1, 0, 4))
         write_zeros(cache, 1000)
         self.assertEqual(layer.keys.shape, (10, 1, 1024, 4))
+
         # Both shrink once less than half is in use.
         cache.remove_sequences(list(range(1, 8)))
         self.assertEqual(layer.keys.shape, (1, 1, 1024, 4))
@@ -461,10 +491,12 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(self, self.llama, self.llama.layer_caches, chunk=128)
         for n in (600, 5, 7):
             sequences.add(tokens(n))
+
         sequences.decode(tokens(3, 1))
         sequences.remove([0])
         sequences.decode(tokens(2, 1))  # the slots shrink from 768 to 256
-        num_slots = sequences.cache.layers[0].keys.shape[2]
+
+        num_slots = sequences.layers[0].keys.shape[2]
         self.assertEqual(num_slots, 256)
 
 
