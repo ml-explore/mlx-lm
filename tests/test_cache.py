@@ -6,7 +6,7 @@ import mlx.core as mx
 
 from mlx_lm.cache import (
     KVCache,
-    KVHandle,
+    KVCacheHandle,
     LayerCache,
     ModelCache,
     StateCache,
@@ -66,8 +66,7 @@ def tiny_qwen3_next():
 
 
 def qwen3_next_layers(model, max_rollback=0):
-    # Until Qwen3-Next defines its own: a GDN layer keeps its conv window and
-    # its recurrent state, an attention layer its keys and values.
+    # Until Qwen3-Next defines its own layer_caches.
     args = model.args
     key_dim = args.linear_num_key_heads * args.linear_key_head_dim
     value_dim = args.linear_num_value_heads * args.linear_value_head_dim
@@ -127,12 +126,11 @@ def tiny_gemma3n():
 
 
 def gemma3n_layers():
-    # An entry for each of the two layers that compute keys and values.
     return [KVCache(1, 16, mx.float32, window=4), KVCache(1, 16, mx.float32)]
 
 
-class Rows:
-    """Drives a ModelCache and checks every row against the model run alone."""
+class Sequences:
+    """Checks every sequence against the model run alone."""
 
     def __init__(self, test, model, layers, chunk=8):
         self.test = test
@@ -147,36 +145,36 @@ class Rows:
         return self.model(mx.array(new)[None], cache=cache)[0]
 
     def check(self, logits, new):
-        for row, tokens in enumerate(new):
-            expected = self.alone(self.history[row], tokens)
+        for sequence, tokens in enumerate(new):
+            expected = self.alone(self.history[sequence], tokens)
             self.test.assertTrue(
-                mx.allclose(logits[row], expected, atol=1e-4),
-                f"row {row} differs: {mx.abs(logits[row] - expected).max().item()}",
+                mx.allclose(logits[sequence], expected, atol=1e-4),
+                f"sequence {sequence} differs: {mx.abs(logits[sequence] - expected).max().item()}",
             )
 
     def add(self, prompt):
-        row = self.cache.add_row()
+        sequence = self.cache.add_sequence()
         for i in range(0, len(prompt), self.chunk):
             chunk = prompt[i : i + self.chunk]
-            handles = self.cache.begin(len(chunk), row=row)
+            handles = self.cache.begin(len(chunk), sequence=sequence)
             self.model(mx.array(chunk)[None], cache=handles)
         self.history.append(list(prompt))
-        return row
+        return sequence
 
     def decode(self, new):
         logits = self.model(mx.array(new), cache=self.cache.begin(len(new[0])))
         self.check(logits, new)
-        for row, tokens in enumerate(new):
-            self.history[row] += tokens
+        for sequence, tokens in enumerate(new):
+            self.history[sequence] += tokens
 
     def rollback(self, num_tokens):
         self.cache.rollback(num_tokens)
-        for row, n in enumerate(num_tokens):
+        for sequence, n in enumerate(num_tokens):
             if n > 0:
-                self.history[row] = self.history[row][:-n]
+                self.history[sequence] = self.history[sequence][:-n]
 
-    def remove(self, rows):
-        order = self.cache.remove_rows(rows)
+    def remove(self, sequences):
+        order = self.cache.remove_sequences(sequences)
         self.history = [self.history[old] for old in order]
 
 
@@ -185,15 +183,14 @@ def tokens(*shape):
 
 
 class CountCache(StateCache):
-    """A plug-in's own cache kind: one counter per row, kept like a state."""
+    """A plug-in's cache kind: a counter per sequence."""
 
     def __init__(self):
         super().__init__([()], [mx.int32])
 
-    def begin(self, forward):
-        counts = self.states[0]
-        counts[forward.rows] = counts[forward.rows] + forward.num_tokens
-        return super().begin(forward)
+    def begin(self, span):
+        self.write(span, 0, self.read(span, 0) + span.num_tokens)
+        return super().begin(span)
 
 
 class TestCache(unittest.TestCase):
@@ -211,7 +208,6 @@ class TestCache(unittest.TestCase):
         )
 
     def models(self, max_rollback=0):
-        """Each test model with fresh caches."""
         return [
             (self.llama, self.llama.layer_caches(max_rollback)),
             (self.qwen3_next, qwen3_next_layers(self.qwen3_next, max_rollback)),
@@ -228,60 +224,59 @@ class TestCache(unittest.TestCase):
     def test_state_arrays(self):
         cache = ModelCache(qwen3_next_layers(self.qwen3_next))
         self.assertEqual([type(c) for c in cache.layers], [StateCache] * 3 + [KVCache])
-        cache.add_row()
+        cache.add_sequence()
         conv, state = cache.layers[0].states
         self.assertEqual((conv.shape, state.shape), ((1, 2, 96), (1, 2, 16, 16)))
         self.assertFalse(mx.any(state).item())
 
-    def test_rows_match_alone(self):
+    def test_sequences_match_alone(self):
         for model, layers in self.models():
-            rows = Rows(self, model, layers)
+            sequences = Sequences(self, model, layers)
             for n in (5, 3, 7):
-                rows.add(tokens(n))
+                sequences.add(tokens(n))
             for _ in range(12):  # the window rings wrap
-                rows.decode(tokens(3, 1))
+                sequences.decode(tokens(3, 1))
 
-    def test_one_row_has_the_fast_mask(self):
+    def test_one_sequence_has_the_fast_mask(self):
         cache = ModelCache(self.llama.layer_caches())
-        cache.add_row()
-        handles = cache.begin(3, row=0)
+        cache.add_sequence()
+        handles = cache.begin(3, sequence=0)
         self.assertEqual(handles[0].make_mask(3), "causal")
         self.assertEqual(handles[1].make_mask(3, window_size=4), "causal")
         self.llama(mx.array(tokens(1, 3)), cache=handles)
         self.assertIsNone(cache.begin(1)[0].make_mask(1))
 
     def test_rollback(self):
-        rows = Rows(self, self.llama, self.llama.layer_caches(max_rollback=3))
+        sequences = Sequences(self, self.llama, self.llama.layer_caches(max_rollback=3))
         for n in (6, 2, 4):
-            rows.add(tokens(n))
+            sequences.add(tokens(n))
         for _ in range(10):  # the window rings wrap
-            rows.decode(tokens(3, 1))
+            sequences.decode(tokens(3, 1))
         for drop in ([2, 0, 3], [0, 0, 0], [1, 3, 0]):
-            rows.decode(tokens(3, 3))
-            rows.rollback(drop)
-            rows.decode(tokens(3, 1))
+            sequences.decode(tokens(3, 3))
+            sequences.rollback(drop)
+            sequences.decode(tokens(3, 1))
 
     def test_large_window_forwards(self):
-        # Forwards larger than max_rollback + 1 attend over the ordered view,
-        # here with rows of different histories, before and after the rings wrap.
+        # Forwards larger than max_rollback + 1, before and after the rings wrap.
         layers = self.llama.layer_caches(max_rollback=1)
-        rows = Rows(self, self.llama, layers)
+        sequences = Sequences(self, self.llama, layers)
         for n in (5, 2, 9):
-            rows.add(tokens(n))
+            sequences.add(tokens(n))
         for _ in range(3):
-            rows.decode(tokens(3, 6))
-            rows.decode(tokens(3, 1))
-        self.assertGreater(min(rows.cache.lengths), layers[1].ring_size)  # wrapped
+            sequences.decode(tokens(3, 6))
+            sequences.decode(tokens(3, 1))
+        self.assertGreater(min(sequences.cache.lengths), layers[1].ring_size)  # wrapped
 
     def test_rollback_limits(self):
         cache = ModelCache(self.llama.layer_caches(max_rollback=2))
-        cache.add_row()
+        cache.add_sequence()
         cache.begin(4)
         with self.assertRaises(ValueError):
             cache.rollback([3])  # more than max_rollback below the longest
         cache.rollback([2])
         with self.assertRaises(ValueError):
-            cache.rollback([1])  # 3 below the longest the row has been
+            cache.rollback([1])  # 3 below the longest the sequence has been
         cache.begin(1)
         cache.rollback([1])
         for counts in ([-1], [4]):
@@ -290,61 +285,61 @@ class TestCache(unittest.TestCase):
 
     def test_full_attention_rolls_back_freely(self):
         cache = ModelCache([KVCache(1, 4, mx.float32)])
-        cache.add_row()
+        cache.add_sequence()
         cache.begin(10)
         cache.rollback([9])
         self.assertEqual(cache.lengths, [1])
 
     def test_state_refuses_rollback(self):
         layers = qwen3_next_layers(self.qwen3_next, max_rollback=2)
-        rows = Rows(self, self.qwen3_next, layers)
+        sequences = Sequences(self, self.qwen3_next, layers)
         for n in (4, 5):
-            rows.add(tokens(n))
-        rows.decode(tokens(2, 2))
+            sequences.add(tokens(n))
+        sequences.decode(tokens(2, 2))
         with self.assertRaises(ValueError):
-            rows.rollback([1, 0])  # no history to go back to
-        rows.rollback([0, 0])
-        rows.decode(tokens(2, 1))  # the refused rollback changed nothing
+            sequences.rollback([1, 0])  # no history to go back to
+        sequences.rollback([0, 0])
+        sequences.decode(tokens(2, 1))  # the refused rollback changed nothing
 
     def test_remove_and_add(self):
         for model, layers in self.models():
-            rows = Rows(self, model, layers)
+            sequences = Sequences(self, model, layers)
             for n in (5, 3, 7, 2):
-                rows.add(tokens(n))
-            rows.decode(tokens(4, 1))
-            rows.remove([1])
-            rows.decode(tokens(3, 1))
-            rows.add(tokens(6))
-            rows.decode(tokens(4, 1))
-            rows.remove([0, 3])
-            rows.decode(tokens(2, 1))
+                sequences.add(tokens(n))
+            sequences.decode(tokens(4, 1))
+            sequences.remove([1])
+            sequences.decode(tokens(3, 1))
+            sequences.add(tokens(6))
+            sequences.decode(tokens(4, 1))
+            sequences.remove([0, 3])
+            sequences.decode(tokens(2, 1))
 
     def test_shared_layers(self):
-        rows = Rows(self, self.gemma3n, gemma3n_layers())
+        sequences = Sequences(self, self.gemma3n, gemma3n_layers())
         for n in (5, 3):
-            rows.add(tokens(n))
+            sequences.add(tokens(n))
         for _ in range(10):
-            rows.decode(tokens(2, 1))
+            sequences.decode(tokens(2, 1))
 
     def test_layer_with_two_caches(self):
         attention = KVCache(1, 8, mx.float32)
         state = StateCache(((4,),), (mx.float32,))
         cache = ModelCache([(attention, state)])
         for _ in range(3):
-            cache.add_row()
+            cache.add_sequence()
         handles = cache.begin(2)
         attention_handle, state_handle = handles[0]
         self.assertIs(attention_handle.cache, attention)
         attention_handle.update_and_fetch(mx.ones((3, 1, 2, 8)), mx.ones((3, 1, 2, 8)))
         state_handle[0] = mx.arange(3, dtype=mx.float32)[:, None] * mx.ones((3, 4))
-        self.assertEqual(cache.remove_rows([0]), [2, 1])
+        self.assertEqual(cache.remove_sequences([0]), [2, 1])
         self.assertTrue(mx.array_equal(state.states[0][0], 2 * mx.ones(4)))
         self.assertEqual(cache.lengths, [2, 2])
 
     def test_writes_are_checked(self):
         state = StateCache(((2, 96), (2, 16, 16)), (mx.float32, mx.float32))
         cache = ModelCache([KVCache(2, 8, mx.float32), state])
-        cache.add_row()
+        cache.add_sequence()
         handles = cache.begin(1)
         good = mx.zeros((1, 2, 1, 8))
         bad_keys = (
@@ -367,34 +362,34 @@ class TestCache(unittest.TestCase):
         counts = CountCache()
         cache = ModelCache([counts, KVCache(1, 4, mx.float32)])
         for _ in range(3):
-            cache.add_row()
+            cache.add_sequence()
         cache.begin(2)
-        cache.begin(1, row=1)
+        cache.begin(1, sequence=1)
         self.assertEqual(counts.states[0].tolist(), [2, 3, 2])
-        self.assertEqual(cache.remove_rows([0]), [2, 1])
+        self.assertEqual(cache.remove_sequences([0]), [2, 1])
         self.assertEqual(counts.states[0].tolist(), [2, 3])
         with self.assertRaises(ValueError):
             cache.rollback([1, 0])  # a cache with no history refuses a rollback
 
     def test_layer_cache_is_abstract(self):
         class Incomplete(LayerCache):
-            def add_row(self, row):
+            def add_sequence(self, sequence):
                 pass
 
         with self.assertRaises(TypeError):
-            Incomplete()  # begin, check_rollback, keep_rows and nbytes are missing
+            Incomplete()  # begin, check_rollback, keep_sequences and nbytes are missing
 
     def test_refusals(self):
         cache = ModelCache(self.llama.layer_caches())
         with self.assertRaises(ValueError):
-            cache.begin(1)  # no rows
-        cache.add_row()
-        cache.add_row()
-        for num_tokens, row in ((0, None), (1, 2), (1, -1)):
+            cache.begin(1)  # no sequences
+        cache.add_sequence()
+        cache.add_sequence()
+        for num_tokens, sequence in ((0, None), (1, 2), (1, -1)):
             with self.assertRaises(ValueError):
-                cache.begin(num_tokens, row=row)
-        handles = cache.begin(2, row=0)
-        self.assertIsInstance(handles[0], KVHandle)
+                cache.begin(num_tokens, sequence=sequence)
+        handles = cache.begin(2, sequence=0)
+        self.assertIsInstance(handles[0], KVCacheHandle)
         with self.assertRaises(ValueError):
             handles[0].make_mask(3)  # the forward adds 2 tokens
         with self.assertRaises(ValueError):
@@ -402,7 +397,7 @@ class TestCache(unittest.TestCase):
         with self.assertRaises(ValueError):
             handles[0].keys_and_values()  # nothing written yet
         with self.assertRaises(ValueError):
-            cache.rollback([1])  # one count per row
+            cache.rollback([1])  # one count per sequence
         self.assertEqual(cache.lengths, [2, 0])
 
 
