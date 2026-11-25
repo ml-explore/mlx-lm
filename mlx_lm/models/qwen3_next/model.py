@@ -1,15 +1,17 @@
 # Copyright © 2025 Apple Inc.
 
+import collections.abc
 from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.qwen3_next import checkpoint
 from mlx_lm.models.qwen3_next.config import ModelArgs
 from mlx_lm.models.qwen3_next.layers import Qwen3NextDecoderLayer
@@ -67,7 +69,7 @@ class Qwen3NextModel(PipelineMixin, nn.Module):
             )
             if cache[-1] is not None:
                 # Linear layers cache arrays instead of keys and values.
-                if isinstance(cache[-1], ArraysCache):
+                if isinstance(cache[-1], legacy_cache.ArraysCache):
                     cache[-1][0] = mx.depends(cache[-1][0], hidden_states)
                 else:
                     cache[-1].keys = mx.depends(cache[-1].keys, hidden_states)
@@ -126,4 +128,42 @@ class Model(BaseModel):
         return self.model.pipeline_layers
 
     def make_cache(self):
-        return [ArraysCache(size=2) if l.is_linear else KVCache() for l in self.layers]
+        return [
+            legacy_cache.ArraysCache(size=2) if l.is_linear else legacy_cache.KVCache()
+            for l in self.layers
+        ]
+
+    def layer_caches(
+        self,
+        max_rollback: int = 0,
+        *,
+        kv: collections.abc.Callable[..., KVCache] = KVCache,
+    ) -> list[LayerEntry]:
+        """Each attention layer's keys and values, and each gated-delta layer's
+        conv window and recurrent state, sized by the layers themselves."""
+        dtype = self._activation_dtype()
+
+        caches: list[LayerEntry] = []
+        for layer in self.layers:
+            if layer.is_linear:
+                mixer = layer.linear_attn
+                conv_window = (mixer.conv_kernel_size - 1, mixer.conv_dim)
+                recurrent_state = (
+                    mixer.num_v_heads,
+                    mixer.head_v_dim,
+                    mixer.head_k_dim,
+                )
+                caches.append(
+                    StateCache((conv_window, recurrent_state), (dtype, mx.float32))
+                )
+            else:
+                attention = layer.self_attn
+                caches.append(
+                    kv(
+                        num_heads=attention.num_key_value_heads,
+                        key_dim=attention.head_dim,
+                        dtype=dtype,
+                        max_rollback=max_rollback,
+                    )
+                )
+        return caches
