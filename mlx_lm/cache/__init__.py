@@ -1,7 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
-from .cache import ModelCache
-from .layers import (
+from mlx_lm.cache.cache import LayerEntry, ModelCache
+from mlx_lm.cache.layers import (
     KVCache,
     KVCacheHandle,
     LayerCache,
@@ -16,6 +16,7 @@ __all__ = [
     "KVCacheHandle",
     "LayerCache",
     "LayerCacheHandle",
+    "LayerEntry",
     "ModelCache",
     "StateCache",
     "StateCacheHandle",

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerCache
+from mlx_lm.cache import KVCache, LayerEntry
 
 __all__ = [
     "BaseModel",
@@ -33,21 +33,22 @@ class BaseModel(nn.Module):
 
     model_args: type[BaseModelArgs]
 
-    def layer_caches(
-        self, max_rollback: int = 0
-    ) -> list[LayerCache | tuple[LayerCache, ...]]:
+    def layer_caches(self, max_rollback: int = 0) -> list[LayerEntry]:
         """A ``KVCache`` per layer from the config. Models with other caches
         override this."""
         args = self.args
         num_heads = getattr(args, "num_key_value_heads", None)
         if num_heads is None:
             num_heads = args.num_attention_heads
+
         head_dim = getattr(args, "head_dim", None)
         if head_dim is None:
             head_dim = args.hidden_size // args.num_attention_heads
+
         layer_types = getattr(args, "layer_types", None)
         if layer_types is None:
             layer_types = ["full_attention"] * args.num_hidden_layers
+
         dtype = self._activation_dtype()
         caches = []
         for layer_type in layer_types:
