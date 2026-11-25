@@ -1,24 +1,27 @@
 # Copyright © 2026 Apple Inc.
 
-from mlx_lm.cache.cache import LayerEntry, ModelCache
-from mlx_lm.cache.layers import (
+from mlx_lm.cache.kv import (
+    Encoding,
+    FullPrecisionEncoding,
     KVCache,
     KVCacheHandle,
-    LayerCache,
-    LayerCacheHandle,
-    StateCache,
-    StateCacheHandle,
-    TokenSpan,
+    QuantizedEncoding,
 )
+from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, TokenSpan
+from mlx_lm.cache.model_cache import LayerEntry, ModelCache
+from mlx_lm.cache.state_cache import StateCache, StateCacheHandle
 
 __all__ = [
-    "KVCache",
-    "KVCacheHandle",
-    "LayerCache",
+    "TokenSpan",
     "LayerCacheHandle",
+    "LayerCache",
+    "Encoding",
+    "FullPrecisionEncoding",
+    "QuantizedEncoding",
+    "KVCacheHandle",
+    "KVCache",
+    "StateCacheHandle",
+    "StateCache",
     "LayerEntry",
     "ModelCache",
-    "StateCache",
-    "StateCacheHandle",
-    "TokenSpan",
 ]
