@@ -36,10 +36,8 @@ class BaseModel(nn.Module):
     def layer_caches(
         self, max_rollback: int = 0
     ) -> list[LayerCache | tuple[LayerCache, ...]]:
-        """The model's layer caches, whose rows can roll back up to
-        ``max_rollback`` tokens. By default a ``KVCache`` per layer, from the
-        config, with the sliding window on sliding layers; models with other
-        caches override this."""
+        """A ``KVCache`` per layer from the config. Models with other caches
+        override this."""
         args = self.args
         num_heads = getattr(args, "num_key_value_heads", None)
         if num_heads is None:
@@ -64,7 +62,6 @@ class BaseModel(nn.Module):
         return caches
 
     def _activation_dtype(self) -> mx.Dtype:
-        """The dtype of the embedding, which the activations keep."""
         for _, module in self.named_modules():
             if isinstance(module, nn.QuantizedEmbedding):
                 return module.scales.dtype
