@@ -18,7 +18,7 @@ from mlx_lm.models import gemma3n, llama, qwen3_next
 from mlx_lm.models.cache import make_prompt_cache
 
 
-def tiny_llama():
+def tiny_llama(sliding_window=4):
     args = llama.ModelArgs(
         model_type="llama",
         hidden_size=64,
@@ -28,7 +28,7 @@ def tiny_llama():
         num_key_value_heads=2,
         rms_norm_eps=1e-5,
         vocab_size=64,
-        sliding_window=4,
+        sliding_window=sliding_window,
         layer_types=[
             "full_attention",
             "sliding_attention",
@@ -211,10 +211,12 @@ class TestCache(unittest.TestCase):
     def setUpClass(cls):
         mx.random.seed(0)
         cls.llama = tiny_llama()
+        cls.wide_llama = tiny_llama(sliding_window=600)
         cls.qwen3_next = tiny_qwen3_next()
         cls.gemma3n = tiny_gemma3n()
         mx.eval(
             cls.llama.parameters(),
+            cls.wide_llama.parameters(),
             cls.qwen3_next.parameters(),
             cls.gemma3n.parameters(),
         )
@@ -229,10 +231,16 @@ class TestCache(unittest.TestCase):
     def test_default_layer_caches(self):
         layers = self.llama.layer_caches(max_rollback=2)
         self.assertEqual([type(c) for c in layers], [KVCache] * 4)
-        # The sliding layers get rings of window + max_rollback slots.
+
+        cache = ModelCache(layers)
+        cache.add_sequence()
+        self.llama(mx.array(tokens(1, 10)), cache=cache.begin(10))
+
+        # The sliding layers stop at window + max_rollback slots; the others
+        # grow in chunks of 256.
         shapes = [c.keys.shape for c in layers]
         self.assertEqual(
-            shapes, [(0, 2, 0, 16), (0, 2, 6, 16), (0, 2, 6, 16), (0, 2, 0, 16)]
+            shapes, [(1, 2, 256, 16), (1, 2, 6, 16), (1, 2, 6, 16), (1, 2, 256, 16)]
         )
         self.assertEqual(layers[1].keys.dtype, mx.float32)
 
@@ -475,17 +483,31 @@ class TestCache(unittest.TestCase):
         for _ in range(8):
             cache.add_sequence()
 
-        # Room for a quarter more sequences, then slots in chunks of 256.
-        self.assertEqual(layer.keys.shape, (10, 1, 0, 4))
+        # One entry per sequence, and slots in chunks of 256.
+        self.assertEqual(layer.keys.shape, (8, 1, 0, 4))
         write_zeros(cache, 1000)
-        self.assertEqual(layer.keys.shape, (10, 1, 1024, 4))
+        self.assertEqual(layer.keys.shape, (8, 1, 1024, 4))
 
-        # Both shrink once less than half is in use.
+        # Sequences that leave take their entries along; the slots shrink once
+        # less than half of them is in use.
         cache.remove_sequences(list(range(1, 8)))
         self.assertEqual(layer.keys.shape, (1, 1, 1024, 4))
         cache.rollback([999])
         write_zeros(cache, 1)
         self.assertEqual(layer.keys.shape, (1, 1, 256, 4))
+
+    def test_rings_grow_and_shrink(self):
+        model = self.wide_llama  # windows of 600
+        sequences = Sequences(self, model, model.layer_caches, chunk=256)
+        for n in (1000, 5, 7):
+            sequences.add(tokens(n))
+        ring = sequences.layers[1]
+        self.assertEqual(ring.keys.shape[2], 600)  # the long sequence wrapped
+        sequences.decode(tokens(3, 1))
+
+        sequences.remove([0])
+        sequences.decode(tokens(2, 1))  # the short ones need one chunk
+        self.assertEqual(ring.keys.shape[2], 256)
 
     def test_shrinking_keeps_the_data(self):
         sequences = Sequences(self, self.llama, self.llama.layer_caches, chunk=128)
