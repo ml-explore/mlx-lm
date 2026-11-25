@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.dbrx import checkpoint
 from mlx_lm.models.dbrx.config import ModelArgs
 from mlx_lm.models.dbrx.layers import DBRX
@@ -12,7 +13,7 @@ __all__ = [
 ]
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     model_args = ModelArgs
 
     def __init__(self, args: ModelArgs):
