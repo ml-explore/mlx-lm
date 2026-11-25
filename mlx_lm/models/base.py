@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import collections.abc
 import inspect
 from dataclasses import dataclass
 
@@ -33,9 +34,15 @@ class BaseModel(nn.Module):
 
     model_args: type[BaseModelArgs]
 
-    def layer_caches(self, max_rollback: int = 0) -> list[LayerEntry]:
-        """A ``KVCache`` per layer from the config. Models with other caches
-        override this."""
+    def layer_caches(
+        self,
+        max_rollback: int = 0,
+        *,
+        kv: collections.abc.Callable[..., KVCache] = KVCache,
+    ) -> list[LayerEntry]:
+        """A cache per layer from the config, made by ``kv``, which picks the
+        layout and encoding of keys and values. Models with other caches
+        override this and pass ``kv`` on."""
         args = self.args
         num_heads = getattr(args, "num_key_value_heads", None)
         if num_heads is None:
@@ -56,8 +63,12 @@ class BaseModel(nn.Module):
             if layer_type == "sliding_attention":
                 window = args.sliding_window
             caches.append(
-                KVCache(
-                    num_heads, head_dim, dtype, window=window, max_rollback=max_rollback
+                kv(
+                    num_heads=num_heads,
+                    key_dim=head_dim,
+                    dtype=dtype,
+                    window=window,
+                    max_rollback=max_rollback,
                 )
             )
         return caches

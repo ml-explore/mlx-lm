@@ -1,11 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from collections.abc import Sequence
+import collections.abc
 
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_map
 
-from mlx_lm.cache.layers import LayerCache, LayerCacheHandle, TokenSpan
+from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, TokenSpan
 
 __all__ = ["LayerEntry", "ModelCache"]
 
@@ -15,20 +15,22 @@ LayerEntry = LayerCache | tuple[LayerCache, ...]
 class ModelCache:
     """A model's layer caches for sequences numbered from 0."""
 
-    def __init__(self, layers: Sequence[LayerEntry]):
-        self._layers = list(layers)
-        self._caches: list[LayerCache] = [cache for _, cache in tree_flatten(layers)]
+    def __init__(self, layers: collections.abc.Sequence[LayerEntry]):
+        self._layers = tuple(layers)
+        self._caches: tuple[LayerCache, ...] = tuple(
+            cache for _, cache in tree_flatten(self._layers)
+        )
 
-        self.lengths: list[int] = []
-        self._longest: list[int] = []
+        self.lengths: tuple[int, ...] = ()
+        self._longest: tuple[int, ...] = ()
 
     def add_sequence(self) -> int:
         sequence = self.num_sequences
         for cache in self._caches:
             cache.add_sequence(sequence)
 
-        self.lengths.append(0)
-        self._longest.append(0)
+        self.lengths = (*self.lengths, 0)
+        self._longest = (*self._longest, 0)
         return sequence
 
     def add_sequence_from(self, source: "ModelCache", sequence: int) -> int:
@@ -36,21 +38,33 @@ class ModelCache:
         its index."""
         if not 0 <= sequence < source.num_sequences:
             raise ValueError(f"The source has no sequence {sequence}.")
-        kinds = [type(cache) for cache in self._caches]
-        if [type(cache) for cache in source._caches] != kinds:
-            raise ValueError("The source's layer caches differ from these.")
+        if len(source._caches) != len(self._caches):
+            raise ValueError(
+                f"The source has {len(source._caches)} layer caches, not "
+                f"{len(self._caches)}."
+            )
 
-        new = self.add_sequence()
+        target = self.add_sequence()
+        length = source.lengths[sequence]
         try:
             for cache, source_cache in zip(self._caches, source._caches, strict=True):
-                cache.copy_sequence(new, source=source_cache, source_sequence=sequence)
+                cache.copy_sequence(
+                    target,
+                    source=source_cache,
+                    source_sequence=sequence,
+                    length=length,
+                )
         except ValueError:
-            self.remove_sequences([new])
+            self.remove_sequences((target,))
             raise
 
-        self.lengths[new] = source.lengths[sequence]
-        self._longest[new] = source._longest[sequence]
-        return new
+        # The copy is the last sequence.
+        self.lengths = (*self.lengths[:target], length)
+        self._longest = (*self._longest[:target], source._longest[sequence])
+
+        # A lazy copy would keep the whole source alive.
+        mx.eval(self.state)
+        return target
 
     def begin(
         self, num_tokens: int
@@ -62,33 +76,37 @@ class ModelCache:
         if self.num_sequences == 0:
             raise ValueError("The cache has no sequences.")
 
-        starts = tuple(self.lengths)
+        starts = self.lengths
         span = TokenSpan(starts, num_tokens, mx.array(starts))
         handles = tree_map(lambda cache: cache.begin(span), self._layers)
 
-        self.lengths = [length + num_tokens for length in self.lengths]
-        self._longest = [
+        self.lengths = tuple(length + num_tokens for length in self.lengths)
+        self._longest = tuple(
             max(most, length)
             for most, length in zip(self._longest, self.lengths, strict=True)
-        ]
-        return handles
+        )
+        # Some models extend the list of caches they get.
+        return list(handles)
 
-    def rollback(self, num_tokens: Sequence[int]) -> None:
-        """Drop the last ``num_tokens[b]`` tokens of each sequence b, if every
+    def rollback(self, num_tokens: collections.abc.Sequence[int]) -> None:
+        """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every
         layer allows it."""
         if len(num_tokens) != self.num_sequences:
             raise ValueError(
                 f"Give one count for each of the {self.num_sequences} sequences."
             )
-        for b, (n, length) in enumerate(zip(num_tokens, self.lengths, strict=True)):
-            if not 0 <= n <= length:
+        for sequence, (count, length) in enumerate(
+            zip(num_tokens, self.lengths, strict=True)
+        ):
+            if not 0 <= count <= length:
                 raise ValueError(
-                    f"Sequence {b} holds {length} tokens; it cannot drop {n}."
+                    f"Sequence {sequence} holds {length} tokens; it cannot drop {count}."
                 )
 
-        new_lengths = [
-            length - n for length, n in zip(self.lengths, num_tokens, strict=True)
-        ]
+        new_lengths = tuple(
+            length - count
+            for length, count in zip(self.lengths, num_tokens, strict=True)
+        )
         for cache in self._caches:
             if not cache.can_rollback(
                 lengths=self.lengths, new_lengths=new_lengths, longest=self._longest
@@ -99,27 +117,34 @@ class ModelCache:
 
         self.lengths = new_lengths
 
-    def remove_sequences(self, sequences: Sequence[int]) -> list[int]:
+    def remove_sequences(
+        self, sequences: collections.abc.Sequence[int]
+    ) -> tuple[int, ...]:
         """The last sequences move into the gaps. Returns the old index of each
         remaining sequence."""
         for sequence in sequences:
             if not 0 <= sequence < self.num_sequences:
                 raise ValueError(f"The cache has no sequence {sequence}.")
 
-        remaining = list(range(self.num_sequences))
+        order = list(range(self.num_sequences))
         for sequence in sorted(set(sequences), reverse=True):
-            remaining[sequence] = remaining[-1]
-            remaining.pop()
+            order[sequence] = order[-1]
+            order.pop()
 
+        remaining = tuple(order)
         for cache in self._caches:
             cache.keep_sequences(remaining)
-        self.lengths = [self.lengths[old] for old in remaining]
-        self._longest = [self._longest[old] for old in remaining]
+        self.lengths = tuple(self.lengths[old] for old in remaining)
+        self._longest = tuple(self._longest[old] for old in remaining)
         return remaining
 
     @property
     def num_sequences(self) -> int:
         return len(self.lengths)
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return tuple(array for cache in self._caches for array in cache.state)
 
     @property
     def nbytes(self) -> int:

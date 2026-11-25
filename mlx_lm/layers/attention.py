@@ -80,6 +80,11 @@ def scaled_dot_product_attention(
     mask: Optional[mx.array],
     sinks: Optional[mx.array] = None,
 ) -> mx.array:
+    # The handles of mlx_lm.cache know how their keys and values are stored.
+    if hasattr(cache, "attention"):
+        return cache.attention(
+            queries, keys, values, scale=scale, mask=mask, sinks=sinks
+        )
     if hasattr(cache, "bits"):
         if sinks is not None:
             raise ValueError("Quantized SDPA does not support attention sinks.")

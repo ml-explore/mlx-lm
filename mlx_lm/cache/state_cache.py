@@ -1,0 +1,111 @@
+# Copyright © 2026 Apple Inc.
+
+import collections.abc
+from typing import Any
+
+import mlx.core as mx
+
+from mlx_lm.cache.layer_cache import (
+    LayerCache,
+    LayerCacheHandle,
+    TokenSpan,
+    check_array,
+)
+
+__all__ = ["StateCacheHandle", "StateCache"]
+
+
+class StateCacheHandle(LayerCacheHandle):
+    # For models written for the old caches.
+    lengths = None
+    left_padding = None
+
+    def __init__(self, cache: "StateCache"):
+        super().__init__()
+        self._cache = cache
+
+    def make_mask(self, num_queries: int, **kwargs: Any) -> None:
+        del num_queries, kwargs
+        return None
+
+    def __getitem__(self, index: int) -> mx.array:
+        return self._cache.read(index)
+
+    def __setitem__(self, index: int, value: mx.array) -> None:
+        self._cache.write(index, value)
+
+    def advance(self, num_tokens: int) -> None:
+        del num_tokens
+
+
+class StateCache(LayerCache):
+    """Arrays a layer replaces at every forward, such as GDN states, given by
+    their shapes per sequence. No rollback until replay."""
+
+    def __init__(
+        self,
+        shapes: collections.abc.Sequence[tuple[int, ...]],
+        dtypes: collections.abc.Sequence[mx.Dtype],
+    ):
+        super().__init__()
+        self._shapes = tuple(tuple(shape) for shape in shapes)
+        self._states = [
+            mx.zeros((0, *shape), dtype)
+            for shape, dtype in zip(self._shapes, dtypes, strict=True)
+        ]
+
+    def add_sequence(self, sequence: int) -> None:
+        del sequence
+        self._states = [
+            mx.concatenate([state, mx.zeros((1, *shape), state.dtype)])
+            for state, shape in zip(self._states, self._shapes, strict=True)
+        ]
+
+    def copy_sequence(
+        self, sequence: int, *, source: LayerCache, source_sequence: int, length: int
+    ) -> None:
+        del length
+        if not isinstance(source, StateCache):
+            raise ValueError(
+                f"Cannot copy a {type(source).__name__} into a StateCache."
+            )
+        for index, (state, source_state) in enumerate(
+            zip(self._states, source._states, strict=True)
+        ):
+            part = source_state[source_sequence : source_sequence + 1]
+            shape = (1, *self._shapes[index])
+            check_array(f"state {index}", part, shape=shape, dtype=state.dtype)
+            state[sequence : sequence + 1] = part
+
+    def begin(self, span: TokenSpan) -> StateCacheHandle:
+        del span
+        return StateCacheHandle(self)
+
+    def read(self, index: int) -> mx.array:
+        return self._states[index]
+
+    def write(self, index: int, value: mx.array) -> None:
+        state = self._states[index]
+        check_array(
+            f"state {index}", value, shape=tuple(state.shape), dtype=state.dtype
+        )
+
+        self._states[index] = value
+
+    def can_rollback(
+        self,
+        *,
+        lengths: tuple[int, ...],
+        new_lengths: tuple[int, ...],
+        longest: tuple[int, ...],
+    ) -> bool:
+        del longest
+        return new_lengths == lengths
+
+    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
+        indices = mx.array(sequences, dtype=mx.int32)
+        self._states = [state[indices] for state in self._states]
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return tuple(self._states)
