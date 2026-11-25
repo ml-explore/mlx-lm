@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.qwen2.model import Qwen2Model, shard_layers
 from mlx_lm.models.qwen2_vl import checkpoint
 from mlx_lm.models.qwen2_vl.config import ModelArgs
@@ -23,7 +24,7 @@ class Qwen2VLModel(nn.Module):
         self.language_model = Qwen2Model(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

@@ -10,6 +10,7 @@ from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models.bailing_moe_v3 import checkpoint
 from mlx_lm.models.bailing_moe_v3.config import ModelArgs
 from mlx_lm.models.bailing_moe_v3.layers import BailingDecoderLayer
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 __all__ = [
@@ -57,7 +58,7 @@ class BailingModel(nn.Module):
         return self.norm(hidden)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

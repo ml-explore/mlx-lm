@@ -11,6 +11,7 @@ from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models.bailing_hybrid import checkpoint
 from mlx_lm.models.bailing_hybrid.config import ModelArgs
 from mlx_lm.models.bailing_hybrid.layers import DecoderLayer
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 __all__ = [
@@ -98,7 +99,7 @@ class LanguageModel(PipelineMixin, nn.Module):
             raise ValueError(f"split {split} leaves a rank without an MLA layer")
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

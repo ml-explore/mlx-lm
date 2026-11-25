@@ -8,6 +8,7 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v3 import checkpoint
 from mlx_lm.models.deepseek_v3.config import ModelArgs
 from mlx_lm.models.deepseek_v3.layers import DeepseekV3DecoderLayer, DeepseekV3MLP
@@ -124,7 +125,7 @@ def shard_layers(layers, group: mx.distributed.Group):
             shard_inplace(layer.mlp.switch_mlp.up_proj, "all-to-sharded", group=group)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config

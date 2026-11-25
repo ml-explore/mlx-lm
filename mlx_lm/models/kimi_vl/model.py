@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v3.model import DeepseekV3Model
 from mlx_lm.models.kimi_vl import checkpoint
 from mlx_lm.models.kimi_vl.config import ModelArgs
@@ -23,7 +24,7 @@ class KimiVLModel(nn.Module):
         self.language_model = DeepseekV3Model(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config

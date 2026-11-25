@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.models import llama
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.smollm3 import checkpoint
 from mlx_lm.models.smollm3.config import ModelArgs
 from mlx_lm.models.smollm3.layers import NoPE
@@ -15,7 +16,7 @@ __all__ = [
 ]
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     """Wrapper around Llama that respects NoPE layers in SmolLM-3."""
 
     def __init__(self, args: ModelArgs):

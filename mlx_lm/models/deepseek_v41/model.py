@@ -8,6 +8,7 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v41 import checkpoint
 from mlx_lm.models.deepseek_v41.config import ModelArgs
 from mlx_lm.models.deepseek_v41.layers import (
@@ -275,7 +276,7 @@ class TextModel(PipelineMixin, nn.Module):
         self._shared_out = _crossing(self.args, self.end_idx)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config

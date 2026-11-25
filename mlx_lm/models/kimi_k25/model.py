@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v3.model import DeepseekV3Model, shard_layers
 from mlx_lm.models.kimi_k25 import checkpoint
 from mlx_lm.models.kimi_k25.config import ModelArgs
@@ -39,7 +40,7 @@ class KimiK25Model(nn.Module):
         self.language_model.pipeline(group, split)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config

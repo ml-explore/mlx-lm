@@ -5,6 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.lfm2.model import Lfm2Model, make_cache
 from mlx_lm.models.lfm2_vl import checkpoint
 from mlx_lm.models.lfm2_vl.config import ModelArgs
@@ -23,7 +24,7 @@ class Lfm2VlModel(nn.Module):
         self.language_model = Lfm2Model(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

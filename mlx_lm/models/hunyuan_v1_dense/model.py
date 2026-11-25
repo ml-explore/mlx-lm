@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.hunyuan_v1_dense import checkpoint
 from mlx_lm.models.hunyuan_v1_dense.config import ModelArgs
 from mlx_lm.models.hunyuan_v1_dense.layers import TransformerBlock
@@ -41,7 +42,7 @@ class HunyuanV1DenseModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

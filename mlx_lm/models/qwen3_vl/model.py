@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.qwen3.model import Qwen3Model
 from mlx_lm.models.qwen3.model import shard_layers as shard_qwen3_layers
 from mlx_lm.models.qwen3_moe.config import ModelArgs as Qwen3MoeArgs
@@ -30,7 +31,7 @@ class Qwen3VLModel(nn.Module):
             self.language_model = Qwen3Model(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

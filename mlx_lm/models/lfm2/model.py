@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.lfm2 import checkpoint
 from mlx_lm.models.lfm2.config import ModelArgs
@@ -68,7 +69,7 @@ def make_cache(layers):
     return [KVCache() if l.is_attention_layer else ArraysCache(size=1) for l in layers]
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

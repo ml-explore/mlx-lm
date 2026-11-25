@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.ernie4_5_moe import checkpoint
 from mlx_lm.models.ernie4_5_moe.config import ModelArgs
 from mlx_lm.models.ernie4_5_moe.layers import Ernie4_5_DecoderLayer
@@ -41,7 +42,7 @@ class Ernie45Model(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

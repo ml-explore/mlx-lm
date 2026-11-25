@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.plamo3 import checkpoint
 from mlx_lm.models.plamo3.config import ModelArgs
@@ -42,7 +43,7 @@ class Plamo3Model(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs) -> None:
         super().__init__()
         self.config = config

@@ -7,6 +7,7 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.step3p5 import checkpoint
 from mlx_lm.models.step3p5.config import ModelArgs
@@ -67,7 +68,7 @@ class Step3p5Model(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

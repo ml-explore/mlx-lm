@@ -6,6 +6,7 @@ import mlx.nn as nn
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.afm7.config import ModelArgs
 from mlx_lm.models.afm7.layers import KVReuseTransformerBlock, TransformerBlock
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ConcatenateKVCache, KVCache
 
 __all__ = [
@@ -55,7 +56,7 @@ class AFMModel(nn.Module):
         return self.output_norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

@@ -10,6 +10,7 @@ from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models.bailing_moe_linear import checkpoint
 from mlx_lm.models.bailing_moe_linear.config import ModelArgs
 from mlx_lm.models.bailing_moe_linear.layers import DecoderLayer
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 __all__ = [
@@ -52,7 +53,7 @@ class LanguageModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

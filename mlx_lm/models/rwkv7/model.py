@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.rwkv7 import checkpoint
 from mlx_lm.models.rwkv7.config import ModelArgs
@@ -34,7 +35,7 @@ class Rwkv7Model(nn.Module):
         return self.norm(x)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

@@ -6,6 +6,7 @@ from mlx import core as mx
 from mlx import nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gptj import checkpoint
 from mlx_lm.models.gptj.config import ModelArgs
 from mlx_lm.models.gptj.layers import GPTJBlock
@@ -48,7 +49,7 @@ class GPTJModel(nn.Module):
         return self.ln_f(hidden_states)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
 
     def __init__(self, args: ModelArgs):
         super().__init__()

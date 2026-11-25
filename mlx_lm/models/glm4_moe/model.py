@@ -8,6 +8,7 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.glm4_moe import checkpoint
 from mlx_lm.models.glm4_moe.config import ModelArgs
 from mlx_lm.models.glm4_moe.layers import MLP, DecoderLayer
@@ -62,7 +63,7 @@ class LanguageModel(PipelineMixin, nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config

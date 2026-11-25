@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ChunkedKVCache, KVCache
 from mlx_lm.models.llama4 import checkpoint
 from mlx_lm.models.llama4.config import ModelArgs, TextArgs
@@ -74,7 +75,7 @@ class Llama4Model(nn.Module):
         self.language_model = Llama4TextModel(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

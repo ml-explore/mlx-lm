@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.plamo.config import ModelArgs
 from mlx_lm.models.plamo.layers import PlamoDecoder
 
@@ -43,7 +44,7 @@ class PlamoModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs) -> None:
         super().__init__()
         self.model_type = args.model_type

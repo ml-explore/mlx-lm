@@ -7,6 +7,7 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.minimax import checkpoint
 from mlx_lm.models.minimax.config import ModelArgs
 from mlx_lm.models.minimax.layers import MiniMaxDecoderLayer, ShardedRMSNorm
@@ -47,7 +48,7 @@ class MiniMaxModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

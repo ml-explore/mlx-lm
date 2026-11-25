@@ -5,6 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma4 import checkpoint
 from mlx_lm.models.gemma4.config import ModelArgs
 from mlx_lm.models.gemma4_text.model import (
@@ -28,7 +29,7 @@ class Gemma4Model(nn.Module):
         self.language_model = Gemma4TextModel(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

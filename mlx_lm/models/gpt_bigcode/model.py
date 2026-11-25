@@ -5,6 +5,7 @@ import mlx.nn as nn
 import numpy as np
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gpt_bigcode.config import ModelArgs
 from mlx_lm.models.gpt_bigcode.layers import TransformerBlock
 
@@ -50,7 +51,7 @@ class GPTBigCodeModel(nn.Module):
         return self.ln_f(hidden_states)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

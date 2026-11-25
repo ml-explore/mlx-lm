@@ -8,6 +8,7 @@ import mlx.nn as nn
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.qwen3_next import checkpoint
 from mlx_lm.models.qwen3_next.config import ModelArgs
@@ -87,7 +88,7 @@ class Qwen3NextModel(PipelineMixin, nn.Module):
         self.fa_idx = next((e for e, l in enumerate(layers) if not l.is_linear), None)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

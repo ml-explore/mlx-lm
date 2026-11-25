@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.phi.config import ModelArgs
 from mlx_lm.models.phi.layers import PhiDecoderLayer
 
@@ -34,7 +35,7 @@ class PhiModel(nn.Module):
         return self.final_layernorm(x)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.model_type = config.model_type

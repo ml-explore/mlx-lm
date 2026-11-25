@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.olmo.config import ModelArgs
 from mlx_lm.models.olmo.layers import Transformer
 
@@ -25,7 +26,7 @@ class OlmoModel(nn.Module):
         return self.transformer(inputs, cache)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.model_type = args.model_type

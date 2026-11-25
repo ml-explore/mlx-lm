@@ -9,6 +9,7 @@ from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.apertus import checkpoint
 from mlx_lm.models.apertus.config import ModelArgs
 from mlx_lm.models.apertus.layers import ApertusDecoderLayer
+from mlx_lm.models.base import BaseModel
 
 __all__ = [
     "ApertusModel",
@@ -43,7 +44,7 @@ class ApertusModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
