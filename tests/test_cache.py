@@ -8,6 +8,7 @@ from mlx_lm.cache import (
     KVCache,
     KVCacheHandle,
     LayerCache,
+    LayerCacheHandle,
     ModelCache,
     StateCache,
 )
@@ -130,13 +131,15 @@ def gemma3n_layers():
 
 
 class Sequences:
-    """Checks every sequence against the model run alone."""
+    """Checks every sequence against the model run alone. Each prompt is
+    prefilled in its own cache and then copied in."""
 
-    def __init__(self, test, model, layers, chunk=8):
+    def __init__(self, test, model, make_layers, chunk=8):
         self.test = test
         self.model = model
+        self.make_layers = make_layers
         self.chunk = chunk
-        self.cache = ModelCache(layers)
+        self.cache = ModelCache(make_layers())
         self.history = []
 
     def alone(self, history, new):
@@ -153,13 +156,13 @@ class Sequences:
             )
 
     def add(self, prompt):
-        sequence = self.cache.add_sequence()
+        prefill = ModelCache(self.make_layers())
+        prefill.add_sequence()
         for i in range(0, len(prompt), self.chunk):
             chunk = prompt[i : i + self.chunk]
-            handles = self.cache.begin(len(chunk), sequence=sequence)
-            self.model(mx.array(chunk)[None], cache=handles)
+            self.model(mx.array(chunk)[None], cache=prefill.begin(len(chunk)))
         self.history.append(list(prompt))
-        return sequence
+        return self.cache.add_sequence_from(prefill, 0)
 
     def decode(self, new):
         logits = self.model(mx.array(new), cache=self.cache.begin(len(new[0])))
@@ -182,6 +185,14 @@ def tokens(*shape):
     return mx.random.randint(0, 64, shape).tolist()
 
 
+def write_zeros(cache, num_tokens):
+    handles = cache.begin(num_tokens)
+    for layer, handle in zip(cache.layers, handles):
+        shape = (cache.num_sequences, layer.num_heads, num_tokens, layer.key_dim)
+        zeros = mx.zeros(shape)
+        handle.update_and_fetch(zeros, zeros)
+
+
 class CountCache(StateCache):
     """A plug-in's cache kind: a counter per sequence."""
 
@@ -189,7 +200,7 @@ class CountCache(StateCache):
         super().__init__([()], [mx.int32])
 
     def begin(self, span):
-        self.write(span, 0, self.read(span, 0) + span.num_tokens)
+        self.write(0, self.read(0) + span.num_tokens)
         return super().begin(span)
 
 
@@ -208,9 +219,10 @@ class TestCache(unittest.TestCase):
         )
 
     def models(self, max_rollback=0):
+        """Each test model, with a function that makes its layer caches."""
         return [
-            (self.llama, self.llama.layer_caches(max_rollback)),
-            (self.qwen3_next, qwen3_next_layers(self.qwen3_next, max_rollback)),
+            (self.llama, lambda: self.llama.layer_caches(max_rollback)),
+            (self.qwen3_next, lambda: qwen3_next_layers(self.qwen3_next, max_rollback)),
         ]
 
     def test_default_layer_caches(self):
@@ -230,8 +242,8 @@ class TestCache(unittest.TestCase):
         self.assertFalse(mx.any(state).item())
 
     def test_sequences_match_alone(self):
-        for model, layers in self.models():
-            sequences = Sequences(self, model, layers)
+        for model, make_layers in self.models():
+            sequences = Sequences(self, model, make_layers)
             for n in (5, 3, 7):
                 sequences.add(tokens(n))
             for _ in range(12):  # the window rings wrap
@@ -240,14 +252,16 @@ class TestCache(unittest.TestCase):
     def test_one_sequence_has_the_fast_mask(self):
         cache = ModelCache(self.llama.layer_caches())
         cache.add_sequence()
-        handles = cache.begin(3, sequence=0)
+        handles = cache.begin(3)
         self.assertEqual(handles[0].make_mask(3), "causal")
         self.assertEqual(handles[1].make_mask(3, window_size=4), "causal")
         self.llama(mx.array(tokens(1, 3)), cache=handles)
         self.assertIsNone(cache.begin(1)[0].make_mask(1))
 
     def test_rollback(self):
-        sequences = Sequences(self, self.llama, self.llama.layer_caches(max_rollback=3))
+        sequences = Sequences(
+            self, self.llama, lambda: self.llama.layer_caches(max_rollback=3)
+        )
         for n in (6, 2, 4):
             sequences.add(tokens(n))
         for _ in range(10):  # the window rings wrap
@@ -259,14 +273,16 @@ class TestCache(unittest.TestCase):
 
     def test_large_window_forwards(self):
         # Forwards larger than max_rollback + 1, before and after the rings wrap.
-        layers = self.llama.layer_caches(max_rollback=1)
-        sequences = Sequences(self, self.llama, layers)
+        sequences = Sequences(
+            self, self.llama, lambda: self.llama.layer_caches(max_rollback=1)
+        )
         for n in (5, 2, 9):
             sequences.add(tokens(n))
         for _ in range(3):
             sequences.decode(tokens(3, 6))
             sequences.decode(tokens(3, 1))
-        self.assertGreater(min(sequences.cache.lengths), layers[1].ring_size)  # wrapped
+        ring_size = sequences.cache.layers[1].ring_size
+        self.assertGreater(min(sequences.cache.lengths), ring_size)  # wrapped
 
     def test_rollback_limits(self):
         cache = ModelCache(self.llama.layer_caches(max_rollback=2))
@@ -291,8 +307,11 @@ class TestCache(unittest.TestCase):
         self.assertEqual(cache.lengths, [1])
 
     def test_state_refuses_rollback(self):
-        layers = qwen3_next_layers(self.qwen3_next, max_rollback=2)
-        sequences = Sequences(self, self.qwen3_next, layers)
+        sequences = Sequences(
+            self,
+            self.qwen3_next,
+            lambda: qwen3_next_layers(self.qwen3_next, max_rollback=2),
+        )
         for n in (4, 5):
             sequences.add(tokens(n))
         sequences.decode(tokens(2, 2))
@@ -302,8 +321,8 @@ class TestCache(unittest.TestCase):
         sequences.decode(tokens(2, 1))  # the refused rollback changed nothing
 
     def test_remove_and_add(self):
-        for model, layers in self.models():
-            sequences = Sequences(self, model, layers)
+        for model, make_layers in self.models():
+            sequences = Sequences(self, model, make_layers)
             for n in (5, 3, 7, 2):
                 sequences.add(tokens(n))
             sequences.decode(tokens(4, 1))
@@ -315,7 +334,7 @@ class TestCache(unittest.TestCase):
             sequences.decode(tokens(2, 1))
 
     def test_shared_layers(self):
-        sequences = Sequences(self, self.gemma3n, gemma3n_layers())
+        sequences = Sequences(self, self.gemma3n, gemma3n_layers)
         for n in (5, 3):
             sequences.add(tokens(n))
         for _ in range(10):
@@ -330,6 +349,8 @@ class TestCache(unittest.TestCase):
         handles = cache.begin(2)
         attention_handle, state_handle = handles[0]
         self.assertIs(attention_handle.cache, attention)
+        for handle in handles[0]:
+            self.assertIsInstance(handle, LayerCacheHandle)
         attention_handle.update_and_fetch(mx.ones((3, 1, 2, 8)), mx.ones((3, 1, 2, 8)))
         state_handle[0] = mx.arange(3, dtype=mx.float32)[:, None] * mx.ones((3, 4))
         self.assertEqual(cache.remove_sequences([0]), [2, 1])
@@ -350,13 +371,12 @@ class TestCache(unittest.TestCase):
         for keys in bad_keys:
             with self.assertRaises(ValueError):
                 handles[0].update_and_fetch(keys, good)
-        two_tokens = mx.zeros((1, 2, 2, 8))
+        for wrong in (mx.zeros((1, 2, 2, 8)), mx.zeros((2, 2, 1, 8))):
+            with self.assertRaises(ValueError):
+                handles[0].update_and_fetch(wrong, wrong)  # 1 token, 1 sequence
         with self.assertRaises(ValueError):
-            handles[0].update_and_fetch(two_tokens, two_tokens)  # the forward adds 1
-        with self.assertRaises(ValueError):
-            handles[1][1] = mx.zeros(
-                (1, 2, 16, 8)
-            )  # the recurrent state is 2 x 16 x 16
+            # The recurrent state is 2 x 16 x 16.
+            handles[1][1] = mx.zeros((1, 2, 16, 8))
 
     def test_plugin_cache_kind(self):
         counts = CountCache()
@@ -364,12 +384,15 @@ class TestCache(unittest.TestCase):
         for _ in range(3):
             cache.add_sequence()
         cache.begin(2)
-        cache.begin(1, sequence=1)
-        self.assertEqual(counts.states[0].tolist(), [2, 3, 2])
-        self.assertEqual(cache.remove_sequences([0]), [2, 1])
-        self.assertEqual(counts.states[0].tolist(), [2, 3])
+        other = ModelCache([CountCache(), KVCache(1, 4, mx.float32)])
+        other.add_sequence()
+        other.begin(5)
+        cache.add_sequence_from(other, 0)
+        self.assertEqual(counts.states[0].tolist(), [2, 2, 2, 5])
+        self.assertEqual(cache.remove_sequences([0]), [3, 1, 2])
+        self.assertEqual(counts.states[0].tolist(), [5, 2, 2])
         with self.assertRaises(ValueError):
-            cache.rollback([1, 0])  # a cache with no history refuses a rollback
+            cache.rollback([1, 0, 0])  # a cache with no history refuses a rollback
 
     def test_layer_cache_is_abstract(self):
         class Incomplete(LayerCache):
@@ -377,7 +400,7 @@ class TestCache(unittest.TestCase):
                 pass
 
         with self.assertRaises(TypeError):
-            Incomplete()  # begin, check_rollback, keep_sequences and nbytes are missing
+            Incomplete()  # begin, can_rollback, copy_sequence, ... are missing
 
     def test_refusals(self):
         cache = ModelCache(self.llama.layer_caches())
@@ -385,10 +408,9 @@ class TestCache(unittest.TestCase):
             cache.begin(1)  # no sequences
         cache.add_sequence()
         cache.add_sequence()
-        for num_tokens, sequence in ((0, None), (1, 2), (1, -1)):
-            with self.assertRaises(ValueError):
-                cache.begin(num_tokens, sequence=sequence)
-        handles = cache.begin(2, sequence=0)
+        with self.assertRaises(ValueError):
+            cache.begin(0)
+        handles = cache.begin(2)
         self.assertIsInstance(handles[0], KVCacheHandle)
         with self.assertRaises(ValueError):
             handles[0].make_mask(3)  # the forward adds 2 tokens
@@ -398,7 +420,52 @@ class TestCache(unittest.TestCase):
             handles[0].keys_and_values()  # nothing written yet
         with self.assertRaises(ValueError):
             cache.rollback([1])  # one count per sequence
-        self.assertEqual(cache.lengths, [2, 0])
+        for sequences in ([-1], [2]):
+            with self.assertRaises(ValueError):
+                cache.remove_sequences(sequences)
+        self.assertEqual(cache.lengths, [2, 2])
+
+    def test_copy_refusals(self):
+        cache = ModelCache([KVCache(1, 4, mx.float32, window=4)])
+        cache.add_sequence()
+        others = (
+            ModelCache([StateCache([(4,)], [mx.float32])]),  # another kind
+            ModelCache([KVCache(1, 4, mx.float32, window=4, max_rollback=2)]),
+            ModelCache([KVCache(2, 4, mx.float32, window=4)]),  # other heads
+            ModelCache([KVCache(1, 4, mx.float32, window=4)]),
+        )
+        for other in others:
+            other.add_sequence()
+        for other, sequence in zip(others, (0, 0, 0, 1)):
+            with self.assertRaises(ValueError):
+                cache.add_sequence_from(other, sequence)
+        self.assertEqual(cache.num_sequences, 1)  # the refused copies changed nothing
+
+    def test_storage_grows_and_shrinks(self):
+        layer = KVCache(1, 4, mx.float32)
+        cache = ModelCache([layer])
+        for _ in range(8):
+            cache.add_sequence()
+        # Room for a quarter more sequences, then slots in chunks of 256.
+        self.assertEqual(layer.keys.shape, (10, 1, 0, 4))
+        write_zeros(cache, 1000)
+        self.assertEqual(layer.keys.shape, (10, 1, 1024, 4))
+        # Both shrink once less than half is in use.
+        cache.remove_sequences(list(range(1, 8)))
+        self.assertEqual(layer.keys.shape, (1, 1, 1024, 4))
+        cache.rollback([999])
+        write_zeros(cache, 1)
+        self.assertEqual(layer.keys.shape, (1, 1, 256, 4))
+
+    def test_shrinking_keeps_the_data(self):
+        sequences = Sequences(self, self.llama, self.llama.layer_caches, chunk=128)
+        for n in (600, 5, 7):
+            sequences.add(tokens(n))
+        sequences.decode(tokens(3, 1))
+        sequences.remove([0])
+        sequences.decode(tokens(2, 1))  # the slots shrink from 768 to 256
+        num_slots = sequences.cache.layers[0].keys.shape[2]
+        self.assertEqual(num_slots, 256)
 
 
 if __name__ == "__main__":
