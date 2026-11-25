@@ -36,9 +36,31 @@ class ModelCache:
         self._longest.append(0)
         return sequence
 
+    def add_sequence_from(self, source: "ModelCache", sequence: int) -> int:
+        """Add a copy of ``source``'s ``sequence`` after the others and return
+        its index."""
+        if not 0 <= sequence < source.num_sequences:
+            raise ValueError(f"The source has no sequence {sequence}.")
+        kinds = [type(cache) for cache in self._caches]
+        if [type(cache) for cache in source._caches] != kinds:
+            raise ValueError("The source's layer caches differ from these.")
+        new = self.add_sequence()
+        try:
+            for cache, source_cache in zip(self._caches, source._caches):
+                cache.copy_sequence(new, source=source_cache, source_sequence=sequence)
+        except ValueError:
+            self.remove_sequences([new])
+            raise
+        self.lengths[new] = source.lengths[sequence]
+        self._longest[new] = source._longest[sequence]
+        return new
+
     def remove_sequences(self, sequences: Sequence[int]) -> list[int]:
         """The last sequences move into the gaps. Returns the old index of each
         remaining sequence."""
+        for sequence in sequences:
+            if not 0 <= sequence < self.num_sequences:
+                raise ValueError(f"The cache has no sequence {sequence}.")
         remaining = list(range(self.num_sequences))
         for sequence in sorted(set(sequences), reverse=True):
             remaining[sequence] = remaining[-1]
@@ -49,30 +71,25 @@ class ModelCache:
         self._longest = [self._longest[old] for old in remaining]
         return remaining
 
-    def begin(self, num_tokens: int, *, sequence: int | None = None) -> list[Any]:
-        """Start a forward of ``num_tokens`` tokens for every sequence, or one.
-        Returns the handles to pass to the model."""
+    def begin(self, num_tokens: int) -> list[Any]:
+        """Start a forward of ``num_tokens`` tokens for every sequence. Returns
+        the handles to pass to the model."""
         if num_tokens < 1:
             raise ValueError(f"A forward adds at least 1 token, not {num_tokens}.")
         if self.num_sequences == 0:
             raise ValueError("The cache has no sequences.")
-        if sequence is None:
-            sequences = slice(0, self.num_sequences)
-        elif 0 <= sequence < self.num_sequences:
-            sequences = slice(sequence, sequence + 1)
-        else:
-            raise ValueError(f"The cache has no sequence {sequence}.")
-        starts = tuple(self.lengths[sequences])
-        span = TokenSpan(sequences, starts, num_tokens, mx.array(starts))
+        starts = tuple(self.lengths)
+        span = TokenSpan(starts, num_tokens, mx.array(starts))
         handles: list[Any] = []
         for entry in self.layers:
             if isinstance(entry, tuple):
                 handles.append(tuple(cache.begin(span) for cache in entry))
             else:
                 handles.append(entry.begin(span))
-        for b in range(sequences.start, sequences.stop):
-            self.lengths[b] += num_tokens
-            self._longest[b] = max(self._longest[b], self.lengths[b])
+        self.lengths = [length + num_tokens for length in self.lengths]
+        self._longest = [
+            max(most, length) for most, length in zip(self._longest, self.lengths)
+        ]
         return handles
 
     def rollback(self, num_tokens: Sequence[int]) -> None:
@@ -89,9 +106,12 @@ class ModelCache:
                 )
         new_lengths = [length - n for length, n in zip(self.lengths, num_tokens)]
         for cache in self._caches:
-            cache.check_rollback(
+            if not cache.can_rollback(
                 lengths=self.lengths, new_lengths=new_lengths, longest=self._longest
-            )
+            ):
+                raise ValueError(
+                    f"{type(cache).__name__} cannot roll back to {new_lengths} tokens."
+                )
         self.lengths = new_lengths
 
     @property
