@@ -1,9 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
 from collections.abc import Sequence
-from typing import Any
 
 import mlx.core as mx
+from mlx.utils import tree_flatten, tree_map
 
 from mlx_lm.cache.layers import LayerCache, LayerCacheHandle, TokenSpan
 
@@ -17,12 +17,7 @@ class ModelCache:
 
     def __init__(self, layers: Sequence[LayerEntry]):
         self._layers = list(layers)
-        self._caches: list[LayerCache] = []
-        for entry in self._layers:
-            if isinstance(entry, tuple):
-                self._caches.extend(entry)
-            else:
-                self._caches.append(entry)
+        self._caches: list[LayerCache] = [cache for _, cache in tree_flatten(layers)]
 
         self.lengths: list[int] = []
         self._longest: list[int] = []
@@ -69,12 +64,7 @@ class ModelCache:
 
         starts = tuple(self.lengths)
         span = TokenSpan(starts, num_tokens, mx.array(starts))
-        handles: list[Any] = []
-        for entry in self._layers:
-            if isinstance(entry, tuple):
-                handles.append(tuple(cache.begin(span) for cache in entry))
-            else:
-                handles.append(entry.begin(span))
+        handles = tree_map(lambda cache: cache.begin(span), self._layers)
 
         self.lengths = [length + num_tokens for length in self.lengths]
         self._longest = [
