@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -108,3 +109,11 @@ class TransformerBlock(nn.Module):
         r = self.feed_forward(self.ffn_norm(h))
         out = h + r
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.attention.n_kv_heads,
+            key_dim=self.attention.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )

@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -101,3 +102,11 @@ class DecoderLayer(nn.Module):
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )

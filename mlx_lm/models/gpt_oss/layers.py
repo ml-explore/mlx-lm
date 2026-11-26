@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI
 from mlx_lm.layers.moe import SwitchGLU
@@ -21,7 +22,7 @@ __all__ = [
 
 
 class AttentionBlock(nn.Module):
-    def __init__(self, config: ModelArgs):
+    def __init__(self, config: ModelArgs, *, layer_type: str):
         super().__init__()
 
         self.head_dim = config.head_dim
@@ -30,6 +31,10 @@ class AttentionBlock(nn.Module):
         self.num_key_value_groups = (
             config.num_attention_heads // config.num_key_value_heads
         )
+
+        self.window = None
+        if layer_type != "full_attention":
+            self.window = config.sliding_window
 
         self.sinks = mx.zeros((config.num_attention_heads,))
 
@@ -130,9 +135,9 @@ class MLPBlock(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, config: ModelArgs):
+    def __init__(self, config: ModelArgs, *, layer_type: str):
         super().__init__()
-        self.self_attn = AttentionBlock(config)
+        self.self_attn = AttentionBlock(config, layer_type=layer_type)
         self.mlp = MLPBlock(config)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
@@ -150,3 +155,12 @@ class TransformerBlock(nn.Module):
         x = self.mlp(x)
         x = residual + x
         return x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.num_key_value_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

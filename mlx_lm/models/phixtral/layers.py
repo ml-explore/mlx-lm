@@ -5,6 +5,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchMLP
 from mlx_lm.models.phixtral.config import ModelArgs
@@ -33,6 +34,7 @@ class RoPEAttention(nn.Module):
         super().__init__()
 
         self.num_heads = num_heads
+        self.head_dim = dims // num_heads
 
         self.rope = nn.RoPE(rotary_dim, traditional=False)
         self.Wqkv = nn.Linear(dims, 3 * dims)
@@ -118,6 +120,14 @@ class ParallelBlock(nn.Module):
         attn_h = self.mixer(h, mask, cache)
         ff_h = self.moe(h)
         return attn_h + ff_h + x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.mixer.num_heads,
+            key_dim=self.mixer.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
 
 
 class TransformerDecoder(nn.Module):

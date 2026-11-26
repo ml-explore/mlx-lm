@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.models.muse_glimmer.config import ModelArgs
@@ -26,6 +27,9 @@ class Attention(nn.Module):
 
         self.layer_type = args.layer_types[layer_idx]
         self.is_sliding = self.layer_type == "sliding_attention"
+        self.window = None
+        if self.is_sliding:
+            self.window = args.sliding_window
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
 
         self.q_proj = nn.Linear(dim, self.n_heads * self.head_dim, bias=False)
@@ -112,3 +116,12 @@ class DecoderLayer(nn.Module):
         h = self.mlp(h)
         h = self.post_feedforward_layernorm(h)
         return residual + h
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -50,18 +51,20 @@ class Attention(nn.Module):
         dim = args.hidden_size
         self.is_sliding_window = is_sliding_window
         if self.is_sliding_window:
+            self.window = args.sliding_window_size
             self.n_heads = n_heads = args.swa_num_attention_heads
             self.n_kv_heads = n_kv_heads = args.swa_num_key_value_heads
             self.has_sinks = args.add_swa_attention_sink_bias
-            head_dim = args.swa_head_dim
-            v_head_dim = args.swa_v_head_dim
+            self.head_dim = head_dim = args.swa_head_dim
+            self.v_head_dim = v_head_dim = args.swa_v_head_dim
             rope_theta = args.swa_rope_theta
         else:
+            self.window = None
             self.n_heads = n_heads = args.num_attention_heads
             self.n_kv_heads = n_kv_heads = args.num_key_value_heads
             self.has_sinks = args.add_full_attention_sink_bias
-            head_dim = args.head_dim
-            v_head_dim = args.v_head_dim
+            self.head_dim = head_dim = args.head_dim
+            self.v_head_dim = v_head_dim = args.v_head_dim
             rope_theta = args.rope_theta
 
         self.scale = head_dim**-0.5
@@ -236,3 +239,13 @@ class DecoderLayer(nn.Module):
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            value_dim=self.self_attn.v_head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

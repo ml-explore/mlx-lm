@@ -1,28 +1,35 @@
 # Copyright © 2026 Apple Inc.
 
+import collections.abc
 import copy
+import dataclasses
 import functools
+import io
 import math
 import unittest
+from typing import Callable
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_lm.cache import (
+    Encoding,
     KVCache,
     KVCacheHandle,
     LayerCache,
     LayerCacheHandle,
+    LayerEntry,
     ModelCache,
     QuantizedEncoding,
     StateCache,
     StateCacheHandle,
 )
 from mlx_lm.cache.kv.storage import PagedKVStorage
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
-from mlx_lm.models.cache import make_prompt_cache
 
 # Small blocks, so that tiny sequences cross block edges.
-PAGED = functools.partial(KVCache, block_size=4)
+BLOCK_SIZE = 4
 
 
 def tiny_llama(sliding_window=4, hidden_size=64):
@@ -44,6 +51,35 @@ def tiny_llama(sliding_window=4, hidden_size=64):
         ],
     )
     return llama.Model(args)
+
+
+def llama_layers(
+    model: nn.Module,
+    *,
+    max_rollback: int = 0,
+    block_size: int | None = None,
+    encoding: Encoding | None = None,
+) -> list[LayerEntry]:
+    """The caches of tiny_llama, with the storage and encoding a test asks for."""
+    layers: list[LayerEntry] = []
+    for layer in model.layers:
+        window = None
+        if layer.use_sliding:
+            window = model.model.sliding_window
+
+        attention = layer.self_attn
+        layers.append(
+            KVCache(
+                num_heads=attention.n_kv_heads,
+                key_dim=attention.head_dim,
+                dtype=mx.float32,
+                window=window,
+                max_rollback=max_rollback,
+                encoding=encoding,
+                block_size=block_size,
+            )
+        )
+    return layers
 
 
 def tiny_qwen3_next():
@@ -75,8 +111,10 @@ def tiny_qwen3_next():
     return qwen3_next.Model(args)
 
 
-def qwen3_next_layers(model, max_rollback=0, kv=KVCache):
-    # Until Qwen3-Next defines its own layer_caches.
+def qwen3_next_layers(
+    model: nn.Module, *, max_rollback: int = 0, block_size: int | None = None
+) -> list[LayerEntry]:
+    """The caches of tiny_qwen3_next, with the storage a test asks for."""
     args = model.args
     key_dim = args.linear_num_key_heads * args.linear_key_head_dim
     value_dim = args.linear_num_value_heads * args.linear_value_head_dim
@@ -93,11 +131,12 @@ def qwen3_next_layers(model, max_rollback=0, kv=KVCache):
         else:
             heads, dim = args.num_key_value_heads, args.head_dim
             layers.append(
-                kv(
+                KVCache(
                     num_heads=heads,
                     key_dim=dim,
                     dtype=mx.float32,
                     max_rollback=max_rollback,
+                    block_size=block_size,
                 )
             )
     return layers
@@ -142,10 +181,13 @@ def tiny_gemma3n():
     return gemma3n.Model(args)
 
 
-def gemma3n_layers(kv=KVCache):
+def gemma3n_layers(*, block_size: int | None = None) -> list[LayerEntry]:
+    """The caches of tiny_gemma3n, with the storage a test asks for."""
     return [
-        kv(num_heads=1, key_dim=16, dtype=mx.float32, window=4),
-        kv(num_heads=1, key_dim=16, dtype=mx.float32),
+        KVCache(
+            num_heads=1, key_dim=16, dtype=mx.float32, window=4, block_size=block_size
+        ),
+        KVCache(num_heads=1, key_dim=16, dtype=mx.float32, block_size=block_size),
     ]
 
 
@@ -166,7 +208,7 @@ class Sequences:
         self.history = []
 
     def alone(self, history, new):
-        cache = make_prompt_cache(self.model)
+        cache = legacy_cache.make_prompt_cache(self.model)
         self.model(mx.array(history)[None], cache=cache)
         return self.model(mx.array(new)[None], cache=cache)[0]
 
@@ -180,12 +222,12 @@ class Sequences:
 
     def add(self, prompt):
         prefill = ModelCache(self.make_prefill_layers())
-        prefill.add_sequence()
+        prefill.allocate_sequence()
         for i in range(0, len(prompt), self.chunk):
             chunk = prompt[i : i + self.chunk]
             self.model(mx.array(chunk)[None], cache=prefill.begin(len(chunk)))
         self.history.append(list(prompt))
-        return self.cache.add_sequence_from(prefill, 0)
+        return self.cache.copy_sequence_from(prefill, 0)
 
     def decode(self, new):
         logits = self.model(mx.array(new), cache=self.cache.begin(len(new[0])))
@@ -200,7 +242,7 @@ class Sequences:
                 self.history[sequence] = self.history[sequence][:-n]
 
     def remove(self, sequences):
-        order = self.cache.remove_sequences(sequences)
+        order = self.cache.free_sequences(sequences)
         self.history = [self.history[old] for old in order]
 
 
@@ -243,8 +285,133 @@ class CountCache(StateCache):
         super().__init__([()], [mx.int32])
 
     def begin(self, span):
-        self.write(0, self.read(0) + span.num_tokens)
-        return super().begin(span)
+        handle = super().begin(span)
+        handle[0] = handle[0] + span.num_tokens
+        return handle
+
+
+# What a join or a leave may leave for the next forward to evaluate: a few
+# operations for each array of a tiny model's cache.
+GRAPH_LIMIT = 64
+
+
+def held_arrays(value: object) -> list[mx.array]:
+    """The arrays ``value`` holds, metadata included: through lists, tuples and
+    dicts, and the attributes of the cache package's objects."""
+    if isinstance(value, mx.array):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        children = value
+    elif isinstance(value, dict):
+        children = value.values()
+    elif type(value).__module__.startswith("mlx_lm.cache"):
+        children = vars(value).values()
+    else:
+        return []
+    return [array for child in children for array in held_arrays(child)]
+
+
+def graph_size(arrays: collections.abc.Sequence[mx.array]) -> int:
+    """The unevaluated operations the arrays depend on."""
+    output = io.StringIO()
+    mx.export_to_dot(output, *arrays)
+    return output.getvalue().count("shape=rectangle")
+
+
+@dataclasses.dataclass(frozen=True)
+class Request:
+    """A prompt and the tokens after it. The request joins the decoding batch at
+    ``join_step`` with its last prompt token, and feeds one token a step."""
+
+    tokens: tuple[int, ...]
+    prompt_length: int
+    join_step: int
+
+    @property
+    def leave_step(self) -> int:
+        """The step that feeds the last token."""
+        return self.join_step + len(self.tokens) - self.prompt_length
+
+    def token_at(self, step: int) -> int:
+        return self.tokens[self.prompt_length - 1 + step - self.join_step]
+
+
+def own_layers(model: nn.Module) -> list[LayerEntry]:
+    return model.layer_caches(dtype=mx.float32)
+
+
+def log_probabilities(logits: mx.array) -> mx.array:
+    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
+def reference_log_probabilities(model: nn.Module, request: Request) -> mx.array:
+    """What the model gives after each token the request feeds, run over all
+    its tokens without a cache: [fed tokens, vocabulary]."""
+    logits = model(mx.array([list(request.tokens)]))[0]
+    return log_probabilities(logits[request.prompt_length - 1 :])
+
+
+def prefilled(
+    model: nn.Module,
+    request: Request,
+    *,
+    make_layers: Callable[[], list[LayerEntry]],
+) -> ModelCache:
+    """A cache of the request's own, holding its prompt but the last token,
+    never evaluated."""
+    cache = ModelCache(make_layers())
+    cache.allocate_sequence()
+
+    num_prefilled = request.prompt_length - 1
+    if num_prefilled > 0:
+        prompt = mx.array([list(request.tokens[:num_prefilled])])
+        model(prompt, cache=cache.begin(num_prefilled))
+    return cache
+
+
+def decode_batch(
+    model: nn.Module,
+    requests: collections.abc.Sequence[Request],
+    *,
+    make_layers: Callable[[], list[LayerEntry]],
+) -> tuple[list[mx.array], list[int]]:
+    """Decode the requests in one batch, evaluating only what the model gives.
+    Each request joins at its step and leaves after its last token. Returns what
+    each request got, [fed tokens, vocabulary], and the size of the graph the
+    cache held before each step."""
+    batch = ModelCache(make_layers())
+    # The request in each of the batch's sequences.
+    decoding: list[int] = []
+    outputs: list[list[mx.array]] = [[] for _ in requests]
+    sizes: list[int] = []
+
+    last_step = max(request.leave_step for request in requests)
+    for step in range(last_step + 1):
+        for index, request in enumerate(requests):
+            if step == request.join_step:
+                batch.copy_sequence_from(
+                    prefilled(model, request, make_layers=make_layers), 0
+                )
+                decoding.append(index)
+
+        sizes.append(graph_size(held_arrays(batch)))
+        inputs = mx.array([[requests[index].token_at(step)] for index in decoding])
+        logits = model(inputs, cache=batch.begin(1))[:, -1]
+        step_outputs = log_probabilities(logits)
+        mx.eval(step_outputs)
+        for sequence, index in enumerate(decoding):
+            outputs[index].append(step_outputs[sequence])
+
+        leaving = [
+            sequence
+            for sequence, index in enumerate(decoding)
+            if step == requests[index].leave_step
+        ]
+        if leaving:
+            remaining = batch.free_sequences(leaving)
+            decoding = [decoding[old] for old in remaining]
+
+    return [mx.stack(output) for output in outputs], sizes
 
 
 class TestCache(unittest.TestCase):
@@ -266,22 +433,29 @@ class TestCache(unittest.TestCase):
             cls.gemma3n.parameters(),
         )
 
-    def models(self, max_rollback=0, kv=KVCache):
+    def models(self, *, max_rollback: int = 0, block_size: int | None = None):
         """Each test model, with a function that makes its layer caches."""
         return [
-            (self.llama, lambda: self.llama.layer_caches(max_rollback, kv=kv)),
+            (
+                self.llama,
+                lambda: llama_layers(
+                    self.llama, max_rollback=max_rollback, block_size=block_size
+                ),
+            ),
             (
                 self.qwen3_next,
-                lambda: qwen3_next_layers(self.qwen3_next, max_rollback, kv=kv),
+                lambda: qwen3_next_layers(
+                    self.qwen3_next, max_rollback=max_rollback, block_size=block_size
+                ),
             ),
         ]
 
     def test_default_layer_caches(self):
-        layers = self.llama.layer_caches(max_rollback=2)
+        layers = self.llama.layer_caches(dtype=mx.float32, max_rollback=2)
         self.assertEqual([type(c) for c in layers], [KVCache] * 4)
 
         cache = ModelCache(layers)
-        cache.add_sequence()
+        cache.allocate_sequence()
         self.llama(mx.array(tokens(1, 10)), cache=cache.begin(10))
 
         # The sliding layers stop at window + max_rollback slots; the others
@@ -296,7 +470,7 @@ class TestCache(unittest.TestCase):
         layers = qwen3_next_layers(self.qwen3_next)
         self.assertEqual([type(c) for c in layers], [StateCache] * 3 + [KVCache])
         cache = ModelCache(layers)
-        cache.add_sequence()
+        cache.allocate_sequence()
         conv, state = layers[0].state
         self.assertEqual((conv.shape, state.shape), ((1, 2, 96), (1, 2, 16, 16)))
         self.assertFalse(mx.any(state).item())
@@ -310,8 +484,8 @@ class TestCache(unittest.TestCase):
                 sequences.decode(tokens(3, 1))
 
     def test_one_sequence_has_the_fast_mask(self):
-        cache = ModelCache(self.llama.layer_caches())
-        cache.add_sequence()
+        cache = self.llama.create_cache()
+        cache.allocate_sequence()
         handles = cache.begin(3)
         self.assertEqual(handles[0].make_mask(3), "causal")
         self.assertEqual(handles[1].make_mask(3, window_size=4), "causal")
@@ -320,7 +494,9 @@ class TestCache(unittest.TestCase):
 
     def test_rollback(self):
         sequences = Sequences(
-            self, self.llama, lambda: self.llama.layer_caches(max_rollback=3)
+            self,
+            self.llama,
+            lambda: self.llama.layer_caches(dtype=mx.float32, max_rollback=3),
         )
         for n in (6, 2, 4):
             sequences.add(tokens(n))
@@ -334,7 +510,9 @@ class TestCache(unittest.TestCase):
     def test_large_window_forwards(self):
         # Forwards larger than max_rollback + 1, before and after the rings wrap.
         sequences = Sequences(
-            self, self.llama, lambda: self.llama.layer_caches(max_rollback=1)
+            self,
+            self.llama,
+            lambda: self.llama.layer_caches(dtype=mx.float32, max_rollback=1),
         )
         for n in (5, 2, 9):
             sequences.add(tokens(n))
@@ -345,8 +523,8 @@ class TestCache(unittest.TestCase):
         self.assertGreater(min(sequences.cache.lengths), 5)
 
     def test_rollback_limits(self):
-        cache = ModelCache(self.llama.layer_caches(max_rollback=2))
-        cache.add_sequence()
+        cache = self.llama.create_cache(max_rollback=2)
+        cache.allocate_sequence()
         cache.begin(4)
         with self.assertRaises(ValueError):
             cache.rollback([3])  # more than max_rollback below the longest
@@ -361,7 +539,7 @@ class TestCache(unittest.TestCase):
 
     def test_full_attention_rolls_back_freely(self):
         cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
-        cache.add_sequence()
+        cache.allocate_sequence()
         cache.begin(10)
         cache.rollback([9])
         self.assertEqual(cache.lengths, (1,))
@@ -405,7 +583,7 @@ class TestCache(unittest.TestCase):
         recurrent = StateCache(((4,),), (mx.float32,))
         cache = ModelCache([(attention, recurrent)])
         for _ in range(3):
-            cache.add_sequence()
+            cache.allocate_sequence()
 
         handles = cache.begin(2)
         attention_handle, state_handle = handles[0]
@@ -417,14 +595,14 @@ class TestCache(unittest.TestCase):
         attention_handle.update_and_fetch(mx.ones((3, 1, 2, 8)), mx.ones((3, 1, 2, 8)))
         state_handle[0] = mx.arange(3, dtype=mx.float32)[:, None] * mx.ones((3, 4))
 
-        self.assertEqual(cache.remove_sequences([0]), (2, 1))
+        self.assertEqual(cache.free_sequences([0]), (2, 1))
         self.assertTrue(mx.array_equal(recurrent.state[0][0], 2 * mx.ones(4)))
         self.assertEqual(cache.lengths, (2, 2))
 
     def test_writes_are_checked(self):
         state = StateCache(((2, 96), (2, 16, 16)), (mx.float32, mx.float32))
         cache = ModelCache([KVCache(num_heads=2, key_dim=8, dtype=mx.float32), state])
-        cache.add_sequence()
+        cache.allocate_sequence()
         handles = cache.begin(1)
 
         good = mx.zeros((1, 2, 1, 8))
@@ -449,35 +627,35 @@ class TestCache(unittest.TestCase):
         counts = CountCache()
         cache = ModelCache([counts])
         for _ in range(3):
-            cache.add_sequence()
+            cache.allocate_sequence()
         cache.begin(2)
 
         other = ModelCache([CountCache()])
-        other.add_sequence()
+        other.allocate_sequence()
         other.begin(5)
-        cache.add_sequence_from(other, 0)
+        cache.copy_sequence_from(other, 0)
         self.assertEqual(counts.state[0].tolist(), [2, 2, 2, 5])
 
-        self.assertEqual(cache.remove_sequences([0]), (3, 1, 2))
+        self.assertEqual(cache.free_sequences([0]), (3, 1, 2))
         self.assertEqual(counts.state[0].tolist(), [5, 2, 2])
         with self.assertRaises(ValueError):
             cache.rollback([1, 0, 0])  # a cache with no history refuses a rollback
 
     def test_layer_cache_is_abstract(self):
         class Incomplete(LayerCache):
-            def add_sequence(self, sequence):
+            def allocate_sequence(self):
                 pass
 
         with self.assertRaises(TypeError):
             Incomplete()  # begin, can_rollback, copy_sequence, ... are missing
 
     def test_refusals(self):
-        cache = ModelCache(self.llama.layer_caches())
+        cache = self.llama.create_cache()
         with self.assertRaises(ValueError):
             cache.begin(1)  # no sequences
 
-        cache.add_sequence()
-        cache.add_sequence()
+        cache.allocate_sequence()
+        cache.allocate_sequence()
         with self.assertRaises(ValueError):
             cache.begin(0)
 
@@ -494,7 +672,7 @@ class TestCache(unittest.TestCase):
             cache.rollback([1])  # one count per sequence
         for sequences in ([-1], [2]):
             with self.assertRaises(ValueError):
-                cache.remove_sequences(sequences)
+                cache.free_sequences(sequences)
 
         self.assertEqual(cache.lengths, (2, 2))
 
@@ -502,7 +680,7 @@ class TestCache(unittest.TestCase):
         cache = ModelCache(
             [KVCache(num_heads=1, key_dim=4, dtype=mx.float32, window=4)]
         )
-        cache.add_sequence()
+        cache.allocate_sequence()
 
         others = (
             ModelCache([StateCache([(4,)], [mx.float32])]),  # another kind
@@ -523,16 +701,16 @@ class TestCache(unittest.TestCase):
             ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32, window=4)]),
         )
         for other in others:
-            other.add_sequence()
+            other.allocate_sequence()
 
         for other, sequence in zip(others, (0, 0, 0, 1), strict=True):
             with self.assertRaises(ValueError):
-                cache.add_sequence_from(other, sequence)
+                cache.copy_sequence_from(other, sequence)
         self.assertEqual(cache.num_sequences, 1)  # the refused copies changed nothing
 
     def test_deep_copy(self):
         cache = ModelCache(qwen3_next_layers(self.qwen3_next))
-        cache.add_sequence()
+        cache.allocate_sequence()
         self.qwen3_next(mx.array(tokens(1, 3)), cache=cache.begin(3))
 
         clone = copy.deepcopy(cache)
@@ -541,34 +719,36 @@ class TestCache(unittest.TestCase):
 
     def test_quantized_keys_and_values(self):
         model = self.quantizable_llama
-        kv = functools.partial(
-            KVCache, encoding=QuantizedEncoding(bits=8, group_size=32)
+        encoding = QuantizedEncoding(bits=8, group_size=32)
+        sequences = Sequences(
+            self, model, lambda: llama_layers(model, encoding=encoding), atol=0.05
         )
-        sequences = Sequences(self, model, lambda: model.layer_caches(kv=kv), atol=0.05)
         for n in (5, 3, 7):
             sequences.add(tokens(n))
         for _ in range(6):  # the rings wrap
             sequences.decode(tokens(3, 1))
 
         full = KVCache(num_heads=2, key_dim=32, dtype=mx.float32)
-        quantized = kv(num_heads=2, key_dim=32, dtype=mx.float32)
+        quantized = KVCache(
+            num_heads=2, key_dim=32, dtype=mx.float32, encoding=encoding
+        )
         for layer in (full, quantized):
             cache = ModelCache([layer])
-            cache.add_sequence()
+            cache.allocate_sequence()
             x = mx.random.normal((1, 2, 300, 32))
             cache.begin(300)[0].update_and_fetch(x, x)
         self.assertLess(3 * quantized.nbytes, full.nbytes)
 
     def test_copies_encode(self):
         prefill = ModelCache([KVCache(num_heads=1, key_dim=32, dtype=mx.float32)])
-        prefill.add_sequence()
+        prefill.allocate_sequence()
         keys = mx.random.normal((1, 1, 5, 32))
         prefill.begin(5)[0].update_and_fetch(keys, keys)
 
         encoding = QuantizedEncoding(bits=8, group_size=32)
         target = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, encoding=encoding)
         batch = ModelCache([target])
-        batch.add_sequence_from(prefill, 0)
+        batch.copy_sequence_from(prefill, 0)
 
         packed, scales, biases = target.state[:3]
         self.assertEqual(packed.dtype, mx.uint32)
@@ -580,7 +760,7 @@ class TestCache(unittest.TestCase):
         layer = KVCache(num_heads=1, key_dim=4, dtype=mx.float32)
         cache = ModelCache([layer])
         for _ in range(8):
-            cache.add_sequence()
+            cache.allocate_sequence()
 
         # One entry per sequence, and slots in chunks of 256.
         self.assertEqual(layer.state[0].shape, (8, 1, 0, 4))
@@ -589,7 +769,7 @@ class TestCache(unittest.TestCase):
 
         # Sequences that leave take their entries along; the slots shrink once
         # less than half of them is in use.
-        cache.remove_sequences(list(range(1, 8)))
+        cache.free_sequences(list(range(1, 8)))
         self.assertEqual(layer.state[0].shape, (1, 1, 1024, 4))
         cache.rollback([999])
         write_zeros(cache, 1)
@@ -597,7 +777,9 @@ class TestCache(unittest.TestCase):
 
     def test_rings_grow_and_shrink(self):
         model = self.wide_llama  # windows of 600
-        sequences = Sequences(self, model, model.layer_caches, chunk=256)
+        sequences = Sequences(
+            self, model, lambda: model.layer_caches(dtype=mx.float32), chunk=256
+        )
         for n in (1000, 5, 7):
             sequences.add(tokens(n))
         ring = sequences.layers[1]
@@ -609,7 +791,12 @@ class TestCache(unittest.TestCase):
         self.assertEqual(ring.state[0].shape, (2, 2, 256, 16))
 
     def test_shrinking_keeps_the_data(self):
-        sequences = Sequences(self, self.llama, self.llama.layer_caches, chunk=128)
+        sequences = Sequences(
+            self,
+            self.llama,
+            lambda: self.llama.layer_caches(dtype=mx.float32),
+            chunk=128,
+        )
         for n in (600, 5, 7):
             sequences.add(tokens(n))
 
@@ -621,7 +808,7 @@ class TestCache(unittest.TestCase):
 
     def test_paged_matches_alone(self):
         dense = self.models()
-        paged = self.models(kv=PAGED)
+        paged = self.models(block_size=BLOCK_SIZE)
         for (model, make_layers), (_, make_prefill_layers) in zip(
             paged, dense, strict=True
         ):
@@ -647,8 +834,10 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(
             self,
             model,
-            lambda: model.layer_caches(max_rollback=3, kv=PAGED),
-            make_prefill_layers=lambda: model.layer_caches(max_rollback=3),
+            lambda: llama_layers(model, max_rollback=3, block_size=BLOCK_SIZE),
+            make_prefill_layers=lambda: model.layer_caches(
+                dtype=mx.float32, max_rollback=3
+            ),
         )
         for n in (6, 2, 4):
             sequences.add(tokens(n))
@@ -665,7 +854,7 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(
             self,
             self.gemma3n,
-            lambda: gemma3n_layers(PAGED),
+            lambda: gemma3n_layers(block_size=BLOCK_SIZE),
             make_prefill_layers=gemma3n_layers,
         )
         for n in (5, 3):
@@ -678,16 +867,16 @@ class TestCache(unittest.TestCase):
         batch = Sequences(
             self,
             model,
-            lambda: model.layer_caches(kv=PAGED),
-            make_prefill_layers=model.layer_caches,
+            lambda: llama_layers(model, block_size=BLOCK_SIZE),
+            make_prefill_layers=lambda: model.layer_caches(dtype=mx.float32),
         )
         for n in (9, 4):
             batch.add(tokens(n))
         batch.decode(tokens(2, 3))
 
         # A sequence copied out of the paged batch carries on in a dense cache.
-        alone = Sequences(self, model, model.layer_caches)
-        alone.cache.add_sequence_from(batch.cache, 1)
+        alone = Sequences(self, model, lambda: model.layer_caches(dtype=mx.float32))
+        alone.cache.copy_sequence_from(batch.cache, 1)
         alone.history.append(batch.history[1])
         alone.decode(tokens(1, 2))
 
@@ -695,31 +884,170 @@ class TestCache(unittest.TestCase):
         layer = KVCache(num_heads=1, key_dim=4, dtype=mx.float32, block_size=16)
         cache = ModelCache([layer])
         for _ in range(8):
-            cache.add_sequence()
+            cache.allocate_sequence()
         write_zeros(cache, 128)
 
         bytes_per_token = 2 * 4 * 4  # keys and values of one head of 4 floats
         self.assertEqual(layer.nbytes, 8 * 128 * bytes_per_token)
 
         # Most of the pool is free once 7 leave: it shrinks to the one left.
-        cache.remove_sequences(list(range(1, 8)))
+        cache.free_sequences(list(range(1, 8)))
         self.assertEqual(layer.nbytes, 128 * bytes_per_token)
 
     def test_paged_quantized(self):
         model = self.quantizable_llama
         encoding = QuantizedEncoding(bits=8, group_size=32)
-        kv = functools.partial(KVCache, encoding=encoding, block_size=4)
         sequences = Sequences(
             self,
             model,
-            lambda: model.layer_caches(kv=kv),
-            make_prefill_layers=model.layer_caches,
+            lambda: llama_layers(model, block_size=BLOCK_SIZE, encoding=encoding),
+            make_prefill_layers=lambda: model.layer_caches(dtype=mx.float32),
             atol=0.05,
         )
         for n in (5, 3, 7):
             sequences.add(tokens(n))
         for _ in range(6):
             sequences.decode(tokens(3, 1))
+
+    def test_requests_joining_a_decoding_batch(self):
+        # The path of #1845: each request is prefilled in a cache of its own and
+        # joins the decoding batch with its last prompt token, and only what the
+        # model gives is evaluated. Lazily updated lengths grew the graph at
+        # every step there. No array the cache holds may carry a growing graph
+        # here, and each request must decode as it does without a cache.
+
+        # The count must see unevaluated operations, or the checks pass vacuously.
+        lazy = mx.ones((2,)) + 1
+        self.assertGreater(graph_size([lazy]), 0)
+        mx.eval(lazy)
+        self.assertEqual(graph_size([lazy]), 0)
+
+        mx.random.seed(0)
+        schedule = (
+            # Prompt length, number of tokens, join step.
+            (6, 31, 0),
+            # Nothing to prefill: the request joins empty, and leaves at step 8.
+            (1, 7, 2),
+            (4, 26, 3),
+            # Takes the second request's place, and leaves at step 14.
+            (3, 8, 9),
+        )
+        requests = tuple(
+            Request(
+                tokens=tuple(mx.random.randint(0, 64, (num_tokens,)).tolist()),
+                prompt_length=prompt_length,
+                join_step=join_step,
+            )
+            for prompt_length, num_tokens, join_step in schedule
+        )
+        # Steps 16 to 25: the first and third requests decode, nothing joins or
+        # leaves, and step 15 evaluated what the last leave did.
+        settled = slice(16, 26)
+
+        # Each model, with what makes its caches from it.
+        cases = (
+            ("qwen3_next", tiny_qwen3_next, own_layers),
+            (
+                "qwen3_next paged",
+                tiny_qwen3_next,
+                functools.partial(qwen3_next_layers, block_size=BLOCK_SIZE),
+            ),
+            ("llama with windows", tiny_llama, own_layers),
+            (
+                "llama with windows, paged",
+                tiny_llama,
+                functools.partial(llama_layers, block_size=BLOCK_SIZE),
+            ),
+        )
+        for name, build, layers_of in cases:
+            with self.subTest(name):
+                mx.random.seed(1)
+                model = build()
+                mx.eval(model.parameters())
+
+                make_layers = functools.partial(layers_of, model)
+                outputs, sizes = decode_batch(model, requests, make_layers=make_layers)
+                _, sizes_alone = decode_batch(
+                    model, requests[:1], make_layers=make_layers
+                )
+
+                # Joins and leaves leave nothing behind: once settled, the
+                # batch's cache holds the graph of one request decoding alone.
+                self.assertLessEqual(max(sizes), GRAPH_LIMIT, sizes)
+                self.assertEqual(set(sizes[settled]), {sizes_alone[-1]}, sizes)
+                for request, given in zip(requests, outputs, strict=True):
+                    expected = reference_log_probabilities(model, request)
+                    self.assertTrue(mx.allclose(given, expected, atol=1e-4).item())
+
+    def test_one_cache_in_two_entries_is_refused(self):
+        layer = KVCache(num_heads=1, key_dim=4, dtype=mx.float32)
+        with self.assertRaises(ValueError):
+            ModelCache([layer, layer])
+        with self.assertRaises(ValueError):
+            ModelCache([(layer, layer)])
+
+    def test_kv_cache_arguments_are_checked(self):
+        sizes = {"num_heads": 1, "key_dim": 4, "dtype": mx.float32}
+        for arguments in ({"window": 0}, {"max_rollback": -1}, {"block_size": 0}):
+            with self.subTest(**arguments):
+                with self.assertRaises(ValueError):
+                    KVCache(**sizes, **arguments)
+
+    def test_lengths_are_read_only(self):
+        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
+        cache.allocate_sequence()
+        with self.assertRaises(AttributeError):
+            cache.lengths = (5,)
+
+    def test_depends_on(self):
+        # A pipeline stage ties its send to the cache, since a prefill evaluates
+        # only the cache. Evaluating the cache must evaluate the tied arrays and
+        # leave what the cache gives unchanged.
+        mx.random.seed(0)
+        model = tiny_qwen3_next()
+        mx.eval(model.parameters())
+        prompt = mx.random.randint(0, 64, (1, 6))
+        token = mx.random.randint(0, 64, (1, 1))
+
+        for name, block_size in (("dense", None), ("paged", BLOCK_SIZE)):
+            with self.subTest(name):
+                plain = ModelCache(qwen3_next_layers(model, block_size=block_size))
+                tied = ModelCache(qwen3_next_layers(model, block_size=block_size))
+                plain.allocate_sequence()
+                tied.allocate_sequence()
+
+                model(prompt, cache=plain.begin(prompt.shape[1]))
+                handles = tied.begin(prompt.shape[1])
+                model(prompt, cache=handles)
+
+                # A lazy array for each layer, gated delta and attention alike.
+                sent = [mx.ones((2,)) * index for index in range(len(handles))]
+                for handle, array in zip(handles, sent, strict=True):
+                    handle.depends_on(array)
+                self.assertGreater(graph_size(sent), 0)
+                mx.eval(tied.state)
+                self.assertEqual(graph_size(sent), 0)
+
+                want = model(token, cache=plain.begin(1))
+                got = model(token, cache=tied.begin(1))
+                self.assertTrue(mx.array_equal(want, got).item())
+
+    def test_legacy_depends_on(self):
+        # The old caches have the same method until they go.
+        model = tiny_qwen3_next()
+        mx.eval(model.parameters())
+        caches = legacy_cache.make_prompt_cache(model)
+        model(mx.array([[1, 2, 3]]), cache=caches)
+
+        pair = legacy_cache.CacheList(legacy_cache.KVCache(), legacy_cache.KVCache())
+        pair[0].update_and_fetch(mx.zeros((1, 2, 3, 16)), mx.zeros((1, 2, 3, 16)))
+
+        sent = [mx.ones((2,)) * index for index in range(len(caches) + 1)]
+        for cache, array in zip([*caches, pair], sent, strict=True):
+            cache.depends_on(array)
+        self.assertGreater(graph_size(sent), 0)
+        mx.eval([cache.state for cache in caches], pair[0].state)
+        self.assertEqual(graph_size(sent), 0)
 
 
 if __name__ == "__main__":

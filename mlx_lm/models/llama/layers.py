@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -18,7 +19,7 @@ __all__ = [
 
 
 class Attention(nn.Module):
-    def __init__(self, args: ModelArgs):
+    def __init__(self, args: ModelArgs, *, window: int | None = None):
         super().__init__()
 
         dim = args.hidden_size
@@ -26,6 +27,7 @@ class Attention(nn.Module):
         self.n_kv_heads = n_kv_heads = args.num_key_value_heads
 
         self.head_dim = head_dim = args.head_dim or args.hidden_size // n_heads
+        self.window = window
 
         self.scale = head_dim**-0.5
         if hasattr(args, "attention_bias"):
@@ -102,7 +104,11 @@ class TransformerBlock(nn.Module):
         self.num_attention_heads = args.num_attention_heads
         self.hidden_size = args.hidden_size
         self.use_sliding = use_sliding
-        self.self_attn = Attention(args)
+
+        window = None
+        if use_sliding:
+            window = args.sliding_window
+        self.self_attn = Attention(args, window=window)
         self.mlp = MLP(args)
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
@@ -121,3 +127,12 @@ class TransformerBlock(nn.Module):
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

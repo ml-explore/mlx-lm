@@ -5,6 +5,7 @@ from typing import Any, Optional, Union
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.cache import ArraysCache
@@ -78,6 +79,9 @@ class Attention(nn.Module):
         self.head_dim = args.head_dim
         self.scale = args.query_pre_attn_scalar**-0.5
         self.attn_logit_softcapping = args.attn_logit_softcapping
+        self.window = None
+        if args.layer_types[layer_idx] == "sliding_attention":
+            self.window = args.sliding_window
 
         self.q_proj = nn.Linear(
             dim, self.n_heads * self.head_dim, bias=args.attention_bias
@@ -334,3 +338,15 @@ class DecoderLayer(nn.Module):
         residual = h
         h = self.mlp(self.pre_feedforward_layernorm(h))
         return residual + self.post_feedforward_layernorm(h)
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+        if self.is_attention_layer:
+            return KVCache(
+                num_heads=self.self_attn.n_kv_heads,
+                key_dim=self.self_attn.head_dim,
+                dtype=dtype,
+                window=self.self_attn.window,
+                max_rollback=max_rollback,
+            )
+        conv_window = (self.local_mixer.L_cache - 1, self.local_mixer.kv_dim)
+        return StateCache((conv_window, conv_window), (dtype, dtype))

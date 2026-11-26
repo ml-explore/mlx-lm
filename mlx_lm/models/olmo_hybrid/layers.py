@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -190,6 +191,18 @@ class LinearAttentionDecoderLayer(nn.Module):
         out = h + self.mlp(self.post_attention_layernorm(h))
         return out
 
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+        """The queries', keys' and values' conv windows, then the recurrent state."""
+        del max_rollback
+        mixer = self.linear_attn
+        key_window = (mixer.conv_kernel_size - 1, mixer.key_dim)
+        value_window = (mixer.conv_kernel_size - 1, mixer.value_dim)
+        recurrent_state = (mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim)
+        return StateCache(
+            (key_window, key_window, value_window, recurrent_state),
+            (dtype, dtype, dtype, mx.float32),
+        )
+
 
 class Attention(nn.Module):
     def __init__(self, args: ModelArgs):
@@ -284,3 +297,11 @@ class FullAttentionDecoderLayer(nn.Module):
         h = x + self.post_attention_layernorm(self.self_attn(x, mask=mask, cache=cache))
         out = h + self.post_feedforward_layernorm(self.mlp(h))
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.num_key_value_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )

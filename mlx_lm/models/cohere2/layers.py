@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.cohere2.config import ModelArgs
@@ -43,6 +44,9 @@ class Attention(nn.Module):
         self.rope = nn.RoPE(head_dim, traditional=True, base=args.rope_theta)
 
         self.use_sliding_window = (layer_idx + 1) % args.sliding_window_pattern != 0
+        self.window = None
+        if self.use_sliding_window:
+            self.window = args.sliding_window
 
     def __call__(
         self,
@@ -121,3 +125,12 @@ class TransformerBlock(nn.Module):
         ff_h = self.mlp(h)
 
         return attn_h + ff_h + x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

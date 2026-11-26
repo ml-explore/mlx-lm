@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.olmo.config import ModelArgs
@@ -27,7 +28,7 @@ class TransformerBlock(nn.Module):
         self.att_norm = nn.LayerNorm(dim, affine=False)
         self.ff_norm = nn.LayerNorm(dim, affine=False)
 
-        head_dim = dim // self.n_heads
+        self.head_dim = head_dim = dim // self.n_heads
         self.scale = head_dim**-0.5
 
         self.att_proj = nn.Linear(dim, 3 * dim, bias=False)
@@ -54,6 +55,14 @@ class TransformerBlock(nn.Module):
 
         out = h + self.ff_out(swiglu(x2, x1))
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.n_heads,
+            key_dim=self.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
 
     def attend(
         self,

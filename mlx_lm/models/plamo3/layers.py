@@ -6,6 +6,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -85,6 +86,10 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.qk_dim, eps=config.rms_norm_eps, offset=1.0)
 
         self.full_attn = is_full_attention(config, layer_idx)
+        self.window = None
+        if not self.full_attn:
+            self.window = config.attention_window_size
+
         rope_base = config.rope_theta if self.full_attn else config.rope_local_theta
         scaling_config = None
         if self.full_attn and config.rope_scaling_factor not in (None, 1):
@@ -263,6 +268,15 @@ class Plamo3DecoderLayer(nn.Module):
             hidden_states = self.pre_mlp_norm(residual)
         hidden_states_mlp = self.mlp(hidden_states)
         return residual + self.post_mlp_norm(hidden_states_mlp)
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.mixer.k_num_heads,
+            key_dim=self.mixer.qk_dim,
+            dtype=dtype,
+            window=self.mixer.window,
+            max_rollback=max_rollback,
+        )
 
 
 class Plamo3Decoder(nn.Module):

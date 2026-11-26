@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -302,3 +303,16 @@ class LongcatFlashDecoderLayer(nn.Module):
                 hidden_states = hidden_states + shortcut_mlp_output
 
         return hidden_states
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+        """The latent as keys and the rope keys as values, for each attention."""
+        return tuple(
+            KVCache(
+                num_heads=1,
+                key_dim=attention.kv_lora_rank,
+                value_dim=attention.qk_rope_head_dim,
+                dtype=dtype,
+                max_rollback=max_rollback,
+            )
+            for attention in self.self_attn
+        )

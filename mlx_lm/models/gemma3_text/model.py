@@ -7,8 +7,8 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gemma3_text import checkpoint
 from mlx_lm.models.gemma3_text.config import ModelArgs
 from mlx_lm.models.gemma3_text.layers import TransformerBlock
@@ -75,9 +75,9 @@ def make_cache(args: ModelArgs):
     caches = []
     for i in range(args.num_hidden_layers):
         if i % args.sliding_window_pattern == args.sliding_window_pattern - 1:
-            caches.append(KVCache())
+            caches.append(legacy_cache.KVCache())
         else:
-            caches.append(RotatingKVCache(max_size=args.sliding_window))
+            caches.append(legacy_cache.RotatingKVCache(max_size=args.sliding_window))
     return caches
 
 

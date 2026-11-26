@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.baichuan_m1.config import ModelArgs
@@ -25,6 +26,9 @@ class Attention(nn.Module):
             raise ValueError("Layer index must be provided to Attention module.")
 
         self.is_swa = layer_idx in config.sliding_window_layers
+        self.window = None
+        if self.is_swa:
+            self.window = config.sliding_window
         self.num_heads = (
             config.num_swa_attention_heads
             if self.is_swa and config.num_swa_attention_heads
@@ -147,3 +151,19 @@ class DecoderLayer(nn.Module):
         x = x + r
         r = self.mlp(self.post_attention_layernorm(x))
         return x + r
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, max_rollback: int
+    ) -> tuple[StateCache, KVCache]:
+        """The last key and value for the convolution, then keys and values."""
+        last_token = (self.self_attn.num_kv_heads, 1, self.self_attn.head_dim)
+        return (
+            StateCache((last_token, last_token), (dtype, dtype)),
+            KVCache(
+                num_heads=self.self_attn.num_kv_heads,
+                key_dim=self.self_attn.head_dim,
+                dtype=dtype,
+                window=self.self_attn.window,
+                max_rollback=max_rollback,
+            ),
+        )

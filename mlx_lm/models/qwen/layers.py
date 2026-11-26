@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.qwen.config import ModelArgs
@@ -26,6 +27,7 @@ class Attention(nn.Module):
         self.rotary_emb = nn.RoPE(hidden_size_per_attention_head, traditional=False)
 
         proj_size = args.kv_channels * self.num_attention_heads
+        self.head_dim = args.kv_channels
 
         self.c_attn = nn.Linear(hidden_size, proj_size * 3, bias=True)
         self.c_proj = nn.Linear(hidden_size, proj_size, bias=not args.no_bias)
@@ -98,3 +100,11 @@ class TransformerBlock(nn.Module):
         x = x + residual
 
         return x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.attn.num_attention_heads,
+            key_dim=self.attn.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )

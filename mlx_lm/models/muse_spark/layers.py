@@ -6,6 +6,7 @@ import mlx.core as mx
 from mlx import nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
@@ -52,7 +53,7 @@ class InputScaleRMSNorm(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(self, args: TextArgs, *, use_rope: bool):
+    def __init__(self, args: TextArgs, *, use_rope: bool, use_sliding: bool):
         super().__init__()
 
         dim = args.hidden_size
@@ -74,6 +75,10 @@ class Attention(nn.Module):
         self.use_rope = use_rope
         if use_rope:
             self.rope = nn.RoPE(head_dim, traditional=True, base=args.rope_theta)
+
+        self.window = None
+        if use_sliding:
+            self.window = args.sliding_window
 
     def __call__(
         self,
@@ -234,7 +239,7 @@ class TransformerBlock(nn.Module):
         self.post_norm_eps = args.post_norm_eps
 
         self.input_layernorm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
-        self.self_attn = Attention(args, use_rope=use_rope)
+        self.self_attn = Attention(args, use_rope=use_rope, use_sliding=use_sliding)
         self.pre_feedforward_layernorm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
         self.mlp = MoE(args)
         self.post_feedforward_layernorm = InputScaleRMSNorm(dim, eps=args.post_norm_eps)
@@ -274,6 +279,15 @@ class TransformerBlock(nn.Module):
             post_weight=self.post_feedforward_layernorm.weight,
             post_eps=self.post_feedforward_layernorm.eps,
             next_norm=next_norm,
+        )
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
         )
 
 

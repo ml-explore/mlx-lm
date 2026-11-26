@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.dbrx.config import ModelArgs
@@ -183,6 +184,14 @@ class DecoderLayer(nn.Module):
         r, h = self.norm_attn_norm(x, mask, cache)
         out = self.ffn(h) + r
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.norm_attn_norm.attn.num_key_value_heads,
+            key_dim=self.norm_attn_norm.attn.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
 
 
 class DBRX(nn.Module):

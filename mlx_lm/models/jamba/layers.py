@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -241,3 +242,15 @@ class JambaDecoderLayer(nn.Module):
         r = x + h
         out = r + self.feed_forward(self.pre_ff_layernorm(r))
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+        if self.is_attn:
+            return KVCache(
+                num_heads=self.self_attn.num_key_value_heads,
+                key_dim=self.self_attn.head_dim,
+                dtype=dtype,
+                max_rollback=max_rollback,
+            )
+        conv_window = (self.mamba.conv_kernel_size - 1, self.mamba.intermediate_size)
+        ssm_state = (self.mamba.intermediate_size, self.mamba.ssm_state_size)
+        return StateCache((conv_window, ssm_state), (dtype, dtype))

@@ -5,11 +5,12 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchMLP
 from mlx_lm.layers.recurrent import ssm_update
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.nemotron_h.config import ModelArgs
 
 __all__ = [
@@ -102,7 +103,7 @@ class NemotronHMamba2Mixer(nn.Module):
         self,
         hidden_states: mx.array,
         mask: Optional[mx.array],
-        cache: Optional[ArraysCache] = None,
+        cache: Optional[legacy_cache.ArraysCache] = None,
     ) -> mx.array:
 
         projected = self.in_proj(hidden_states)
@@ -127,10 +128,16 @@ class NemotronHMamba2Mixer(nn.Module):
         y = self.norm(y, gate)
         return self.out_proj(y)
 
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+        del max_rollback
+        conv_window = (self.conv_kernel_size - 1, self.conv_dim)
+        ssm_state = (self.num_heads, self.head_dim, self.ssm_state_size)
+        return StateCache((conv_window, ssm_state), (dtype, mx.float32))
+
     def _conv(
         self,
         conv_input: mx.array,
-        cache: Optional[ArraysCache],
+        cache: Optional[legacy_cache.ArraysCache],
         mask: Optional[mx.array],
     ) -> mx.array:
         if mask is not None:
@@ -167,7 +174,7 @@ class NemotronHMamba2Mixer(nn.Module):
         B: mx.array,
         C: mx.array,
         dt: mx.array,
-        cache: Optional[ArraysCache],
+        cache: Optional[legacy_cache.ArraysCache],
         mask: Optional[mx.array],
     ) -> mx.array:
         batch_size, seq_len, _ = hidden_states.shape
@@ -234,7 +241,7 @@ class NemotronHAttention(nn.Module):
         self,
         x: mx.array,
         mask: Optional[mx.array] = None,
-        cache: Optional[KVCache] = None,
+        cache: Optional[legacy_cache.KVCache] = None,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -258,6 +265,14 @@ class NemotronHAttention(nn.Module):
         )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.num_key_value_heads,
+            key_dim=self.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
 
 
 @mx.compile
@@ -404,3 +419,6 @@ class NemotronHBlock(nn.Module):
             hidden_states = self.mixer(hidden_states)
 
         return x + hidden_states
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+        return self.mixer.layer_cache(dtype=dtype, max_rollback=max_rollback)

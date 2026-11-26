@@ -1,13 +1,14 @@
 # Copyright © 2023 Apple Inc.
 
-import collections.abc
+import collections
 import inspect
 from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 
-from mlx_lm.cache import KVCache, LayerEntry
+from mlx_lm.cache import LayerEntry, ModelCache
 
 __all__ = [
     "BaseModel",
@@ -34,49 +35,44 @@ class BaseModel(nn.Module):
 
     model_args: type[BaseModelArgs]
 
+    def create_cache(self, *, max_rollback: int = 0) -> ModelCache:
+        """An empty cache for this model's layers, each able to roll back
+        ``max_rollback`` tokens."""
+        return ModelCache(
+            self.layer_caches(dtype=self.activation_dtype, max_rollback=max_rollback)
+        )
+
     def layer_caches(
-        self,
-        max_rollback: int = 0,
-        *,
-        kv: collections.abc.Callable[..., KVCache] = KVCache,
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
     ) -> list[LayerEntry]:
-        """A cache per layer from the config, made by ``kv``, which picks the
-        layout and encoding of keys and values. Models with other caches
-        override this and pass ``kv`` on."""
-        args = self.args
-        num_heads = getattr(args, "num_key_value_heads", None)
-        if num_heads is None:
-            num_heads = args.num_attention_heads
+        """A cache for each of ``self.layers``, the one its ``layer_cache``
+        gives, for a model computing in ``dtype``, usually ``activation_dtype``.
+        Models whose forward pairs caches with layers differently override
+        this."""
+        return [
+            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+            for layer in self.layers
+        ]
 
-        head_dim = getattr(args, "head_dim", None)
-        if head_dim is None:
-            head_dim = args.hidden_size // args.num_attention_heads
+    @property
+    def activation_dtype(self) -> mx.Dtype:
+        """The dtype the model computes in: what its token embedding outputs."""
+        token_ids = mx.zeros((1,), dtype=mx.uint32)
+        return self._token_embedding()(token_ids).dtype
 
-        layer_types = getattr(args, "layer_types", None)
-        if layer_types is None:
-            layer_types = ["full_attention"] * args.num_hidden_layers
+    def _token_embedding(self) -> nn.Module:
+        """The shallowest embedding, the first in definition order."""
+        modules = collections.deque([self])
+        while modules:
+            module = modules.popleft()
+            if isinstance(module, (nn.Embedding, nn.QuantizedEmbedding)):
+                return module
 
-        dtype = self._activation_dtype()
-        caches = []
-        for layer_type in layer_types:
-            window = None
-            if layer_type == "sliding_attention":
-                window = args.sliding_window
-            caches.append(
-                kv(
-                    num_heads=num_heads,
-                    key_dim=head_dim,
-                    dtype=dtype,
-                    window=window,
-                    max_rollback=max_rollback,
-                )
+            # Pipeline stages keep None in place of the other stages' layers.
+            children = tree_flatten(
+                module.children(), is_leaf=lambda value: isinstance(value, nn.Module)
             )
-        return caches
-
-    def _activation_dtype(self) -> mx.Dtype:
-        for _, module in self.named_modules():
-            if isinstance(module, nn.QuantizedEmbedding):
-                return module.scales.dtype
-            if isinstance(module, nn.Embedding):
-                return module.weight.dtype
-        raise ValueError("The model has no embedding to take the dtype from.")
+            for _, child in children:
+                if isinstance(child, nn.Module):
+                    modules.append(child)
+        raise ValueError("The model has no token embedding to take the dtype from.")
