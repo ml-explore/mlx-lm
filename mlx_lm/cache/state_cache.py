@@ -1,7 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
 import collections.abc
-from typing import Any
 
 import mlx.core as mx
 
@@ -24,15 +23,24 @@ class StateCacheHandle(LayerCacheHandle):
         super().__init__()
         self._cache = cache
 
-    def make_mask(self, num_queries: int, **kwargs: Any) -> None:
-        del num_queries, kwargs
+    def make_mask(
+        self,
+        num_queries: int,
+        *,
+        return_array: bool = False,
+        window_size: int | None = None,
+    ) -> None:
+        del num_queries, return_array, window_size
         return None
 
     def __getitem__(self, index: int) -> mx.array:
-        return self._cache.read(index)
+        return self._cache._read(index)
 
     def __setitem__(self, index: int, value: mx.array) -> None:
-        self._cache.write(index, value)
+        self._cache._write(index, value)
+
+    def depends_on(self, array: mx.array) -> None:
+        self._cache._depends_on(array)
 
     def advance(self, num_tokens: int) -> None:
         del num_tokens
@@ -54,15 +62,14 @@ class StateCache(LayerCache):
             for shape, dtype in zip(self._shapes, dtypes, strict=True)
         ]
 
-    def add_sequence(self, sequence: int) -> None:
-        del sequence
+    def add_sequence(self) -> None:
         self._states = [
             mx.concatenate([state, mx.zeros((1, *shape), state.dtype)])
             for state, shape in zip(self._states, self._shapes, strict=True)
         ]
 
     def copy_sequence(
-        self, sequence: int, *, source: LayerCache, source_sequence: int, length: int
+        self, *, source: LayerCache, source_sequence: int, length: int
     ) -> None:
         del length
         if not isinstance(source, StateCache):
@@ -75,22 +82,26 @@ class StateCache(LayerCache):
             part = source_state[source_sequence : source_sequence + 1]
             shape = (1, *self._shapes[index])
             check_array(f"state {index}", part, shape=shape, dtype=state.dtype)
-            state[sequence : sequence + 1] = part
+            state[-1:] = part
 
     def begin(self, span: TokenSpan) -> StateCacheHandle:
         del span
         return StateCacheHandle(self)
 
-    def read(self, index: int) -> mx.array:
+    def _read(self, index: int) -> mx.array:
         return self._states[index]
 
-    def write(self, index: int, value: mx.array) -> None:
+    def _write(self, index: int, value: mx.array) -> None:
         state = self._states[index]
         check_array(
             f"state {index}", value, shape=tuple(state.shape), dtype=state.dtype
         )
 
         self._states[index] = value
+
+    def _depends_on(self, array: mx.array) -> None:
+        """Evaluating the first state evaluates ``array`` too."""
+        self._states[0] = mx.depends(self._states[0], array)
 
     def can_rollback(
         self,
