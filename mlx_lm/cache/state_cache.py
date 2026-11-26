@@ -62,7 +62,7 @@ class StateCache(LayerCache):
             for shape, dtype in zip(self._shapes, dtypes, strict=True)
         ]
 
-    def add_sequence(self) -> None:
+    def allocate_sequence(self) -> None:
         self._states = [
             mx.concatenate([state, mx.zeros((1, *shape), state.dtype)])
             for state, shape in zip(self._states, self._shapes, strict=True)

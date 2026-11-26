@@ -31,8 +31,8 @@ class KVStorage(abc.ABC, Generic[Encoded]):
     uses it and checks what goes in."""
 
     @abc.abstractmethod
-    def add_sequence(self) -> None:
-        """Add a sequence after the others."""
+    def allocate_sequence(self) -> None:
+        """Allocate a sequence after the others."""
 
     @abc.abstractmethod
     def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
@@ -127,7 +127,7 @@ class DenseKVStorage(KVStorage[Encoded]):
         if window is not None:
             self._ring_size = window + max_rollback
 
-    def add_sequence(self) -> None:
+    def allocate_sequence(self) -> None:
         self._resize(num_sequences=self._num_sequences + 1, num_slots=self._num_slots)
 
     def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
@@ -383,7 +383,7 @@ class PagedKVStorage(KVStorage[Encoded]):
         self._tables: list[_Table] = []
         self._free: list[int] = []
 
-    def add_sequence(self) -> None:
+    def allocate_sequence(self) -> None:
         self._tables.append(_Table())
 
     def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:

@@ -139,8 +139,8 @@ class KVCache(LayerCache, Generic[Encoded]):
                 block_size=block_size,
             )
 
-    def add_sequence(self) -> None:
-        self._storage.add_sequence()
+    def allocate_sequence(self) -> None:
+        self._storage.allocate_sequence()
 
     def copy_sequence(
         self, *, source: LayerCache, source_sequence: int, length: int

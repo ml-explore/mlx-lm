@@ -70,8 +70,8 @@ class LayerCache(abc.ABC):
     that must undo something does it in the next ``begin``."""
 
     @abc.abstractmethod
-    def add_sequence(self) -> None:
-        """Add a sequence after the others."""
+    def allocate_sequence(self) -> None:
+        """Allocate a sequence after the others."""
 
     @abc.abstractmethod
     def copy_sequence(
