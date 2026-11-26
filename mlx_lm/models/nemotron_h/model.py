@@ -5,10 +5,11 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.nemotron_h import checkpoint
 from mlx_lm.models.nemotron_h.config import ModelArgs
 from mlx_lm.models.nemotron_h.layers import NemotronHBlock
@@ -104,7 +105,17 @@ class Model(BaseModel):
         caches = []
         for l in self.layers:
             if l.block_type == "M":
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
             elif l.block_type == "*":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        """The MLP and MoE blocks have no cache, so they get no entry."""
+        return [
+            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+            for layer in self.layers
+            if layer.block_type == "M" or layer.block_type == "*"
+        ]

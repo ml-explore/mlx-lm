@@ -5,9 +5,10 @@ from typing import Any, List, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache
 from mlx_lm.models.nemotron_nas import checkpoint
 from mlx_lm.models.nemotron_nas.config import ModelArgs
 from mlx_lm.models.nemotron_nas.layers import TransformerBlock
@@ -32,9 +33,7 @@ class NemotronNASModel(nn.Module):
             for i in range(args.num_hidden_layers)
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self.num_attn_layers = sum(
-            1 for layer in self.layers if layer.self_attn is not None
-        )
+        self.num_attn_layers = sum(1 for layer in self.layers if layer.has_attention)
 
     def __call__(
         self,
@@ -50,7 +49,7 @@ class NemotronNASModel(nn.Module):
 
         cache_idx = 0
         for layer in self.layers:
-            if layer.self_attn is not None:
+            if layer.has_attention:
                 c = cache[cache_idx]
                 cache_idx += 1
             else:
@@ -92,4 +91,13 @@ class Model(BaseModel):
         return self.model.layers
 
     def make_cache(self):
-        return [KVCache() for layer in self.layers if layer.self_attn is not None]
+        return [legacy_cache.KVCache() for layer in self.layers if layer.has_attention]
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        return [
+            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+            for layer in self.layers
+            if layer.has_attention
+        ]

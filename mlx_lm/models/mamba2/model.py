@@ -5,8 +5,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.mamba2 import checkpoint
 from mlx_lm.models.mamba2.config import ModelArgs
 from mlx_lm.models.mamba2.layers import Mamba2
@@ -27,7 +27,7 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[ArraysCache]] = None
+        self, inputs: mx.array, cache: Optional[list[legacy_cache.ArraysCache]] = None
     ) -> mx.array:
         hidden = self.backbone(inputs, cache)
 
@@ -44,5 +44,7 @@ class Model(BaseModel):
     def layers(self):
         return self.backbone.layers
 
-    def make_cache(self, batch_size: int = 1) -> list[ArraysCache]:
-        return [ArraysCache(size=2) for _ in range(self.args.num_hidden_layers)]
+    def make_cache(self, batch_size: int = 1) -> list[legacy_cache.ArraysCache]:
+        return [
+            legacy_cache.ArraysCache(size=2) for _ in range(self.args.num_hidden_layers)
+        ]

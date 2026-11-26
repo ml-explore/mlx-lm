@@ -6,8 +6,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.olmo3.config import ModelArgs
 from mlx_lm.models.olmo3.layers import Olmo3DecoderLayer
 
@@ -84,7 +84,9 @@ class Model(BaseModel):
         caches = []
         for lt in self.model.layer_types:
             if lt == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             else:
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.args.sliding_window)
+                )
         return caches

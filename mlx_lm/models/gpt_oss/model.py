@@ -7,8 +7,8 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gpt_oss import checkpoint
 from mlx_lm.models.gpt_oss.config import ModelArgs
 from mlx_lm.models.gpt_oss.layers import TransformerBlock
@@ -28,7 +28,10 @@ class GptOssMoeModel(nn.Module):
             "sliding_attention",
             "full_attention",
         ] * (args.num_hidden_layers // 2)
-        self.layers = [TransformerBlock(args) for _ in range(args.num_hidden_layers)]
+        self.layers = [
+            TransformerBlock(args, layer_type=layer_type)
+            for layer_type in self.layer_types
+        ]
         self.window_size = args.sliding_window
         self.swa_idx = self.layer_types.index("sliding_attention")
         self.ga_idx = self.layer_types.index("full_attention")
@@ -131,7 +134,9 @@ class Model(BaseModel):
         caches = []
         for lt in self.model.layer_types:
             if lt == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             else:
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.args.sliding_window)
+                )
         return caches

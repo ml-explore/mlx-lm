@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.recurrent import create_ssm_mask, ssm_update
@@ -122,6 +123,12 @@ class Mamba(nn.Module):
 
         out = swiglu(z.flatten(-2), out)
         return self.out_proj(out)
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+        del max_rollback
+        conv_window = (self.conv_kernel_size - 1, self.intermediate_size)
+        ssm_state = (self.num_heads, self.hidden_size_per_head, self.d_state)
+        return StateCache((conv_window, ssm_state), (dtype, mx.float32))
 
     def _conv(
         self,
@@ -269,6 +276,14 @@ class Attention(nn.Module):
         )
         return self.o_proj(output)
 
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.k_num_heads,
+            key_dim=self.qk_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
+
 
 class MLP(nn.Module):
     def __init__(self, config: ModelArgs) -> None:
@@ -357,6 +372,9 @@ class PlamoDecoderLayer(nn.Module):
         # Residual
         hidden_states_mlp = self.post_mlp_norm(hidden_states_mlp)
         return residual + hidden_states_mlp
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+        return self.mixer.layer_cache(dtype=dtype, max_rollback=max_rollback)
 
 
 class PlamoDecoder(nn.Module):

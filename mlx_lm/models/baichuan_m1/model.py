@@ -6,11 +6,11 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.baichuan_m1 import checkpoint
 from mlx_lm.models.baichuan_m1.config import ModelArgs
 from mlx_lm.models.baichuan_m1.layers import DecoderLayer
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
 
 __all__ = [
     "BaichuanModel",
@@ -89,10 +89,12 @@ class Model(BaseModel):
         caches = []
         for i in range(len(self.model.layers)):
             is_swa = i in self.config.sliding_window_layers
-            conv_cache = ArraysCache(size=2)
+            conv_cache = legacy_cache.ArraysCache(size=2)
             if is_swa:
-                kv_cache = RotatingKVCache(max_size=self.config.sliding_window)
+                kv_cache = legacy_cache.RotatingKVCache(
+                    max_size=self.config.sliding_window
+                )
             else:
-                kv_cache = KVCache()
-            caches.append(CacheList(conv_cache, kv_cache))
+                kv_cache = legacy_cache.KVCache()
+            caches.append(legacy_cache.CacheList(conv_cache, kv_cache))
         return caches

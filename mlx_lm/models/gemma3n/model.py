@@ -6,9 +6,10 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gemma3n import checkpoint
 from mlx_lm.models.gemma3n.config import ModelArgs, TextConfig
 from mlx_lm.models.gemma3n.layers import Gemma3nDecoderLayer
@@ -211,10 +212,12 @@ class LanguageModel(nn.Module):
         caches = []
         for layer_type in self.config.layer_types[: self.first_kv_shared_layer_idx]:
             if layer_type == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             elif layer_type == "sliding_attention":
                 caches.append(
-                    RotatingKVCache(max_size=self.config.sliding_window, keep=0)
+                    legacy_cache.RotatingKVCache(
+                        max_size=self.config.sliding_window, keep=0
+                    )
                 )
             else:
                 raise NotImplementedError(f"Unknown layer type: {layer_type}")
@@ -264,3 +267,13 @@ class Model(BaseModel):
 
     def make_cache(self):
         return self.model.make_cache()
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        """Only the layers before the KV-shared ones keep keys and values."""
+        language_model = self.model.language_model
+        return [
+            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+            for layer in self.layers[: language_model.first_kv_shared_layer_idx]
+        ]

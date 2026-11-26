@@ -5,8 +5,8 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.falcon_h1 import checkpoint
 from mlx_lm.models.falcon_h1.layers import FalconH1DecoderLayer
 
@@ -100,6 +100,8 @@ class Model(BaseModel):
 
     def make_cache(self):
         return [
-            CacheList(ArraysCache(size=2), KVCache())
+            legacy_cache.CacheList(
+                legacy_cache.ArraysCache(size=2), legacy_cache.KVCache()
+            )
             for _ in range(self.args.num_hidden_layers)
         ]

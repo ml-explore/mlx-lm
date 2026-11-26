@@ -5,8 +5,8 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.plamo2 import checkpoint
 from mlx_lm.models.plamo2.config import ModelArgs
 from mlx_lm.models.plamo2.layers import PlamoDecoder, RMSNorm
@@ -81,4 +81,7 @@ class Model(BaseModel):
     def make_cache(self):
         # TODO use RotatingKVCache is not full_attn
         # full_attn = self.layer_idx in self.config.full_attention_idx
-        return [ArraysCache(size=2) if l.is_mamba else KVCache() for l in self.layers]
+        return [
+            legacy_cache.ArraysCache(size=2) if l.is_mamba else legacy_cache.KVCache()
+            for l in self.layers
+        ]

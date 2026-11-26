@@ -1,237 +1,180 @@
 # Copyright © 2026 Apple Inc.
 
-"""Every model's layer_caches give the logits its legacy cache gives."""
+"""Every model's layer_caches give the logits of the model run over the whole
+sequence without a cache: for one sequence, a token at a time after the prompt,
+and for requests that join and leave a decoding batch."""
 
-import collections.abc
+import functools
 import pkgutil
+import types
 import unittest
+from typing import Callable
 
 import mlx.core as mx
 import mlx.nn as nn
 
 import mlx_lm.models
-from mlx_lm.cache import ModelCache
-from mlx_lm.models import qwen3_5
-from mlx_lm.models.cache import make_prompt_cache
-from tests.test_cache import tiny_llama, tiny_qwen3_next
+from tests.test_cache import Request, decode_batch, reference_log_probabilities
+from tests.tiny_models import (
+    full_attention_a,
+    full_attention_b,
+    sliding_windows,
+    special,
+    state_caches,
+)
 
 PACKAGES = sorted(
     info.name for info in pkgutil.iter_modules(mlx_lm.models.__path__) if info.ispkg
 )
+# Each package has a tiny model in one group, or one group lists it as not yet
+# checked.
+GROUPS = (full_attention_a, full_attention_b, sliding_windows, state_caches, special)
+
 PROMPT_LENGTH = 7
 NUM_DECODE_STEPS = 3
+# The prompt in one forward, then in two that end on the same position.
+PROMPT_CHUNKS = ((PROMPT_LENGTH,), (4, 3))
+# No room to roll back, and the room of a speculative round, which makes window
+# layers keep more positions.
+MAX_ROLLBACKS = (0, 2)
+# Requests decoding together, as prompt length, number of tokens and join step:
+# the second has nothing to prefill, and the first two leave together.
+SCHEDULE = ((5, 9, 0), (1, 4, 1), (3, 6, 2))
 ATOL = 1e-4
+# Changing the second to last token must move the last logits by at least this
+# much, or matching them within ATOL would show little.
+HISTORY_EFFECT = 100 * ATOL
 # Below every tiny model's vocabulary.
 NUM_TOKEN_IDS = 32
 
 
-def tiny_qwen3_5() -> nn.Module:
-    text_config = {
-        "model_type": "qwen3_5_text",
-        "hidden_size": 64,
-        "num_hidden_layers": 4,
-        "intermediate_size": 64,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "vocab_size": 64,
-        "linear_num_value_heads": 2,
-        "linear_num_key_heads": 2,
-        "linear_key_head_dim": 16,
-        "linear_value_head_dim": 16,
-        "linear_conv_kernel_dim": 3,
-        "head_dim": 16,
-        "rms_norm_eps": 1e-5,
-        "max_position_embeddings": 1000,
-        "rope_parameters": {
-            "type": "default",
-            "rope_theta": 1000.0,
-            "partial_rotary_factor": 0.5,
-        },
-    }
-    args = qwen3_5.ModelArgs(model_type="qwen3_5", text_config=text_config)
-    return qwen3_5.Model(args)
+def reference_logits(model: nn.Module, tokens: mx.array) -> list[mx.array]:
+    """The logits at the prompt's last token and at each decode step, from one
+    forward over the whole sequence without a cache."""
+    logits = model(tokens)
+    num_tokens = tokens.shape[1]
+    return [logits[:, position] for position in range(PROMPT_LENGTH - 1, num_tokens)]
 
 
-# A tiny model per package, with random weights.
-TINY_MODELS: dict[str, collections.abc.Callable[[], nn.Module]] = {
-    "llama": tiny_llama,
-    "qwen3_5": tiny_qwen3_5,
-    "qwen3_next": tiny_qwen3_next,
-}
+def layer_cache_logits(
+    model: nn.Module,
+    tokens: mx.array,
+    *,
+    prompt_chunks: tuple[int, ...],
+    max_rollback: int,
+) -> list[mx.array]:
+    """The same logits through a ModelCache: the prompt in chunks, then one token
+    per forward."""
+    cache = model.create_cache(max_rollback=max_rollback)
+    cache.allocate_sequence()
 
-# Packages whose layer_caches nothing checks yet. A package leaves this set when
-# it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED = frozenset(
-    {
-        "afm7",
-        "afmoe",
-        "apertus",
-        "baichuan_m1",
-        "bailing_hybrid",
-        "bailing_moe",
-        "bailing_moe_linear",
-        "bailing_moe_v3",
-        "bitnet",
-        "cohere",
-        "cohere2",
-        "dbrx",
-        "deepseek",
-        "deepseek_v2",
-        "deepseek_v3",
-        "deepseek_v32",
-        "deepseek_v41",
-        "dots1",
-        "ernie4_5",
-        "ernie4_5_moe",
-        "exaone",
-        "exaone4",
-        "exaone_moe",
-        "falcon_h1",
-        "flint",
-        "gear",
-        "gemma",
-        "gemma2",
-        "gemma3",
-        "gemma3_text",
-        "gemma3n",
-        "gemma4",
-        "gemma4_text",
-        "glm",
-        "glm4",
-        "glm4_moe",
-        "glm4_moe_lite",
-        "glm_moe_dsa",
-        "gpt2",
-        "gpt_bigcode",
-        "gpt_neox",
-        "gpt_oss",
-        "gptj",
-        "granite",
-        "granitemoe",
-        "granitemoehybrid",
-        "helium",
-        "hunyuan",
-        "hunyuan_v1_dense",
-        "internlm2",
-        "internlm3",
-        "iquestloopcoder",
-        "jamba",
-        "kimi_k25",
-        "kimi_k3",
-        "kimi_linear",
-        "kimi_vl",
-        "klear",
-        "laguna",
-        "lfm2",
-        "lfm2_moe",
-        "lfm2_vl",
-        "lille_130m",
-        "llama4",
-        "llama4_text",
-        "longcat_flash",
-        "longcat_flash_ngram",
-        "mamba",
-        "mamba2",
-        "mellum",
-        "mimo",
-        "mimo_v2_flash",
-        "minicpm",
-        "minicpm3",
-        "minimax",
-        "minimax_m3_vl",
-        "ministral3",
-        "mistral3",
-        "mistral4",
-        "mixtral",
-        "muse_glimmer",
-        "muse_spark",
-        "nanbeige",
-        "nanochat",
-        "nemotron",
-        "nemotron_h",
-        "nemotron_nas",
-        "olmo",
-        "olmo2",
-        "olmo3",
-        "olmo_hybrid",
-        "olmoe",
-        "openelm",
-        "phi",
-        "phi3",
-        "phi3small",
-        "phimoe",
-        "phixtral",
-        "plamo",
-        "plamo2",
-        "plamo3",
-        "prism_hadamard_qwen35",
-        "qwen",
-        "qwen2",
-        "qwen2_moe",
-        "qwen2_vl",
-        "qwen3",
-        "qwen3_moe",
-        "qwen3_vl",
-        "qwen4_exp",
-        "recurrent_gemma",
-        "rwkv7",
-        "seed_oss",
-        "smollm3",
-        "spark2_5",
-        "stablelm",
-        "starcoder2",
-        "step3p5",
-        "talkie",
-        "telechat3",
-        "youtu_llm",
-    }
-)
+    start = 0
+    for chunk in prompt_chunks:
+        chunk_tokens = tokens[:, start : start + chunk]
+        last_logits = model(chunk_tokens, cache=cache.begin(chunk))[:, -1]
+        start += chunk
 
-
-def legacy_logits(model: nn.Module, tokens: mx.array) -> list[mx.array]:
-    cache = make_prompt_cache(model)
-
-    logits = [model(tokens[:, :PROMPT_LENGTH], cache=cache)[:, -1]]
-    for position in range(PROMPT_LENGTH, tokens.shape[1]):
-        step = tokens[:, position : position + 1]
-        logits.append(model(step, cache=cache)[:, -1])
-    return logits
-
-
-def layer_cache_logits(model: nn.Module, tokens: mx.array) -> list[mx.array]:
-    cache = ModelCache(model.layer_caches())
-    cache.add_sequence()
-
-    prompt = tokens[:, :PROMPT_LENGTH]
-    logits = [model(prompt, cache=cache.begin(PROMPT_LENGTH))[:, -1]]
-    for position in range(PROMPT_LENGTH, tokens.shape[1]):
+    logits = [last_logits]
+    for position in range(start, tokens.shape[1]):
         step = tokens[:, position : position + 1]
         logits.append(model(step, cache=cache.begin(1))[:, -1])
     return logits
 
 
+def scheduled_requests() -> tuple[Request, ...]:
+    return tuple(
+        Request(
+            tokens=tuple(mx.random.randint(0, NUM_TOKEN_IDS, (num_tokens,)).tolist()),
+            prompt_length=prompt_length,
+            join_step=join_step,
+        )
+        for prompt_length, num_tokens, join_step in SCHEDULE
+    )
+
+
 class TestModelCaches(unittest.TestCase):
-    def test_layer_caches_match_legacy_caches(self) -> None:
-        num_tokens = PROMPT_LENGTH + NUM_DECODE_STEPS
-        for package, build in TINY_MODELS.items():
+    def check_group(self, group: types.ModuleType) -> None:
+        for package, build in group.TINY_MODELS.items():
             with self.subTest(package=package):
-                mx.random.seed(0)
-                model = build()
-                mx.eval(model.parameters())
-                tokens = mx.random.randint(0, NUM_TOKEN_IDS, (1, num_tokens))
+                self.check_model(build)
 
-                expected = legacy_logits(model, tokens)
-                given = layer_cache_logits(model, tokens)
+    def check_model(self, build: Callable[[], nn.Module]) -> None:
+        mx.random.seed(0)
+        model = build()
+        mx.eval(model.parameters())
+        tokens = mx.random.randint(
+            0, NUM_TOKEN_IDS, (1, PROMPT_LENGTH + NUM_DECODE_STEPS)
+        )
+        expected = reference_logits(model, tokens)
 
-                for step, (want, got) in enumerate(zip(expected, given, strict=True)):
-                    close = mx.allclose(want, got, atol=ATOL).item()
-                    self.assertTrue(close, f"step {step} differs")
+        with self.subTest("the tokens before matter"):
+            num_tokens = tokens.shape[1]
+            second_to_last = mx.arange(num_tokens) == num_tokens - 2
+            changed = mx.where(second_to_last, (tokens + 1) % NUM_TOKEN_IDS, tokens)
+            effect = mx.abs(reference_logits(model, changed)[-1] - expected[-1]).max()
+            self.assertGreater(effect.item(), HISTORY_EFFECT)
 
-    def test_every_package_is_listed(self) -> None:
-        checked = set(TINY_MODELS)
-        self.assertEqual(set(PACKAGES) - checked - NOT_YET_CHECKED, set())
-        self.assertEqual(checked & NOT_YET_CHECKED, set())
-        self.assertEqual(NOT_YET_CHECKED - set(PACKAGES), set())
+        for max_rollback in MAX_ROLLBACKS:
+            for prompt_chunks in PROMPT_CHUNKS:
+                with self.subTest(
+                    max_rollback=max_rollback, prompt_chunks=prompt_chunks
+                ):
+                    given = layer_cache_logits(
+                        model,
+                        tokens,
+                        prompt_chunks=prompt_chunks,
+                        max_rollback=max_rollback,
+                    )
+                    for step, (want, got) in enumerate(
+                        zip(expected, given, strict=True)
+                    ):
+                        close = mx.allclose(want, got, atol=ATOL).item()
+                        self.assertTrue(close, f"step {step} differs")
+
+        with self.subTest(batch=SCHEDULE):
+            requests = scheduled_requests()
+            make_layers = functools.partial(
+                model.layer_caches, dtype=model.activation_dtype
+            )
+            outputs, _ = decode_batch(model, requests, make_layers=make_layers)
+            for index, (request, given) in enumerate(
+                zip(requests, outputs, strict=True)
+            ):
+                want = reference_log_probabilities(model, request)
+                close = mx.allclose(want, given, atol=ATOL).item()
+                self.assertTrue(close, f"request {index} differs")
+
+    def test_full_attention_a(self) -> None:
+        self.check_group(full_attention_a)
+
+    def test_full_attention_b(self) -> None:
+        self.check_group(full_attention_b)
+
+    def test_sliding_windows(self) -> None:
+        self.check_group(sliding_windows)
+
+    def test_state_caches(self) -> None:
+        self.check_group(state_caches)
+
+    def test_special(self) -> None:
+        self.check_group(special)
+
+    def test_mistral3_language_models(self) -> None:
+        # mistral3 runs a language model from another package.
+        for package, text_config in sliding_windows.MISTRAL3_LANGUAGE_MODELS.items():
+            with self.subTest(language_model=package):
+                build = functools.partial(
+                    sliding_windows.tiny_mistral3_with, text_config
+                )
+                self.check_model(build)
+
+    def test_every_package_is_listed_once(self) -> None:
+        listed = sorted(
+            package
+            for group in GROUPS
+            for package in (*group.TINY_MODELS, *group.NOT_YET_CHECKED)
+        )
+        self.assertEqual(listed, PACKAGES)
 
 
 if __name__ == "__main__":

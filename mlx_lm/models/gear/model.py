@@ -7,8 +7,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 from mlx_lm.models.gear import checkpoint
 from mlx_lm.models.gear.config import ModelArgs
 from mlx_lm.models.gear.layers import DecoderLayer, GearRMSNorm
@@ -125,9 +125,11 @@ class Model(BaseModel):
         caches = []
         for layer in self.layers:
             if layer.attention_type == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             elif layer.attention_type == "sliding_attention":
-                caches.append(RotatingKVCache(max_size=self.model.sliding_window))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.model.sliding_window)
+                )
             else:
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
         return caches

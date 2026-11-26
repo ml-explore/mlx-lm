@@ -5,9 +5,10 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.longcat_flash.layers import LongcatFlashDecoderLayer
 from mlx_lm.models.longcat_flash.model import Model as LongcatFlashLM
 from mlx_lm.models.longcat_flash_ngram import checkpoint
@@ -81,6 +82,21 @@ class Model(BaseModel):
         return self.model.layers
 
     def make_cache(self):
-        return [ArraysCache(size=1)] + [
-            CacheList(KVCache(), KVCache()) for _ in self.model.layers
+        return [legacy_cache.ArraysCache(size=1)] + [
+            legacy_cache.CacheList(legacy_cache.KVCache(), legacy_cache.KVCache())
+            for _ in self.model.layers
         ]
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        """The n-gram embedding's cache comes before the layers'."""
+        ngram_tokens = self.model.ngram_embeddings.layer_cache(
+            dtype=dtype, max_rollback=max_rollback
+        )
+
+        attention_caches = [
+            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+            for layer in self.layers
+        ]
+        return [ngram_tokens] + attention_caches

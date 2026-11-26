@@ -46,30 +46,17 @@ class Qwen3MoeModel(PipelineMixin, nn.Module):
         else:
             h = self.embed_tokens(inputs)
 
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
         if cache is None:
             cache = [None] * len(self.pipeline_layers)
 
         mask = create_attention_mask(h, cache[0])
 
-        # Receive from the previous process in the pipeline
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
+        h = self.pipeline_receive(h)
 
         for layer, c in zip(self.pipeline_layers, cache):
             h = layer(h, mask, c)
 
-        # Send to the next process in the pipeline
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1].keys = mx.depends(cache[-1].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
+        h = self.pipeline_send(h, cache=cache[-1])
 
         return self.norm(h)
 

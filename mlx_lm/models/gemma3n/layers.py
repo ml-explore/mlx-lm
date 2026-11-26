@@ -7,6 +7,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.gemma3n.config import TextConfig
 
@@ -34,6 +35,9 @@ class Gemma3nAttention(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int, is_kv_shared_layer: bool):
         super().__init__()
         self.is_sliding = config.layer_types[layer_idx] == "sliding_attention"
+        self.window = None
+        if self.is_sliding:
+            self.window = config.sliding_window
 
         dim = config.hidden_size
         self.n_heads = n_heads = config.num_attention_heads
@@ -339,3 +343,12 @@ class Gemma3nDecoderLayer(nn.Module):
         corrected_predictions[1:] = corrected_predictions[1:] + first_prediction
 
         return corrected_predictions
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

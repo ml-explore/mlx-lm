@@ -1,14 +1,16 @@
 # Copyright © 2025 Apple Inc.
 
+import collections.abc
 from functools import partial
 from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gemma4_text import checkpoint
 from mlx_lm.models.gemma4_text.config import ModelArgs
 from mlx_lm.models.gemma4_text.layers import DecoderLayer
@@ -16,6 +18,7 @@ from mlx_lm.models.gemma4_text.layers import DecoderLayer
 __all__ = [
     "Gemma4TextModel",
     "Model",
+    "layer_caches",
     "logit_softcap",
     "make_cache",
     "moe_quant_predicate",
@@ -231,10 +234,26 @@ def make_cache(args: ModelArgs):
     caches = []
     for i in range(first_kv_shared):
         if args.layer_types[i] == "full_attention":
-            caches.append(KVCache())
+            caches.append(legacy_cache.KVCache())
         else:
-            caches.append(RotatingKVCache(max_size=args.sliding_window, keep=0))
+            caches.append(
+                legacy_cache.RotatingKVCache(max_size=args.sliding_window, keep=0)
+            )
     return caches
+
+
+def layer_caches(
+    layers: collections.abc.Sequence[DecoderLayer],
+    *,
+    dtype: mx.Dtype,
+    max_rollback: int,
+) -> list[LayerEntry]:
+    """Only the layers before the KV-shared ones keep keys and values."""
+    return [
+        layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+        for layer in layers
+        if layer.self_attn.has_kv
+    ]
 
 
 class Model(BaseModel):
@@ -282,6 +301,11 @@ class Model(BaseModel):
 
     def make_cache(self):
         return make_cache(self.args)
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        return layer_caches(self.layers, dtype=dtype, max_rollback=max_rollback)
 
     @property
     def head_dim(self):

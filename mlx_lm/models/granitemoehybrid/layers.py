@@ -5,12 +5,13 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import ssm_update
 from mlx_lm.layers.rope import initialize_rope
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.granitemoehybrid.config import ModelArgs
 
 __all__ = [
@@ -81,7 +82,7 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
         self,
         hidden_states: mx.array,
         mask: Optional[mx.array],
-        cache: Optional[ArraysCache] = None,
+        cache: Optional[legacy_cache.ArraysCache] = None,
     ) -> mx.array:
 
         projected = self.in_proj(hidden_states)
@@ -109,7 +110,7 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
     def _conv(
         self,
         conv_input: mx.array,
-        cache: Optional[ArraysCache],
+        cache: Optional[legacy_cache.ArraysCache],
         mask: Optional[mx.array],
     ) -> mx.array:
         if mask is not None:
@@ -146,7 +147,7 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
         B: mx.array,
         C: mx.array,
         dt: mx.array,
-        cache: Optional[ArraysCache],
+        cache: Optional[legacy_cache.ArraysCache],
         mask: Optional[mx.array],
     ) -> mx.array:
         batch_size, seq_len, _ = hidden_states.shape
@@ -216,7 +217,7 @@ class GraniteMoeHybridAttention(nn.Module):
         self,
         x: mx.array,
         mask: Optional[mx.array] = None,
-        cache: Optional[KVCache] = None,
+        cache: Optional[legacy_cache.KVCache] = None,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -373,3 +374,16 @@ class GraniteMoeHybridLayer(nn.Module):
         hidden_states = residual + mlp_out * self.residual_multiplier
 
         return hidden_states
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+        if self.layer_type == "mamba":
+            mamba = self.mamba
+            conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
+            ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
+            return StateCache((conv_window, ssm_state), (dtype, mx.float32))
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )

@@ -6,11 +6,11 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.afmoe import checkpoint
 from mlx_lm.models.afmoe.config import ModelArgs
 from mlx_lm.models.afmoe.layers import DecoderLayer
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 
 __all__ = [
     "AfmoeModel",
@@ -120,9 +120,9 @@ class Model(BaseModel):
     def make_cache(self):
         return [
             (
-                RotatingKVCache(max_size=self.model.sliding_window)
+                legacy_cache.RotatingKVCache(max_size=self.model.sliding_window)
                 if layer.use_sliding
-                else KVCache()
+                else legacy_cache.KVCache()
             )
             for layer in self.layers
         ]

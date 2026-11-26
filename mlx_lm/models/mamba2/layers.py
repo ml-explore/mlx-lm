@@ -5,6 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import StateCache
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.recurrent import create_ssm_mask, ssm_update
 from mlx_lm.models.cache import ArraysCache
@@ -181,6 +182,16 @@ class ResidualBlock(nn.Module):
     ) -> mx.array:
         output = self.mixer(self.norm(x), mask, cache)
         return output + x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+        del max_rollback
+        conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.conv_dim)
+        ssm_state = (
+            self.mixer.num_heads,
+            self.mixer.head_dim,
+            self.mixer.ssm_state_size,
+        )
+        return StateCache((conv_window, ssm_state), (dtype, mx.float32))
 
 
 class Mamba2(nn.Module):

@@ -7,8 +7,8 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.granitemoehybrid import checkpoint
 from mlx_lm.models.granitemoehybrid.config import ModelArgs
 from mlx_lm.models.granitemoehybrid.layers import GraniteMoeHybridLayer
@@ -110,7 +110,7 @@ class Model(BaseModel):
         caches = []
         for layer in self.layers:
             if layer.layer_type == "mamba":
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
             elif layer.layer_type == "attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

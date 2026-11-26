@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -56,8 +57,10 @@ class Olmo3Attention(nn.Module):
         )
 
         if args.layer_types[layer_idx] != "full_attention":
+            self.window = args.sliding_window
             self.rope = nn.RoPE(self.head_dim, traditional=False, base=args.rope_theta)
         else:
+            self.window = None
             self.rope = initialize_rope(
                 self.head_dim,
                 traditional=False,
@@ -137,3 +140,12 @@ class Olmo3DecoderLayer(nn.Module):
         r = self.post_feedforward_layernorm(self.mlp(h))
         out = h + r
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.num_key_value_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            max_rollback=max_rollback,
+        )

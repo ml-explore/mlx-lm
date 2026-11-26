@@ -7,9 +7,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_linear
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.iquestloopcoder.config import ModelArgs
 from mlx_lm.models.iquestloopcoder.layers import LoopGateProjection, TransformerBlock
 
@@ -169,6 +170,22 @@ class Model(BaseModel):
         return self.model.layers
 
     def make_cache(self):
-        return [KVCache() for _ in self.layers] + [
-            RotatingKVCache(max_size=self.args.loop_window_size) for _ in self.layers
+        return [legacy_cache.KVCache() for _ in self.layers] + [
+            legacy_cache.RotatingKVCache(max_size=self.args.loop_window_size)
+            for _ in self.layers
         ]
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        """The layers run twice; the second loop keeps a window."""
+        window = self.model.loop_window_size
+
+        first_loop: list[LayerEntry] = []
+        second_loop: list[LayerEntry] = []
+        for layer in self.layers:
+            first_loop.append(layer.layer_cache(dtype=dtype, max_rollback=max_rollback))
+            second_loop.append(
+                layer.layer_cache(dtype=dtype, max_rollback=max_rollback, window=window)
+            )
+        return first_loop + second_loop

@@ -161,6 +161,12 @@ class _BaseCache:
         if v is not None and v:
             raise ValueError("This cache has no state but a state was set.")
 
+    def depends_on(self, array: mx.array) -> None:
+        """Evaluating the cache evaluates ``array`` too, as with the new caches'
+        handles; PipelineMixin.pipeline_send uses it. Caches with keys tie
+        those."""
+        self.keys = tree_map(lambda keys: mx.depends(keys, array), self.keys)
+
     def is_trimmable(self):
         return False
 
@@ -617,6 +623,9 @@ class ArraysCache(_BaseCache):
     def __getitem__(self, idx):
         return self.cache[idx]
 
+    def depends_on(self, array: mx.array) -> None:
+        self.cache[0] = mx.depends(self.cache[0], array)
+
     @property
     def state(self):
         return self.cache, self.left_padding, self.lengths
@@ -806,6 +815,9 @@ class CacheList(_BaseCache):
 
     def __getitem__(self, idx):
         return self.caches[idx]
+
+    def depends_on(self, array: mx.array) -> None:
+        self.caches[0].depends_on(array)
 
     def is_trimmable(self):
         return all(c.is_trimmable() for c in self.caches)

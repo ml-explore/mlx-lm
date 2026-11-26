@@ -8,8 +8,8 @@ from mlx.nn.layers.distributed import shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.ministral3 import checkpoint
 from mlx_lm.models.ministral3.config import ModelArgs
 from mlx_lm.models.ministral3.layers import (
@@ -81,9 +81,6 @@ class LanguageModel(PipelineMixin, nn.Module):
         else:
             h = self.embed_tokens(inputs)
 
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
         if cache is None:
             cache = [None] * len(self.pipeline_layers)
             offset = 0
@@ -105,23 +102,13 @@ class LanguageModel(PipelineMixin, nn.Module):
             self.args.rope_parameters["original_max_position_embeddings"],
         ).astype(h.dtype)
 
-        # Receive from the previous process in the pipeline
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
+        h = self.pipeline_receive(h)
 
         for l, c in zip(self.pipeline_layers, cache):
             mask = swa_mask if l.use_sliding else fa_mask
             h = l(h, attn_scale, mask, cache=c)
 
-        # Send to the next process in the pipeline
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1].keys = mx.depends(cache[-1].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
+        h = self.pipeline_send(h, cache=cache[-1])
 
         return self.norm(h)
 
@@ -223,9 +210,9 @@ class Model(BaseModel):
     def make_cache(self):
         return [
             (
-                RotatingKVCache(max_size=self.model.sliding_window)
+                legacy_cache.RotatingKVCache(max_size=self.model.sliding_window)
                 if layer.use_sliding
-                else KVCache()
+                else legacy_cache.KVCache()
             )
             for layer in self.layers
         ]

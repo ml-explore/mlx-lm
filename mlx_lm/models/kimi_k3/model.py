@@ -8,8 +8,8 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.kimi_k3 import checkpoint
 from mlx_lm.models.kimi_k3.config import ModelArgs, TextArgs
 from mlx_lm.models.kimi_k3.layers import (
@@ -107,10 +107,7 @@ class KimiK3TextModel(nn.Module):
             else:
                 h = mx.distributed.send(h.astype(boundary_dtype), dst)
             if cache[-1] is not None:
-                if hasattr(cache[-1], "keys"):
-                    cache[-1].keys = mx.depends(cache[-1].keys, h)
-                else:
-                    cache[-1][0] = mx.depends(cache[-1][0], h)
+                cache[-1].depends_on(h)
         elif blocks is not None:
             if self.training or self._output_res_w_eff is None:
                 self._output_res_w_eff = self.output_attn_res_norm.weight.astype(
@@ -346,7 +343,7 @@ class Model(BaseModel):
         caches: List[Any] = []
         for layer in self.layers:
             if layer.is_linear:
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
             else:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

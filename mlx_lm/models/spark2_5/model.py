@@ -6,8 +6,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.spark2_5 import checkpoint
 from mlx_lm.models.spark2_5.config import ModelArgs
 from mlx_lm.models.spark2_5.layers import TransformerBlock
@@ -116,9 +116,9 @@ class Model(BaseModel):
     def make_cache(self):
         return [
             (
-                RotatingKVCache(max_size=self.args.sliding_window, keep=0)
+                legacy_cache.RotatingKVCache(max_size=self.args.sliding_window, keep=0)
                 if layer.is_sliding
-                else KVCache()
+                else legacy_cache.KVCache()
             )
             for layer in self.layers
         ]

@@ -7,11 +7,11 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.bailing_moe_linear import checkpoint
 from mlx_lm.models.bailing_moe_linear.config import ModelArgs
 from mlx_lm.models.bailing_moe_linear.layers import DecoderLayer
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 
 __all__ = [
     "LanguageModel",
@@ -102,7 +102,7 @@ class Model(BaseModel):
         caches = []
         for l in self.layers:
             if l.is_global:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             else:
-                caches.append(ArraysCache(size=1))
+                caches.append(legacy_cache.ArraysCache(size=1))
         return caches

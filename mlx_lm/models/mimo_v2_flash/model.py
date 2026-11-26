@@ -6,8 +6,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.mimo_v2_flash import checkpoint
 from mlx_lm.models.mimo_v2_flash.config import ModelArgs
 from mlx_lm.models.mimo_v2_flash.layers import DecoderLayer
@@ -92,7 +92,9 @@ class Model(BaseModel):
         caches = []
         for l in self.layers:
             if l.is_sliding_window:
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window_size))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.args.sliding_window_size)
+                )
             else:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

@@ -7,8 +7,8 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.olmo_hybrid import checkpoint
 from mlx_lm.models.olmo_hybrid.config import ModelArgs
 from mlx_lm.models.olmo_hybrid.layers import (
@@ -103,7 +103,7 @@ class Model(BaseModel):
         caches = []
         for lt in self.args.layer_types:
             if lt == "linear_attention":
-                caches.append(ArraysCache(size=4))
+                caches.append(legacy_cache.ArraysCache(size=4))
             else:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

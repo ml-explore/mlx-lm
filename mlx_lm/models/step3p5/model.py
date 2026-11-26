@@ -7,8 +7,8 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.step3p5 import checkpoint
 from mlx_lm.models.step3p5.config import ModelArgs
 from mlx_lm.models.step3p5.layers import Step3p5DecoderLayer, Step3p5MLP
@@ -166,9 +166,9 @@ class Model(BaseModel):
     def make_cache(self):
         return [
             (
-                RotatingKVCache(max_size=self.args.sliding_window)
+                legacy_cache.RotatingKVCache(max_size=self.args.sliding_window)
                 if layer.is_sliding
-                else KVCache()
+                else legacy_cache.KVCache()
             )
             for layer in self.layers
         ]
