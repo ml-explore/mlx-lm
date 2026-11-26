@@ -361,8 +361,9 @@ class PagedKVStorage(KVStorage[Encoded]):
     """A pool per encoded array, of blocks of ``block_size`` tokens, and a table
     of block ids per sequence. Each pool is [blocks * block_size, heads, width],
     block b being its slots from ``b * block_size``. A sequence holds only the
-    blocks its tokens need, so adding, removing or rolling back a sequence moves
-    no keys."""
+    blocks its tokens need, so adding or rolling back a sequence moves no keys.
+    Removing one moves the blocks in use only once more than half of the pool is
+    free, to give that memory back."""
 
     def __init__(
         self,

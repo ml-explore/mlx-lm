@@ -2,7 +2,6 @@
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
@@ -37,9 +36,13 @@ class GPTBigCodeModel(nn.Module):
 
         if cache is None:
             cache = [None] * len(self.h)
-            position_ids = mx.array(np.arange(L))
-        else:
-            position_ids = mx.array(np.arange(cache[0].offset, cache[0].offset + L))
+
+        offset = 0
+        if cache[0] is not None:
+            offset = cache[0].offset
+
+        offset = mx.array(offset)
+        position_ids = mx.arange(L) + offset[..., None]
 
         mask = create_attention_mask(hidden_states, cache[0])
 

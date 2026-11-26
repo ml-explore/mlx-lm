@@ -9,12 +9,55 @@ from typing import Callable
 import mlx.nn as nn
 
 from mlx_lm.models import (
+    afm7,
+    deepseek_v32,
+    deepseek_v41,
+    glm_moe_dsa,
     iquestloopcoder,
+    llama4,
     longcat_flash,
     longcat_flash_ngram,
+    minimax_m3_vl,
     nanbeige,
     nemotron_nas,
+    qwen4_exp,
 )
+from tests.test_cache import tiny_gemma3n
+
+# DeepSeek sparse attention: latent keys of 32 dims and rope keys of 8, and an
+# indexer that keeps 4 keys per query once there are more. Prefill of one
+# sequence takes the sparse path from the first key.
+DSA_CONFIG = {
+    "vocab_size": 64,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 32,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "n_shared_experts": 1,
+    "n_routed_experts": 4,
+    "routed_scaling_factor": 1.0,
+    "num_experts_per_tok": 2,
+    "kv_lora_rank": 32,
+    "q_lora_rank": 32,
+    "qk_rope_head_dim": 8,
+    "v_head_dim": 16,
+    "qk_nope_head_dim": 16,
+    "index_n_heads": 4,
+    "index_head_dim": 16,
+    "index_topk": 4,
+    "topk_method": "noaux_tc",
+    "scoring_func": "sigmoid",
+    "norm_topk_prob": True,
+    "n_group": 1,
+    "topk_group": 1,
+    "moe_layer_freq": 1,
+    "first_k_dense_replace": 1,
+    "max_position_embeddings": 1000,
+    "rms_norm_eps": 1e-5,
+    "attention_bias": False,
+    "sparse_prefill_min_context": 0,
+}
 
 # LongCat-Flash: two attentions per layer, with latent keys of 16 dims and rope
 # keys of 8.
@@ -45,6 +88,87 @@ LONGCAT_FLASH_CONFIG = {
 }
 
 
+def tiny_afm7() -> nn.Module:
+    # The last 2 of the 4 layers attend to the keys and values of layer 1.
+    args = afm7.ModelArgs(
+        model_type="afm7",
+        vocab_size=64,
+        hidden_dim=64,
+        num_layers=4,
+        num_kv_reuse_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        hidden_dim_scale_factor=2.0,
+        rope_theta=10000.0,
+    )
+    return afm7.Model(args)
+
+
+def tiny_deepseek_v32() -> nn.Module:
+    args = deepseek_v32.ModelArgs.from_dict(
+        {
+            **DSA_CONFIG,
+            "model_type": "deepseek_v32",
+            "num_hidden_layers": 2,
+            "rope_theta": 10000.0,
+        }
+    )
+    model = deepseek_v32.Model(args)
+    # Layer 1 prefills through the masked dense path, layer 0 through the
+    # sparse one.
+    model.layers[1].self_attn.sparse_prefill = False
+    return model
+
+
+def tiny_deepseek_v41() -> nn.Module:
+    # A window of 4. Layers 1 to 3 compress groups of 2 positions and layers 4
+    # and 5 groups of 1, with index keys, top-k and candidate blocks.
+    args = deepseek_v41.ModelArgs(
+        vocab_size=64,
+        hidden_size=64,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        head_dim=32,
+        q_lora_rank=32,
+        qk_rope_head_dim=8,
+        o_groups=2,
+        o_lora_rank=16,
+        moe_intermediate_size=32,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        sliding_window=4,
+        compress_ratios=(0, 2, 2, 2, 1, 1),
+        kv_source_layer_ids=(1, 4),
+        index_source_layer_ids=(1, 2, 4, 5),
+        index_n_heads=4,
+        index_head_dim=32,
+        index_topk=3,
+        candidate_source_layer_id=4,
+        candidate_topk_blocks=2,
+        candidate_block_size=2,
+    )
+    return deepseek_v41.Model(args)
+
+
+def tiny_glm_moe_dsa() -> nn.Module:
+    # Layers 0 and 3 run an indexer, and layers 1 and 2 reuse the top-k of the
+    # layer before. Layers 1 and 3 prefill through the masked dense path, 0 and
+    # 2 through the sparse one.
+    args = glm_moe_dsa.ModelArgs.from_dict(
+        {
+            **DSA_CONFIG,
+            "model_type": "glm_moe_dsa",
+            "num_hidden_layers": 4,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "index_topk_pattern": "FSSF",
+        }
+    )
+    model = glm_moe_dsa.Model(args)
+    for layer in model.layers[1::2]:
+        layer.self_attn.sparse_prefill = False
+    return model
+
+
 def tiny_iquestloopcoder() -> nn.Module:
     # The layers run twice: the first loop keeps all keys, the second a window
     # of 4.
@@ -62,6 +186,35 @@ def tiny_iquestloopcoder() -> nn.Module:
         loop_window_size=4,
     )
     return iquestloopcoder.Model(args)
+
+
+def tiny_llama4() -> nn.Module:
+    # Chunks of 4 positions in layers 0 to 2. Layer 3 attends to everything,
+    # with a temperature that changes every 2 positions.
+    text_config = {
+        "attention_bias": False,
+        "attention_chunk_size": 4,
+        "head_dim": 16,
+        "hidden_size": 64,
+        "interleave_moe_layer_step": 2,
+        "intermediate_size": 64,
+        "intermediate_size_mlp": 128,
+        "max_position_embeddings": 1000,
+        "model_type": "llama4_text",
+        "num_attention_heads": 4,
+        "num_experts_per_tok": 1,
+        "num_hidden_layers": 4,
+        "num_key_value_heads": 2,
+        "num_local_experts": 2,
+        "rms_norm_eps": 1e-5,
+        "rope_scaling": None,
+        "rope_theta": 10000.0,
+        "use_qk_norm": True,
+        "vocab_size": 64,
+        "floor_scale": 2,
+    }
+    args = llama4.ModelArgs(model_type="llama4", text_config=text_config)
+    return llama4.Model(args)
 
 
 def tiny_longcat_flash() -> nn.Module:
@@ -83,6 +236,38 @@ def tiny_longcat_flash_ngram() -> nn.Module:
         }
     )
     return longcat_flash_ngram.Model(args)
+
+
+def tiny_minimax_m3_vl() -> nn.Module:
+    # Layer 0 attends to every key. Each query of layer 1 attends to its own
+    # block of 2 keys and to the best other one, once there are more than 2.
+    text_config = {
+        "model_type": "minimax_m3_vl",
+        "vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 32,
+        "dense_intermediate_size": 64,
+        "shared_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "rotary_dim": 8,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 2,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 1000.0,
+        "max_position_embeddings": 1000,
+        "mlp_layer_types": ["dense", "sparse"],
+        "layer_types": ["full_attention", "minimax_m3_sparse"],
+        "index_n_heads": 2,
+        "index_head_dim": 8,
+        "index_block_size": 2,
+        "index_topk_blocks": 2,
+        "index_local_blocks": 1,
+    }
+    args = minimax_m3_vl.ModelArgs(text_config=text_config)
+    return minimax_m3_vl.Model(args)
 
 
 def tiny_nanbeige() -> nn.Module:
@@ -126,26 +311,64 @@ def tiny_nemotron_nas() -> nn.Module:
     return nemotron_nas.Model(args)
 
 
+def tiny_qwen4_exp() -> nn.Module:
+    # Layers 0 and 1 are gated deltanets, layer 0 with an n-gram embedding of
+    # up to 3-grams (PLE). Past 4 keys, each query of the attention layer 2
+    # attends to its best 2 blocks of 2 keys and to its own partial block.
+    text_config = {
+        "hidden_size": 64,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "vocab_size": 64,
+        "rms_norm_eps": 1e-6,
+        "full_attention_interval": 3,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "hc_count": 4,
+        "hc_lowrank": 16,
+        "indexer_n_heads": 2,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 16,
+        "indexer_budget": 4,
+        "indexer_compress_ratio": 2,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 101,
+        "ple_embed_dim": 128,
+        "ple_layer_ids": [1],
+        "eos_token_id": 1,
+        "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.25},
+    }
+    args = qwen4_exp.ModelArgs(model_type="qwen4_exp", text_config=text_config)
+    return qwen4_exp.Model(args)
+
+
 # A tiny model per package, with random weights.
 TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
+    "afm7": tiny_afm7,
+    "deepseek_v32": tiny_deepseek_v32,
+    "deepseek_v41": tiny_deepseek_v41,
+    "gemma3n": tiny_gemma3n,
+    "glm_moe_dsa": tiny_glm_moe_dsa,
     "iquestloopcoder": tiny_iquestloopcoder,
+    "llama4": tiny_llama4,
     "longcat_flash": tiny_longcat_flash,
     "longcat_flash_ngram": tiny_longcat_flash_ngram,
+    "minimax_m3_vl": tiny_minimax_m3_vl,
     "nanbeige": tiny_nanbeige,
     "nemotron_nas": tiny_nemotron_nas,
+    "qwen4_exp": tiny_qwen4_exp,
 }
 
 # This group's packages that no tiny model checks yet. A package leaves the set
 # when it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED = frozenset(
-    {
-        "afm7",
-        "deepseek_v32",
-        "deepseek_v41",
-        "gemma3n",
-        "glm_moe_dsa",
-        "llama4",
-        "minimax_m3_vl",
-        "qwen4_exp",
-    }
-)
+NOT_YET_CHECKED: frozenset[str] = frozenset()

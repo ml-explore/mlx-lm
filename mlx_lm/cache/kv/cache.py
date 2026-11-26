@@ -45,6 +45,10 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
     def offset(self) -> mx.array:
         return self._span.offset
 
+    def qk_positions(self) -> tuple[mx.array, mx.array]:
+        """Query positions [sequences, tokens] and key positions [sequences, keys]."""
+        return self._cache._qk_positions(self._span)
+
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[Encoded, Encoded]:
@@ -163,7 +167,7 @@ class KVCache(LayerCache, Generic[Encoded]):
         )
         self._storage.place(start=start, keys=keys, values=values)
 
-    def begin(self, span: TokenSpan) -> KVCacheHandle[Encoded]:
+    def handle(self, span: TokenSpan) -> KVCacheHandle[Encoded]:
         return KVCacheHandle(self, span)
 
     def _mask(
@@ -186,12 +190,17 @@ class KVCache(LayerCache, Generic[Encoded]):
                 if not return_array:
                     return "causal"
 
-        positions = self._storage.key_positions(span)[:, None, :]
-        queries = (span.offset[:, None] + mx.arange(num_queries))[:, :, None]
-        mask = (positions >= 0) & (positions <= queries)
+        query_positions, key_positions = self._qk_positions(span)
+        queries = query_positions[:, :, None]
+        keys = key_positions[:, None, :]
+        mask = (keys >= 0) & (keys <= queries)
         if self._window is not None:
-            mask = mask & (positions > queries - self._window)
+            mask = mask & (keys > queries - self._window)
         return mask[:, None]
+
+    def _qk_positions(self, span: TokenSpan) -> tuple[mx.array, mx.array]:
+        queries = span.offset[:, None] + mx.arange(span.num_tokens)
+        return queries, self._storage.key_positions(span)
 
     def _write(
         self, span: TokenSpan, *, keys: mx.array, values: mx.array
@@ -227,20 +236,12 @@ class KVCache(LayerCache, Generic[Encoded]):
         """Evaluating the stored keys evaluates ``array`` too."""
         self._storage.depends_on(array)
 
-    def can_rollback(
-        self,
-        *,
-        lengths: tuple[int, ...],
-        new_lengths: tuple[int, ...],
-        longest: tuple[int, ...],
-    ) -> bool:
-        del lengths
+    @property
+    def max_rollback(self) -> int | None:
+        # Full attention keeps every key.
         if self._window is None:
-            return True
-        return all(
-            new_length >= most - self._max_rollback
-            for new_length, most in zip(new_lengths, longest, strict=True)
-        )
+            return None
+        return self._max_rollback
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         self._storage.keep_sequences(sequences)

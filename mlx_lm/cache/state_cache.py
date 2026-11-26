@@ -84,7 +84,7 @@ class StateCache(LayerCache):
             check_array(f"state {index}", part, shape=shape, dtype=state.dtype)
             state[-1:] = part
 
-    def begin(self, span: TokenSpan) -> StateCacheHandle:
+    def handle(self, span: TokenSpan) -> StateCacheHandle:
         del span
         return StateCacheHandle(self)
 
@@ -103,15 +103,9 @@ class StateCache(LayerCache):
         """Evaluating the first state evaluates ``array`` too."""
         self._states[0] = mx.depends(self._states[0], array)
 
-    def can_rollback(
-        self,
-        *,
-        lengths: tuple[int, ...],
-        new_lengths: tuple[int, ...],
-        longest: tuple[int, ...],
-    ) -> bool:
-        del longest
-        return new_lengths == lengths
+    @property
+    def max_rollback(self) -> int:
+        return 0
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         indices = mx.array(sequences, dtype=mx.int32)

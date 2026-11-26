@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI, ZeroCenteredRMSNorm
 from mlx_lm.layers.moe import SwitchGLU
@@ -131,8 +132,9 @@ class Attention(nn.Module):
             # consumes its keys, and nothing ever consumes its values.
             # Metal buffers are exhausted on long generations.
             if self.is_sparse_attn:
-                index_kv = [cache[1].keys, cache[1].values]
-                kv_cache.keys = mx.depends(kv_cache.keys, index_kv)
+                index_keys, index_values = cache[1].keys_and_values()
+                kv_cache.depends_on(index_keys)
+                kv_cache.depends_on(index_values)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=kv_cache, scale=self.scale, mask=mask
@@ -144,7 +146,7 @@ class Attention(nn.Module):
         self,
         x: mx.array,
         mask: Optional[mx.array],
-        offset: int,
+        offset: int | mx.array,
         cache: Optional[Any],
     ) -> Optional[mx.array]:
         """Bool mask keeping only the top-k key blocks per query."""
@@ -171,9 +173,13 @@ class Attention(nn.Module):
         q = self.index_q_norm(q).transpose(0, 2, 1, 3)
         q = self.index_rope(q, offset=offset)
 
-        # Blocks are cut over cache slots, so place queries by slot, not content.
-        qpos = mx.arange(S - L, S)
-        causal = mx.arange(S)[None] <= qpos[:, None]
+        # Blocks are cut over cache slots, so place queries by slot, not content:
+        # each sequence's position, after the left padding of a legacy batch.
+        qpos = mx.array(offset).reshape(-1, 1) + mx.arange(L)
+        left_padding = getattr(cache, "left_padding", None)
+        if left_padding is not None:
+            qpos = qpos + left_padding[:, None]
+        causal = (mx.arange(S) <= qpos[..., None])[:, None]
         scores = q.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
         # A future key must not win a block, so mask before pooling.
         per_key = mask if isinstance(mask, mx.array) else causal
@@ -185,7 +191,7 @@ class Attention(nn.Module):
             tail_score = scores[..., split:].max(axis=-1, keepdims=True)
             block_scores = mx.concatenate([block_scores, tail_score], axis=-1)
         if self.index_local_blocks > 0:
-            q_block = (qpos // block_size)[:, None]
+            q_block = (qpos // block_size)[:, None, :, None]
             ids = mx.arange(n_blocks)
             is_local = (ids <= q_block) & (ids > q_block - self.index_local_blocks)
             block_scores = mx.where(is_local, mx.inf, block_scores)
@@ -295,3 +301,24 @@ class DecoderLayer(nn.Module):
         else:
             r = r + self.mlp(self.post_attention_layernorm(r))
         return r
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+        """The attention's keys and values, then a sparse layer's index keys."""
+        attention = self.self_attn
+        keys_and_values = KVCache(
+            num_heads=attention.num_key_value_heads,
+            key_dim=attention.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
+        if not attention.is_sparse_attn:
+            return (keys_and_values,)
+
+        index_keys = KVCache(
+            num_heads=1,
+            key_dim=attention.index_head_dim,
+            value_dim=0,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
+        return keys_and_values, index_keys

@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -43,6 +44,10 @@ class Attention(nn.Module):
         self.n_kv_heads = n_kv_heads = args.num_key_value_heads
 
         self.use_rope = int((layer_idx + 1) % 4 != 0)  # rope unused for dense layers
+        # A chunked layer's chunk lies within its last chunk_size positions.
+        self.chunk_size = None
+        if self.use_rope:
+            self.chunk_size = args.attention_chunk_size
         self.attn_temperature_tuning = args.attn_temperature_tuning
         self.floor_scale = args.floor_scale
         self.attn_scale = args.attn_scale
@@ -99,15 +104,12 @@ class Attention(nn.Module):
             keys = mx.fast.rms_norm(keys, weight=None, eps=1e-6)
 
         if self.attn_temperature_tuning and not self.use_rope:
+            positions = mx.array(offset).reshape(-1, 1) + mx.arange(1, L + 1)
             attn_scales = (
-                mx.log(
-                    mx.floor(mx.arange(offset + 1, offset + L + 1) / self.floor_scale)
-                    + 1.0
-                )
-                * self.attn_scale
+                mx.log(mx.floor(positions / self.floor_scale) + 1.0) * self.attn_scale
                 + 1.0
             )
-            attn_scales = attn_scales[:, None]
+            attn_scales = attn_scales[:, None, :, None]
             queries = (queries * attn_scales).astype(queries.dtype)
 
         if cache is not None:
@@ -175,3 +177,12 @@ class TransformerBlock(nn.Module):
         r = self.feed_forward(self.post_attention_layernorm(h))
         out = h + r
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.chunk_size,
+            max_rollback=max_rollback,
+        )

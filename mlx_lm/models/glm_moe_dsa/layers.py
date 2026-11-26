@@ -4,6 +4,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.attention import (
     blocked_topk,
     min_context,
@@ -13,6 +14,7 @@ from mlx_lm.layers.attention import (
 from mlx_lm.models.deepseek_v32.layers import (
     DeepseekV32Attention,
     DeepseekV32DecoderLayer,
+    tie_index_cache,
 )
 from mlx_lm.models.glm_moe_dsa.config import ModelArgs
 
@@ -81,9 +83,7 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
 
         if sparse and topk_indices is not None:
             if self.indexer is not None and cache[0] is not None:
-                cache[0].keys = mx.depends(
-                    cache[0].keys, (cache[1].keys, cache[1].values)
-                )
+                tie_index_cache(cache)
             out = sparse_attention(
                 self, q_nope, q_pe, kv_latent, k_pe, topk_indices, mask, B, L
             )
@@ -117,8 +117,8 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
 
         # Ensure the indexer cache is evaluated even if the topk_indices are unused
         # to keep the graph from getting too large
-        if self.indexer is not None and cache is not None and cache[0] is not None:
-            cache[0].keys = mx.depends(cache[0].keys, (cache[1].keys, cache[1].values))
+        if self.indexer is not None and cache[0] is not None:
+            tie_index_cache(cache)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -163,3 +163,11 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r, topk_indices
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+        """A shared layer runs no indexer: it keeps only the latent and rope
+        keys."""
+        attention = self.self_attn
+        if attention.indexer is not None:
+            return super().layer_cache(dtype=dtype, max_rollback=max_rollback)
+        return (attention.latent_cache(dtype=dtype, max_rollback=max_rollback),)

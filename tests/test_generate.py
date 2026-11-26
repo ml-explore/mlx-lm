@@ -17,9 +17,10 @@ from mlx_lm.generate import (
     speculative_generate_step,
     stream_generate,
 )
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.utils import load
+from tests.test_cache import tiny_qwen3_next
 
 
 class TestGenerate(unittest.TestCase):
@@ -163,6 +164,98 @@ class TestGenerate(unittest.TestCase):
                     prompt, model, draft, num_draft_tokens=num_draft_tokens, **kwargs
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
+
+    def test_generate_step_with_a_model_cache(self):
+        # Two turns in one ModelCache give the tokens of two turns in the legacy
+        # caches.
+        turns = [
+            mx.array(self.tokenizer.encode("Write a story about Einstein")),
+            mx.array(self.tokenizer.encode(" Now a poem about him.")),
+        ]
+        model_cache = self.model.create_cache()
+        generated = []
+        for prompt_cache in (make_prompt_cache(self.model), model_cache):
+            tokens = []
+            for prompt in turns:
+                for token, _ in generate_step(
+                    prompt, self.model, max_tokens=8, prompt_cache=prompt_cache
+                ):
+                    tokens.append(token)
+            generated.append(tokens)
+
+        self.assertEqual(generated[0], generated[1])
+        # Each turn's prompt and the 8 tokens generated after it.
+        expected_length = sum(len(prompt) + 8 for prompt in turns)
+        self.assertEqual(model_cache.lengths, (expected_length,))
+
+    def test_speculative_with_model_caches(self):
+        model = self.model
+
+        # Always proposes token 0, so the model rejects the drafts and both
+        # caches roll back.
+        class RejectedDraft:
+            def __call__(self, inputs, cache=None):
+                return model(inputs, cache=cache).at[..., 0].add(1e4)
+
+        prompt = mx.array(self.tokenizer.encode("Write a story about Einstein"))
+        expected = [t for t, _ in generate_step(prompt, model, max_tokens=16)]
+        for draft in [model, RejectedDraft()]:
+            for num_draft_tokens in [0, 2]:
+                gen = speculative_generate_step(
+                    prompt,
+                    model,
+                    draft,
+                    num_draft_tokens=num_draft_tokens,
+                    max_tokens=16,
+                    prompt_cache=model.create_cache(max_rollback=num_draft_tokens),
+                    drafter_cache=model.create_cache(max_rollback=num_draft_tokens),
+                )
+                self.assertEqual([t for t, _, _ in gen], expected)
+
+    def test_speculative_refuses_a_cache_that_cannot_roll_back(self):
+        # Refused before the first forward: a state can't roll back yet.
+        model = tiny_qwen3_next()
+        gen = speculative_generate_step(
+            mx.array([1, 2, 3]),
+            model,
+            model,
+            num_draft_tokens=2,
+            prompt_cache=model.create_cache(),
+        )
+        with self.assertRaises(ValueError):
+            next(gen)
+
+    def test_model_cache_refusals(self):
+        prompt = mx.array([1, 2, 3])
+        two_sequences = self.model.create_cache()
+        two_sequences.allocate_sequence()
+        two_sequences.allocate_sequence()
+        refused = [
+            # The legacy caches' options.
+            generate_step(
+                prompt, self.model, prompt_cache=self.model.create_cache(), kv_bits=4
+            ),
+            generate_step(
+                prompt,
+                self.model,
+                prompt_cache=self.model.create_cache(),
+                max_kv_size=64,
+            ),
+            # Generation continues one sequence.
+            generate_step(prompt, self.model, prompt_cache=two_sequences),
+            # A legacy list holds both models' caches.
+            speculative_generate_step(
+                prompt,
+                self.model,
+                self.model,
+                prompt_cache=make_prompt_cache(self.model)
+                + make_prompt_cache(self.model),
+                drafter_cache=self.model.create_cache(),
+            ),
+        ]
+        for gen in refused:
+            with self.assertRaises(ValueError):
+                next(gen)
 
     def test_stream_generate_input_embeddings(self):
         sampler = make_sampler(temp=0.0)  # determinate sampler

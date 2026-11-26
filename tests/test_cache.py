@@ -225,12 +225,17 @@ class Sequences:
         prefill.allocate_sequence()
         for i in range(0, len(prompt), self.chunk):
             chunk = prompt[i : i + self.chunk]
-            self.model(mx.array(chunk)[None], cache=prefill.begin(len(chunk)))
+            self.model(
+                mx.array(chunk)[None],
+                cache=prefill.allocate_tokens(num_tokens=len(chunk)),
+            )
         self.history.append(list(prompt))
         return self.cache.copy_sequence_from(prefill, 0)
 
     def decode(self, new):
-        logits = self.model(mx.array(new), cache=self.cache.begin(len(new[0])))
+        logits = self.model(
+            mx.array(new), cache=self.cache.allocate_tokens(num_tokens=len(new[0]))
+        )
         self.check(logits, new)
         for sequence, tokens in enumerate(new):
             self.history[sequence] += tokens
@@ -275,7 +280,7 @@ def check_blocks(test, layers, lengths):
 def write_zeros(cache, num_tokens):
     """A forward over a cache with one KVCache of 1 head and 4 dims."""
     zeros = mx.zeros((cache.num_sequences, 1, num_tokens, 4))
-    cache.begin(num_tokens)[0].update_and_fetch(zeros, zeros)
+    cache.allocate_tokens(num_tokens=num_tokens)[0].update_and_fetch(zeros, zeros)
 
 
 class CountCache(StateCache):
@@ -284,8 +289,8 @@ class CountCache(StateCache):
     def __init__(self):
         super().__init__([()], [mx.int32])
 
-    def begin(self, span):
-        handle = super().begin(span)
+    def handle(self, span):
+        handle = super().handle(span)
         handle[0] = handle[0] + span.num_tokens
         return handle
 
@@ -365,7 +370,7 @@ def prefilled(
     num_prefilled = request.prompt_length - 1
     if num_prefilled > 0:
         prompt = mx.array([list(request.tokens[:num_prefilled])])
-        model(prompt, cache=cache.begin(num_prefilled))
+        model(prompt, cache=cache.allocate_tokens(num_tokens=num_prefilled))
     return cache
 
 
@@ -396,7 +401,7 @@ def decode_batch(
 
         sizes.append(graph_size(held_arrays(batch)))
         inputs = mx.array([[requests[index].token_at(step)] for index in decoding])
-        logits = model(inputs, cache=batch.begin(1))[:, -1]
+        logits = model(inputs, cache=batch.allocate_tokens(num_tokens=1))[:, -1]
         step_outputs = log_probabilities(logits)
         mx.eval(step_outputs)
         for sequence, index in enumerate(decoding):
@@ -456,7 +461,7 @@ class TestCache(unittest.TestCase):
 
         cache = ModelCache(layers)
         cache.allocate_sequence()
-        self.llama(mx.array(tokens(1, 10)), cache=cache.begin(10))
+        self.llama(mx.array(tokens(1, 10)), cache=cache.allocate_tokens(num_tokens=10))
 
         # The sliding layers stop at window + max_rollback slots; the others
         # grow in chunks of 256.
@@ -486,11 +491,11 @@ class TestCache(unittest.TestCase):
     def test_one_sequence_has_the_fast_mask(self):
         cache = self.llama.create_cache()
         cache.allocate_sequence()
-        handles = cache.begin(3)
+        handles = cache.allocate_tokens(num_tokens=3)
         self.assertEqual(handles[0].make_mask(3), "causal")
         self.assertEqual(handles[1].make_mask(3, window_size=4), "causal")
         self.llama(mx.array(tokens(1, 3)), cache=handles)
-        self.assertIsNone(cache.begin(1)[0].make_mask(1))
+        self.assertIsNone(cache.allocate_tokens(num_tokens=1)[0].make_mask(1))
 
     def test_rollback(self):
         sequences = Sequences(
@@ -525,13 +530,13 @@ class TestCache(unittest.TestCase):
     def test_rollback_limits(self):
         cache = self.llama.create_cache(max_rollback=2)
         cache.allocate_sequence()
-        cache.begin(4)
+        cache.allocate_tokens(num_tokens=4)
         with self.assertRaises(ValueError):
             cache.rollback([3])  # more than max_rollback below the longest
         cache.rollback([2])
         with self.assertRaises(ValueError):
             cache.rollback([1])  # 3 below the longest the sequence has been
-        cache.begin(1)
+        cache.allocate_tokens(num_tokens=1)
         cache.rollback([1])
         for counts in ([-1], [4]):
             with self.assertRaises(ValueError):
@@ -540,9 +545,30 @@ class TestCache(unittest.TestCase):
     def test_full_attention_rolls_back_freely(self):
         cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
         cache.allocate_sequence()
-        cache.begin(10)
+        cache.allocate_tokens(num_tokens=10)
         cache.rollback([9])
         self.assertEqual(cache.lengths, (1,))
+
+    def test_max_rollback(self):
+        # The least of the layers' limits: a window's max_rollback, none for full
+        # attention, and 0 for a state.
+        self.assertEqual(self.llama.create_cache(max_rollback=2).max_rollback, 2)
+        full = KVCache(num_heads=1, key_dim=4, dtype=mx.float32, max_rollback=2)
+        self.assertIsNone(ModelCache([full]).max_rollback)
+        layers = qwen3_next_layers(self.qwen3_next, max_rollback=2)
+        self.assertEqual(ModelCache(layers).max_rollback, 0)
+
+    def test_qk_positions(self):
+        # Two sequences at different starts; full attention keeps every key at
+        # its own position.
+        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
+        cache.allocate_sequence()
+        cache.allocate_tokens(num_tokens=3)
+        cache.allocate_sequence()
+        (handle,) = cache.allocate_tokens(num_tokens=2)
+        queries, keys = handle.qk_positions()
+        self.assertEqual(queries.tolist(), [[3, 4], [0, 1]])
+        self.assertEqual(keys.tolist(), [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
 
     def test_state_refuses_rollback(self):
         sequences = Sequences(
@@ -585,7 +611,7 @@ class TestCache(unittest.TestCase):
         for _ in range(3):
             cache.allocate_sequence()
 
-        handles = cache.begin(2)
+        handles = cache.allocate_tokens(num_tokens=2)
         attention_handle, state_handle = handles[0]
         self.assertIsInstance(attention_handle, KVCacheHandle)
         self.assertIsInstance(state_handle, StateCacheHandle)
@@ -603,7 +629,7 @@ class TestCache(unittest.TestCase):
         state = StateCache(((2, 96), (2, 16, 16)), (mx.float32, mx.float32))
         cache = ModelCache([KVCache(num_heads=2, key_dim=8, dtype=mx.float32), state])
         cache.allocate_sequence()
-        handles = cache.begin(1)
+        handles = cache.allocate_tokens(num_tokens=1)
 
         good = mx.zeros((1, 2, 1, 8))
         bad_keys = (
@@ -628,11 +654,11 @@ class TestCache(unittest.TestCase):
         cache = ModelCache([counts])
         for _ in range(3):
             cache.allocate_sequence()
-        cache.begin(2)
+        cache.allocate_tokens(num_tokens=2)
 
         other = ModelCache([CountCache()])
         other.allocate_sequence()
-        other.begin(5)
+        other.allocate_tokens(num_tokens=5)
         cache.copy_sequence_from(other, 0)
         self.assertEqual(counts.state[0].tolist(), [2, 2, 2, 5])
 
@@ -647,19 +673,19 @@ class TestCache(unittest.TestCase):
                 pass
 
         with self.assertRaises(TypeError):
-            Incomplete()  # begin, can_rollback, copy_sequence, ... are missing
+            Incomplete()  # handle, max_rollback, copy_sequence, ... are missing
 
     def test_refusals(self):
         cache = self.llama.create_cache()
         with self.assertRaises(ValueError):
-            cache.begin(1)  # no sequences
+            cache.allocate_tokens(num_tokens=1)  # no sequences
 
         cache.allocate_sequence()
         cache.allocate_sequence()
         with self.assertRaises(ValueError):
-            cache.begin(0)
+            cache.allocate_tokens(num_tokens=0)
 
-        handles = cache.begin(2)
+        handles = cache.allocate_tokens(num_tokens=2)
         self.assertIsInstance(handles[0], KVCacheHandle)
         with self.assertRaises(ValueError):
             handles[0].make_mask(3)  # the forward adds 2 tokens
@@ -711,10 +737,14 @@ class TestCache(unittest.TestCase):
     def test_deep_copy(self):
         cache = ModelCache(qwen3_next_layers(self.qwen3_next))
         cache.allocate_sequence()
-        self.qwen3_next(mx.array(tokens(1, 3)), cache=cache.begin(3))
+        self.qwen3_next(
+            mx.array(tokens(1, 3)), cache=cache.allocate_tokens(num_tokens=3)
+        )
 
         clone = copy.deepcopy(cache)
-        self.qwen3_next(mx.array(tokens(1, 1)), cache=clone.begin(1))
+        self.qwen3_next(
+            mx.array(tokens(1, 1)), cache=clone.allocate_tokens(num_tokens=1)
+        )
         self.assertEqual((cache.lengths, clone.lengths), ((3,), (4,)))
 
     def test_quantized_keys_and_values(self):
@@ -736,14 +766,14 @@ class TestCache(unittest.TestCase):
             cache = ModelCache([layer])
             cache.allocate_sequence()
             x = mx.random.normal((1, 2, 300, 32))
-            cache.begin(300)[0].update_and_fetch(x, x)
+            cache.allocate_tokens(num_tokens=300)[0].update_and_fetch(x, x)
         self.assertLess(3 * quantized.nbytes, full.nbytes)
 
     def test_copies_encode(self):
         prefill = ModelCache([KVCache(num_heads=1, key_dim=32, dtype=mx.float32)])
         prefill.allocate_sequence()
         keys = mx.random.normal((1, 1, 5, 32))
-        prefill.begin(5)[0].update_and_fetch(keys, keys)
+        prefill.allocate_tokens(num_tokens=5)[0].update_and_fetch(keys, keys)
 
         encoding = QuantizedEncoding(bits=8, group_size=32)
         target = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, encoding=encoding)
@@ -1016,8 +1046,8 @@ class TestCache(unittest.TestCase):
                 plain.allocate_sequence()
                 tied.allocate_sequence()
 
-                model(prompt, cache=plain.begin(prompt.shape[1]))
-                handles = tied.begin(prompt.shape[1])
+                model(prompt, cache=plain.allocate_tokens(num_tokens=prompt.shape[1]))
+                handles = tied.allocate_tokens(num_tokens=prompt.shape[1])
                 model(prompt, cache=handles)
 
                 # A lazy array for each layer, gated delta and attention alike.
@@ -1028,8 +1058,8 @@ class TestCache(unittest.TestCase):
                 mx.eval(tied.state)
                 self.assertEqual(graph_size(sent), 0)
 
-                want = model(token, cache=plain.begin(1))
-                got = model(token, cache=tied.begin(1))
+                want = model(token, cache=plain.allocate_tokens(num_tokens=1))
+                got = model(token, cache=tied.allocate_tokens(num_tokens=1))
                 self.assertTrue(mx.array_equal(want, got).item())
 
     def test_legacy_depends_on(self):

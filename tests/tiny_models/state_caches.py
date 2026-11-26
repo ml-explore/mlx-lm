@@ -23,12 +23,14 @@ from mlx_lm.models import (
     lfm2,
     lfm2_moe,
     lfm2_vl,
+    mamba,
     mamba2,
     nemotron_h,
     olmo_hybrid,
     plamo2,
     prism_hadamard_qwen35,
     qwen3_5,
+    recurrent_gemma,
     rwkv7,
 )
 from tests.test_cache import tiny_qwen3_next
@@ -389,6 +391,22 @@ def tiny_lfm2_vl() -> nn.Module:
     return lfm2_vl.Model(args)
 
 
+def tiny_mamba() -> nn.Module:
+    args = mamba.ModelArgs(
+        model_type="mamba",
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        state_size=16,
+        num_hidden_layers=2,
+        conv_kernel=4,
+        use_bias=False,
+        use_conv_bias=True,
+        time_step_rank="auto",
+    )
+    return mamba.Model(args)
+
+
 def tiny_mamba2() -> nn.Module:
     args = mamba2.ModelArgs(
         model_type="mamba2",
@@ -514,6 +532,36 @@ def tiny_qwen3_5() -> nn.Module:
     return qwen3_5.Model(args)
 
 
+def tiny_recurrent_gemma() -> nn.Module:
+    # Two recurrent layers, then local attention over the last 4 positions.
+    args = recurrent_gemma.ModelArgs(
+        model_type="recurrent_gemma",
+        attention_bias=False,
+        conv1d_width=4,
+        hidden_size=64,
+        intermediate_size=128,
+        logits_soft_cap=30.0,
+        num_attention_heads=4,
+        num_hidden_layers=3,
+        num_key_value_heads=1,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        attention_window_size=4,
+        vocab_size=64,
+        block_types=["recurrent", "recurrent", "attention"],
+    )
+    model = recurrent_gemma.Model(args)
+    # The convolutions and the RG-LRU start at zero, which leaves the cached
+    # states unused.
+    model.update(
+        tree_map(
+            lambda parameter: mx.random.normal(parameter.shape, scale=0.5),
+            model.parameters(),
+        )
+    )
+    return model
+
+
 def tiny_rwkv7() -> nn.Module:
     # The wkv kernel needs a head dim that is a multiple of 32.
     args = rwkv7.ModelArgs(
@@ -557,6 +605,7 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "lfm2": tiny_lfm2,
     "lfm2_moe": tiny_lfm2_moe,
     "lfm2_vl": tiny_lfm2_vl,
+    "mamba": tiny_mamba,
     "mamba2": tiny_mamba2,
     "nemotron_h": tiny_nemotron_h,
     "olmo_hybrid": tiny_olmo_hybrid,
@@ -564,14 +613,10 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "prism_hadamard_qwen35": tiny_prism_hadamard_qwen35,
     "qwen3_5": tiny_qwen3_5,
     "qwen3_next": tiny_qwen3_next,
+    "recurrent_gemma": tiny_recurrent_gemma,
     "rwkv7": tiny_rwkv7,
 }
 
 # This group's packages that no tiny model checks yet. A package leaves the set
 # when it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED = frozenset(
-    {
-        "mamba",
-        "recurrent_gemma",
-    }
-)
+NOT_YET_CHECKED: frozenset[str] = frozenset()

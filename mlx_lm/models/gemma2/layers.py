@@ -5,6 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.models.gemma2.config import ModelArgs
 
@@ -66,6 +67,8 @@ class Attention(nn.Module):
             )
             keys = mx.expand_dims(keys, 2)
             values = mx.expand_dims(values, 2)
+            if mask is not None:
+                mask = mx.expand_dims(mask, -3)
 
         scores = queries @ keys.swapaxes(-1, -2)
         scores = mx.tanh(scores / self.attn_logit_softcapping)
@@ -129,3 +132,11 @@ class TransformerBlock(nn.Module):
         r = self.mlp(self.pre_feedforward_layernorm(h))
         out = h + self.post_feedforward_layernorm(r)
         return out
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )

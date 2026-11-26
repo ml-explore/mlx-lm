@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache, KVCacheHandle
 from mlx_lm.layers.attention import (
     MultiLinear,
     blocked_topk,
@@ -18,6 +19,7 @@ from mlx_lm.layers.attention import (
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.rope import initialize_rope
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.deepseek_v32.config import ModelArgs
 
 __all__ = [
@@ -28,6 +30,7 @@ __all__ = [
     "Indexer",
     "MoEGate",
     "group_expert_select",
+    "tie_index_cache",
 ]
 
 
@@ -99,9 +102,7 @@ class Indexer(nn.Module):
         k = self.rope(k, offset=offset)
 
         if cache is not None:
-            k, _ = cache.update_and_fetch(k, k)
-            # Avoid unevaluated graph growing infinitely
-            cache.values = mx.zeros_like(cache.keys)
+            k, _ = cache.update_and_fetch(k, mx.zeros((b, 1, s, 0), k.dtype))
         if k.shape[2] <= self.index_topk:
             return None
         scores = q @ k.swapaxes(-1, -2)
@@ -117,6 +118,27 @@ class Indexer(nn.Module):
         return mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
             ..., -self.index_topk :
         ]
+
+    def key_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        """The keys alone: the indexer reads no values."""
+        return KVCache(
+            num_heads=1,
+            key_dim=self.head_dim,
+            value_dim=0,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
+
+
+def tie_index_cache(
+    cache: tuple[KVCacheHandle, ...] | legacy_cache.CacheList,
+) -> None:
+    """Evaluating the attention's cache, ``cache[0]``, evaluates the indexer's,
+    ``cache[1]``, too: nothing reads its values, nor its keys while every key
+    fits the top-k."""
+    index_keys, index_values = cache[1].keys_and_values()
+    cache[0].depends_on(index_keys)
+    cache[0].depends_on(index_values)
 
 
 class DeepseekV32Attention(nn.Module):
@@ -228,9 +250,7 @@ class DeepseekV32Attention(nn.Module):
 
         if sparse and topk_indices is not None:
             if cache[0] is not None:
-                cache[0].keys = mx.depends(
-                    cache[0].keys, (cache[1].keys, cache[1].values)
-                )
+                tie_index_cache(cache)
             return sparse_attention(
                 self, q_nope, q_pe, kv_latent, k_pe, topk_indices, mask, B, L
             )
@@ -263,8 +283,8 @@ class DeepseekV32Attention(nn.Module):
                 mask = sparse_mask
         # Ensure the indexer cache is evaluated even if the topk_indices are unused
         # to keep the graph from getting too large
-        if cache is not None and cache[0] is not None:
-            cache[0].keys = mx.depends(cache[0].keys, (cache[1].keys, cache[1].values))
+        if cache[0] is not None:
+            tie_index_cache(cache)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -289,6 +309,16 @@ class DeepseekV32Attention(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
+
+    def latent_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        """The latent as keys and the rope keys as values."""
+        return KVCache(
+            num_heads=1,
+            key_dim=self.kv_lora_rank,
+            value_dim=self.qk_rope_head_dim,
+            dtype=dtype,
+            max_rollback=max_rollback,
+        )
 
 
 @mx.compile
@@ -417,3 +447,11 @@ class DeepseekV32DecoderLayer(nn.Module):
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+        """The attention's latent and rope keys, then the indexer's keys."""
+        attention = self.self_attn
+        return (
+            attention.latent_cache(dtype=dtype, max_rollback=max_rollback),
+            attention.indexer.key_cache(dtype=dtype, max_rollback=max_rollback),
+        )

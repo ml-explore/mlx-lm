@@ -25,11 +25,13 @@ from mlx_lm.models import (
     ernie4_5_moe,
     exaone,
     gemma,
+    gemma2,
     glm,
     glm4,
     glm4_moe,
     glm4_moe_lite,
     gpt2,
+    gpt_bigcode,
     gpt_neox,
     gptj,
     granite,
@@ -321,6 +323,23 @@ def tiny_gemma() -> nn.Module:
     return gemma.Model(args)
 
 
+def tiny_gemma2() -> nn.Module:
+    # Each key-value head serves 2 query heads.
+    args = gemma2.ModelArgs(
+        model_type="gemma2",
+        hidden_size=64,
+        num_hidden_layers=4,
+        intermediate_size=128,
+        num_attention_heads=4,
+        head_dim=16,
+        rms_norm_eps=1e-5,
+        vocab_size=64,
+        num_key_value_heads=2,
+        query_pre_attn_scalar=16.0,
+    )
+    return gemma2.Model(args)
+
+
 def tiny_glm() -> nn.Module:
     args = glm.ModelArgs(
         model_type="glm",
@@ -420,6 +439,21 @@ def tiny_gpt2() -> nn.Module:
         vocab_size=64,
     )
     return gpt2.Model(args)
+
+
+def tiny_gpt_bigcode() -> nn.Module:
+    # Multi-query attention: one key-value head.
+    args = gpt_bigcode.ModelArgs(
+        model_type="gpt_bigcode",
+        n_embd=64,
+        n_layer=2,
+        n_inner=128,
+        n_head=4,
+        n_positions=64,
+        layer_norm_epsilon=1e-5,
+        vocab_size=64,
+    )
+    return gpt_bigcode.Model(args)
 
 
 def tiny_gpt_neox() -> nn.Module:
@@ -710,11 +744,13 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "ernie4_5_moe": tiny_ernie4_5_moe,
     "exaone": tiny_exaone,
     "gemma": tiny_gemma,
+    "gemma2": tiny_gemma2,
     "glm": tiny_glm,
     "glm4": tiny_glm4,
     "glm4_moe": tiny_glm4_moe,
     "glm4_moe_lite": tiny_glm4_moe_lite,
     "gpt2": tiny_gpt2,
+    "gpt_bigcode": tiny_gpt_bigcode,
     "gpt_neox": tiny_gpt_neox,
     "gptj": tiny_gptj,
     "granite": tiny_granite,
@@ -734,9 +770,4 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
 
 # This group's packages that no tiny model checks yet. A package leaves the set
 # when it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED = frozenset(
-    {
-        "gemma2",
-        "gpt_bigcode",
-    }
-)
+NOT_YET_CHECKED: frozenset[str] = frozenset()
