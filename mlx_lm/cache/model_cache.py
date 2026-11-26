@@ -20,16 +20,18 @@ class ModelCache:
         self._caches: tuple[LayerCache, ...] = tuple(
             cache for _, cache in tree_flatten(self._layers)
         )
+        if len({id(cache) for cache in self._caches}) != len(self._caches):
+            raise ValueError("A layer cache is in more than one entry.")
 
-        self.lengths: tuple[int, ...] = ()
+        self._lengths: tuple[int, ...] = ()
         self._longest: tuple[int, ...] = ()
 
     def add_sequence(self) -> int:
         sequence = self.num_sequences
         for cache in self._caches:
-            cache.add_sequence(sequence)
+            cache.add_sequence()
 
-        self.lengths = (*self.lengths, 0)
+        self._lengths = (*self._lengths, 0)
         self._longest = (*self._longest, 0)
         return sequence
 
@@ -49,7 +51,6 @@ class ModelCache:
         try:
             for cache, source_cache in zip(self._caches, source._caches, strict=True):
                 cache.copy_sequence(
-                    target,
                     source=source_cache,
                     source_sequence=sequence,
                     length=length,
@@ -59,7 +60,7 @@ class ModelCache:
             raise
 
         # The copy is the last sequence.
-        self.lengths = (*self.lengths[:target], length)
+        self._lengths = (*self._lengths[:target], length)
         self._longest = (*self._longest[:target], source._longest[sequence])
 
         # A lazy copy would keep the whole source alive.
@@ -76,14 +77,14 @@ class ModelCache:
         if self.num_sequences == 0:
             raise ValueError("The cache has no sequences.")
 
-        starts = self.lengths
-        span = TokenSpan(starts, num_tokens, mx.array(starts))
+        starts = self._lengths
+        span = TokenSpan(starts=starts, num_tokens=num_tokens)
         handles = tree_map(lambda cache: cache.begin(span), self._layers)
 
-        self.lengths = tuple(length + num_tokens for length in self.lengths)
+        self._lengths = tuple(length + num_tokens for length in self._lengths)
         self._longest = tuple(
             max(most, length)
-            for most, length in zip(self._longest, self.lengths, strict=True)
+            for most, length in zip(self._longest, self._lengths, strict=True)
         )
         # Some models extend the list of caches they get.
         return list(handles)
@@ -96,7 +97,7 @@ class ModelCache:
                 f"Give one count for each of the {self.num_sequences} sequences."
             )
         for sequence, (count, length) in enumerate(
-            zip(num_tokens, self.lengths, strict=True)
+            zip(num_tokens, self._lengths, strict=True)
         ):
             if not 0 <= count <= length:
                 raise ValueError(
@@ -105,17 +106,17 @@ class ModelCache:
 
         new_lengths = tuple(
             length - count
-            for length, count in zip(self.lengths, num_tokens, strict=True)
+            for length, count in zip(self._lengths, num_tokens, strict=True)
         )
         for cache in self._caches:
             if not cache.can_rollback(
-                lengths=self.lengths, new_lengths=new_lengths, longest=self._longest
+                lengths=self._lengths, new_lengths=new_lengths, longest=self._longest
             ):
                 raise ValueError(
                     f"{type(cache).__name__} cannot roll back to {new_lengths} tokens."
                 )
 
-        self.lengths = new_lengths
+        self._lengths = new_lengths
 
     def remove_sequences(
         self, sequences: collections.abc.Sequence[int]
@@ -134,13 +135,18 @@ class ModelCache:
         remaining = tuple(order)
         for cache in self._caches:
             cache.keep_sequences(remaining)
-        self.lengths = tuple(self.lengths[old] for old in remaining)
+        self._lengths = tuple(self._lengths[old] for old in remaining)
         self._longest = tuple(self._longest[old] for old in remaining)
         return remaining
 
     @property
+    def lengths(self) -> tuple[int, ...]:
+        """The tokens each sequence holds."""
+        return self._lengths
+
+    @property
     def num_sequences(self) -> int:
-        return len(self.lengths)
+        return len(self._lengths)
 
     @property
     def state(self) -> tuple[mx.array, ...]:

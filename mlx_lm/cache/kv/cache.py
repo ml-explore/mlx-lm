@@ -1,6 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Generic
+from typing import Generic
 
 import mlx.core as mx
 
@@ -33,10 +33,8 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         *,
         return_array: bool = False,
         window_size: int | None = None,
-        **kwargs: Any,
     ) -> Mask:
-        del kwargs
-        return self._cache.mask(
+        return self._cache._mask(
             self._span,
             num_queries,
             return_array=return_array,
@@ -50,7 +48,7 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[Encoded, Encoded]:
-        self._fetched = self._cache.write(self._span, keys=keys, values=values)
+        self._fetched = self._cache._write(self._span, keys=keys, values=values)
         return self._fetched
 
     def keys_and_values(self) -> tuple[Encoded, Encoded]:
@@ -68,9 +66,12 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         mask: Mask,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        return self._cache.attention(
+        return self._cache._attention(
             queries, keys, values, scale=scale, mask=mask, sinks=sinks
         )
+
+    def depends_on(self, array: mx.array) -> None:
+        self._cache._depends_on(array)
 
 
 class KVCache(LayerCache, Generic[Encoded]):
@@ -93,6 +94,13 @@ class KVCache(LayerCache, Generic[Encoded]):
         block_size: int | None = None,
     ):
         super().__init__()
+        if window is not None and window < 1:
+            raise ValueError(f"A window holds at least 1 position, not {window}.")
+        if max_rollback < 0:
+            raise ValueError(f"max_rollback can't be negative, but is {max_rollback}.")
+        if block_size is not None and block_size < 1:
+            raise ValueError(f"A block holds at least 1 position, not {block_size}.")
+
         # Storage that drops old keys relies on a sequence never going back
         # further than its window.
         if window is not None and max_rollback > window:
@@ -131,11 +139,11 @@ class KVCache(LayerCache, Generic[Encoded]):
                 block_size=block_size,
             )
 
-    def add_sequence(self, sequence: int) -> None:
-        self._storage.add_sequence(sequence)
+    def add_sequence(self) -> None:
+        self._storage.add_sequence()
 
     def copy_sequence(
-        self, sequence: int, *, source: LayerCache, source_sequence: int, length: int
+        self, *, source: LayerCache, source_sequence: int, length: int
     ) -> None:
         self._check_source(source)
 
@@ -153,12 +161,12 @@ class KVCache(LayerCache, Generic[Encoded]):
         self._check_encoded(
             keys=keys, values=values, num_sequences=1, num_tokens=length - start
         )
-        self._storage.place(sequence, start=start, keys=keys, values=values)
+        self._storage.place(start=start, keys=keys, values=values)
 
     def begin(self, span: TokenSpan) -> KVCacheHandle[Encoded]:
         return KVCacheHandle(self, span)
 
-    def mask(
+    def _mask(
         self,
         span: TokenSpan,
         num_queries: int,
@@ -166,7 +174,7 @@ class KVCache(LayerCache, Generic[Encoded]):
         return_array: bool = False,
         window_size: int | None = None,
     ) -> Mask:
-        """The mask of the span's queries over the keys ``write`` returns."""
+        """The mask of the span's queries over the keys ``_write`` returns."""
         self._check_mask(span, num_queries=num_queries, window_size=window_size)
 
         key_range = self._storage.aligned_key_range(span)
@@ -185,7 +193,7 @@ class KVCache(LayerCache, Generic[Encoded]):
             mask = mask & (positions > queries - self._window)
         return mask[:, None]
 
-    def write(
+    def _write(
         self, span: TokenSpan, *, keys: mx.array, values: mx.array
     ) -> tuple[Encoded, Encoded]:
         """Store the span's keys and values; return those its queries attend
@@ -201,7 +209,7 @@ class KVCache(LayerCache, Generic[Encoded]):
 
         return self._storage.write(span, keys=encoded_keys, values=encoded_values)
 
-    def attention(
+    def _attention(
         self,
         queries: mx.array,
         keys: Encoded,
@@ -214,6 +222,10 @@ class KVCache(LayerCache, Generic[Encoded]):
         return self._encoding.attention(
             queries, keys, values, scale=scale, mask=mask, sinks=sinks
         )
+
+    def _depends_on(self, array: mx.array) -> None:
+        """Evaluating the stored keys evaluates ``array`` too."""
+        self._storage.depends_on(array)
 
     def can_rollback(
         self,

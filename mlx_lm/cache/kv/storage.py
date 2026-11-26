@@ -31,17 +31,16 @@ class KVStorage(abc.ABC, Generic[Encoded]):
     uses it and checks what goes in."""
 
     @abc.abstractmethod
-    def add_sequence(self, sequence: int) -> None: ...
+    def add_sequence(self) -> None:
+        """Add a sequence after the others."""
 
     @abc.abstractmethod
     def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
         """Positions ``[start, stop)`` of ``sequence``, in order."""
 
     @abc.abstractmethod
-    def place(
-        self, sequence: int, *, start: int, keys: Encoded, values: Encoded
-    ) -> None:
-        """Make ``keys`` and ``values`` the positions of ``sequence`` from
+    def place(self, *, start: int, keys: Encoded, values: Encoded) -> None:
+        """Make ``keys`` and ``values`` the positions of the last sequence from
         ``start``."""
 
     @abc.abstractmethod
@@ -60,6 +59,10 @@ class KVStorage(abc.ABC, Generic[Encoded]):
     ) -> tuple[Encoded, Encoded]:
         """Store the span's keys and values; return those its queries attend
         to, laid out as ``key_positions`` says."""
+
+    @abc.abstractmethod
+    def depends_on(self, array: mx.array) -> None:
+        """Evaluating the stored keys evaluates ``array`` too."""
 
     @abc.abstractmethod
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
@@ -124,8 +127,8 @@ class DenseKVStorage(KVStorage[Encoded]):
         if window is not None:
             self._ring_size = window + max_rollback
 
-    def add_sequence(self, sequence: int) -> None:
-        self._resize(num_sequences=sequence + 1, num_slots=self._num_slots)
+    def add_sequence(self) -> None:
+        self._resize(num_sequences=self._num_sequences + 1, num_slots=self._num_slots)
 
     def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
         slots = mx.arange(start, stop)
@@ -137,9 +140,8 @@ class DenseKVStorage(KVStorage[Encoded]):
 
         return tree_map(entry, self._keys), tree_map(entry, self._values)
 
-    def place(
-        self, sequence: int, *, start: int, keys: Encoded, values: Encoded
-    ) -> None:
+    def place(self, *, start: int, keys: Encoded, values: Encoded) -> None:
+        sequence = self._num_sequences - 1
         num_tokens = _num_tokens(keys)
         # Only grow: the other sequences may need more slots than this one.
         needed, target = self._slots_for(start + num_tokens)
@@ -204,6 +206,9 @@ class DenseKVStorage(KVStorage[Encoded]):
             _concatenated_tokens(earlier=history_keys, later=keys),
             _concatenated_tokens(earlier=history_values, later=values),
         )
+
+    def depends_on(self, array: mx.array) -> None:
+        self._keys = tree_map(lambda keys: mx.depends(keys, array), self._keys)
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         # One gather into buffers of exactly the sequences kept.
@@ -378,8 +383,7 @@ class PagedKVStorage(KVStorage[Encoded]):
         self._tables: list[_Table] = []
         self._free: list[int] = []
 
-    def add_sequence(self, sequence: int) -> None:
-        del sequence
+    def add_sequence(self) -> None:
         self._tables.append(_Table())
 
     def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
@@ -391,16 +395,14 @@ class PagedKVStorage(KVStorage[Encoded]):
 
         return tree_map(gathered, self._keys), tree_map(gathered, self._values)
 
-    def place(
-        self, sequence: int, *, start: int, keys: Encoded, values: Encoded
-    ) -> None:
+    def place(self, *, start: int, keys: Encoded, values: Encoded) -> None:
         num_tokens = _num_tokens(keys)
-        self._free.extend(self._tables[sequence].blocks)
+        self._free.extend(self._tables[-1].blocks)
 
         first = start // self._block_size
         last = math.ceil((start + num_tokens) / self._block_size)
         table = _Table(self._allocate(last - first), first)
-        self._tables[sequence] = table
+        self._tables[-1] = table
         self._scatter((table,), starts=(start,), keys=keys, values=values)
 
     def aligned_key_range(self, span: TokenSpan) -> tuple[int, int] | None:
@@ -430,6 +432,9 @@ class PagedKVStorage(KVStorage[Encoded]):
             return _gathered(pool, slots=slots)
 
         return tree_map(gathered, self._keys), tree_map(gathered, self._values)
+
+    def depends_on(self, array: mx.array) -> None:
+        self._keys = tree_map(lambda keys: mx.depends(keys, array), self._keys)
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         kept = set(sequences)

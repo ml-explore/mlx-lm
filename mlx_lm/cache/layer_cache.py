@@ -2,6 +2,7 @@
 
 import abc
 import dataclasses
+import functools
 from typing import Any
 
 import mlx.core as mx
@@ -34,20 +35,34 @@ def check_array(
         )
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class TokenSpan:
     """New tokens for every sequence."""
 
     starts: tuple[int, ...]
     num_tokens: int
-    offset: mx.array
+
+    @functools.cached_property
+    def offset(self) -> mx.array:
+        """``starts`` as an array, as models use it."""
+        return mx.array(self.starts)
 
 
 class LayerCacheHandle(abc.ABC):
     """A layer cache during one forward, as the model uses it."""
 
     @abc.abstractmethod
-    def make_mask(self, num_queries: int, **kwargs: Any) -> Mask: ...
+    def make_mask(
+        self,
+        num_queries: int,
+        *,
+        return_array: bool = False,
+        window_size: int | None = None,
+    ) -> Mask: ...
+
+    @abc.abstractmethod
+    def depends_on(self, array: mx.array) -> None:
+        """Evaluating the cache evaluates ``array`` too."""
 
 
 class LayerCache(abc.ABC):
@@ -55,14 +70,15 @@ class LayerCache(abc.ABC):
     that must undo something does it in the next ``begin``."""
 
     @abc.abstractmethod
-    def add_sequence(self, sequence: int) -> None: ...
+    def add_sequence(self) -> None:
+        """Add a sequence after the others."""
 
     @abc.abstractmethod
     def copy_sequence(
-        self, sequence: int, *, source: "LayerCache", source_sequence: int, length: int
+        self, *, source: "LayerCache", source_sequence: int, length: int
     ) -> None:
         """Copy ``source``'s ``source_sequence``, which holds ``length`` tokens,
-        into ``sequence``."""
+        into the last sequence."""
 
     @abc.abstractmethod
     def begin(self, span: TokenSpan) -> LayerCacheHandle:
