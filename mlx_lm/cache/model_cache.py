@@ -67,11 +67,11 @@ class ModelCache:
         mx.eval(self.state)
         return target
 
-    def begin(
-        self, num_tokens: int
+    def allocate_tokens(
+        self, *, num_tokens: int
     ) -> list[LayerCacheHandle | tuple[LayerCacheHandle, ...]]:
-        """Start a forward of ``num_tokens`` tokens for every sequence. Returns
-        the handles to pass to the model."""
+        """Give every sequence ``num_tokens`` more tokens, which the next forward
+        writes. Returns the handles to pass to the model as ``cache=``."""
         if num_tokens < 1:
             raise ValueError(f"A forward adds at least 1 token, not {num_tokens}.")
         if self.num_sequences == 0:
@@ -79,7 +79,7 @@ class ModelCache:
 
         starts = self._lengths
         span = TokenSpan(starts=starts, num_tokens=num_tokens)
-        handles = tree_map(lambda cache: cache.begin(span), self._layers)
+        handles = tree_map(lambda cache: cache.handle(span), self._layers)
 
         self._lengths = tuple(length + num_tokens for length in self._lengths)
         self._longest = tuple(
@@ -108,13 +108,14 @@ class ModelCache:
             length - count
             for length, count in zip(self._lengths, num_tokens, strict=True)
         )
-        for cache in self._caches:
-            if not cache.can_rollback(
-                lengths=self._lengths, new_lengths=new_lengths, longest=self._longest
-            ):
-                raise ValueError(
-                    f"{type(cache).__name__} cannot roll back to {new_lengths} tokens."
-                )
+        limit = self.max_rollback
+        if limit is not None:
+            for new_length, most in zip(new_lengths, self._longest, strict=True):
+                if new_length < most - limit:
+                    raise ValueError(
+                        f"The cache rolls back at most {limit} tokens below the "
+                        f"longest a sequence has been, not to {new_lengths}."
+                    )
 
         self._lengths = new_lengths
 
@@ -147,6 +148,19 @@ class ModelCache:
     @property
     def num_sequences(self) -> int:
         return len(self._lengths)
+
+    @property
+    def max_rollback(self) -> int | None:
+        """How far below the longest it has been a sequence can roll back: the
+        least of the layers' limits, None for no limit."""
+        limits = [
+            cache.max_rollback
+            for cache in self._caches
+            if cache.max_rollback is not None
+        ]
+        if not limits:
+            return None
+        return min(limits)
 
     @property
     def state(self) -> tuple[mx.array, ...]:

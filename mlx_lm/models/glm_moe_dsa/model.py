@@ -5,7 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import CacheList, KVCache
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.deepseek_v32.model import DeepseekV32Model
 from mlx_lm.models.deepseek_v32.model import Model as DSV32Model
 from mlx_lm.models.glm_moe_dsa.config import ModelArgs
@@ -44,7 +44,11 @@ class GlmMoeDsaModel(DeepseekV32Model):
         for layer, c in zip(self.pipeline_layers, cache):
             h, prev_topk_indices = layer(h, mask, c, prev_topk_indices)
 
-        h = self.pipeline_send(h, cache=cache[-1])
+        # The send waits on the first of the last layer's caches.
+        send_cache = None
+        if cache[-1] is not None:
+            send_cache = cache[-1][0]
+        h = self.pipeline_send(h, cache=send_cache)
 
         return self.norm(h)
 
@@ -59,7 +63,11 @@ class Model(DSV32Model):
         caches = []
         for layer in self.layers:
             if getattr(layer.self_attn, "skip_topk", False):
-                caches.append(CacheList(KVCache()))
+                caches.append(legacy_cache.CacheList(legacy_cache.KVCache()))
             else:
-                caches.append(CacheList(KVCache(), KVCache()))
+                caches.append(
+                    legacy_cache.CacheList(
+                        legacy_cache.KVCache(), legacy_cache.KVCache()
+                    )
+                )
         return caches

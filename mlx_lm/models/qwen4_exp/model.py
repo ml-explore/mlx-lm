@@ -8,8 +8,8 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.qwen4_exp import checkpoint
 from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs
 from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual
@@ -98,9 +98,13 @@ class Model(BaseModel):
         caches = []
         for layer in self.layers:
             if layer.layer_type == "full_attention":
-                caches.append(CacheList(KVCache(), KVCache()))
+                caches.append(
+                    legacy_cache.CacheList(
+                        legacy_cache.KVCache(), legacy_cache.KVCache()
+                    )
+                )
             else:
                 # The deltanet conv and recurrent state; a PLE layer adds its
                 # conv state and n-gram context.
-                caches.append(ArraysCache(2 if layer.ple is None else 4))
+                caches.append(legacy_cache.ArraysCache(2 if layer.ple is None else 4))
         return caches

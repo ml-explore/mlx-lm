@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.afm7.config import ModelArgs
 from mlx_lm.models.afm7.layers import KVReuseTransformerBlock, TransformerBlock
@@ -44,12 +45,13 @@ class AFMModel(nn.Module):
 
         mask = create_attention_mask(h, cache[0])
 
+        # Read before the layers write this step.
+        offset = cache[-1].offset
+
         for layer, c in zip(self.layers, cache):
             h = layer(h, mask, cache=c)
 
         keys, values = cache[-1].keys_and_values()
-        # The cache already holds this step, so go back L to the start offset.
-        offset = cache[-1].offset - inputs.shape[1]
         for layer in self.kv_reuse_layers:
             h = layer(h, keys, values, offset, mask)
 
@@ -75,6 +77,15 @@ class Model(BaseModel):
     @property
     def layers(self):
         return self.model.layers + self.model.kv_reuse_layers
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, max_rollback: int = 0
+    ) -> list[LayerEntry]:
+        """Only the layers before the KV-reuse ones keep keys and values."""
+        return [
+            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+            for layer in self.model.layers
+        ]
 
     def make_cache(self):
         return [KVCache() for _ in range(len(self.model.layers))]

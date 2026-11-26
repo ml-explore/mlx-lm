@@ -28,6 +28,7 @@ import numpy as np
 from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
+from .cache import ModelCache
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
     QuantizedKVCache,
@@ -321,6 +322,44 @@ def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_
             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
 
 
+def _continue_one_sequence(prompt_cache: ModelCache) -> None:
+    """Allocate the sequence generation continues, unless the cache holds it."""
+    if prompt_cache.num_sequences == 0:
+        prompt_cache.allocate_sequence()
+    elif prompt_cache.num_sequences > 1:
+        raise ValueError(
+            "Generation continues one sequence, but the cache holds "
+            f"{prompt_cache.num_sequences}."
+        )
+
+
+def _cache_for_forward(
+    prompt_cache: ModelCache | list[Any], num_tokens: int
+) -> list[Any]:
+    """What the model gets as ``cache=`` for a forward of ``num_tokens`` tokens:
+    the handles of a ModelCache, or the legacy caches themselves."""
+    if isinstance(prompt_cache, ModelCache):
+        return prompt_cache.allocate_tokens(num_tokens=num_tokens)
+    return prompt_cache
+
+
+def _cache_state(
+    prompt_cache: ModelCache | list[Any],
+) -> tuple[mx.array, ...] | list[Any]:
+    """The arrays to evaluate after a prefill chunk."""
+    if isinstance(prompt_cache, ModelCache):
+        return prompt_cache.state
+    return [c.state for c in prompt_cache]
+
+
+def _rollback(prompt_cache: ModelCache | list[Any], num_tokens: int) -> None:
+    """Drop the last ``num_tokens`` tokens of the cache's one sequence."""
+    if isinstance(prompt_cache, ModelCache):
+        prompt_cache.rollback((num_tokens,))
+    else:
+        trim_prompt_cache(prompt_cache, num_tokens)
+
+
 def generate_step(
     prompt: mx.array,
     model: nn.Module,
@@ -330,7 +369,7 @@ def generate_step(
     sampler: Optional[Sampler] = None,
     logits_processors: Optional[List[LogitsProcessor]] = None,
     max_kv_size: Optional[int] = None,
-    prompt_cache: Optional[Any] = None,
+    prompt_cache: ModelCache | list[Any] | None = None,
     prefill_step_size: int = 2048,
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
@@ -353,8 +392,9 @@ def generate_step(
           logits. Default: ``None``.
         max_kv_size (int, optional): Maximum size of the key-value cache. Old
           entries (except the first 4 tokens) will be overwritten.
-        prompt_cache (List[Any], optional): A pre-computed prompt cache. Note, if
-          provided, the cache will be updated in place.
+        prompt_cache (ModelCache or List[Any], optional): A pre-computed prompt
+          cache, updated in place: a ``ModelCache`` holding no sequence or the
+          one to continue, or a list of legacy caches.
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
@@ -391,6 +431,13 @@ def generate_step(
             model,
             max_kv_size=max_kv_size,
         )
+    elif isinstance(prompt_cache, ModelCache):
+        if kv_bits is not None or max_kv_size is not None:
+            raise ValueError(
+                "kv_bits and max_kv_size are for the legacy caches: a "
+                "ModelCache keeps the layout it was created with."
+            )
+        _continue_one_sequence(prompt_cache)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -404,12 +451,14 @@ def generate_step(
     sampler = sampler or greedy_sampler
 
     def _model_call(input_tokens: mx.array, input_embeddings: Optional[mx.array]):
+        num_tokens = input_tokens.shape[1]
         if input_embeddings is not None:
-            return model(
-                input_tokens, cache=prompt_cache, input_embeddings=input_embeddings
-            )
+            num_tokens = input_embeddings.shape[1]
+        cache = _cache_for_forward(prompt_cache, num_tokens)
+        if input_embeddings is not None:
+            return model(input_tokens, cache=cache, input_embeddings=input_embeddings)
         else:
-            return model(input_tokens, cache=prompt_cache)
+            return model(input_tokens, cache=cache)
 
     def _step(input_tokens: mx.array, input_embeddings: Optional[mx.array] = None):
         nonlocal tokens
@@ -458,7 +507,7 @@ def generate_step(
                 ),
             )
             quantize_cache_fn(prompt_cache)
-            mx.eval([c.state for c in prompt_cache])
+            mx.eval(_cache_state(prompt_cache))
             if logits_processors and len(processed) > 0:
                 tokens = (
                     mx.concat([tokens, processed]) if tokens is not None else processed
@@ -503,7 +552,8 @@ def speculative_generate_step(
     max_tokens: int = 256,
     sampler: Optional[Sampler] = None,
     logits_processors: Optional[List[LogitsProcessor]] = None,
-    prompt_cache: Optional[Any] = None,
+    prompt_cache: ModelCache | list[Any] | None = None,
+    drafter_cache: ModelCache | None = None,
     prefill_step_size: int = 512,
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
@@ -525,8 +575,12 @@ def speculative_generate_step(
         logits_processors (List[LogitsProcessor], optional):
           A list of functions that take tokens and logits and return the processed
           logits. Default: ``None``.
-        prompt_cache (List[Any], optional): A pre-computed prompt cache. Note, if
-          provided, the cache will be updated in place. The cache must be trimmable.
+        prompt_cache (ModelCache or List[Any], optional): The model's cache, as for
+          :func:`generate_step`, able to roll back ``num_draft_tokens``; or a
+          list of trimmable legacy caches for both models.
+        drafter_cache (ModelCache, optional): The draft model's cache, able to
+          roll back ``num_draft_tokens - 1``. Default: a new one, when
+          ``prompt_cache`` is a ``ModelCache``.
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
@@ -543,18 +597,48 @@ def speculative_generate_step(
     prev_tokens = y[:-1] if logits_processors else None
 
     # Create the KV cache for generation
-    if prompt_cache is None:
-        model_cache = make_prompt_cache(model)
-        draft_cache = make_prompt_cache(draft_model)
-    else:
-        model_cache = prompt_cache[: len(model.layers)]
-        draft_cache = prompt_cache[len(model.layers) :]
+    if prompt_cache is None and drafter_cache is not None:
+        prompt_cache = model.create_cache(max_rollback=num_draft_tokens)
+    if isinstance(prompt_cache, ModelCache):
+        if kv_bits is not None:
+            raise ValueError(
+                "kv_bits is for the legacy caches: a ModelCache keeps the "
+                "layout it was created with."
+            )
+        model_cache = prompt_cache
+        draft_cache = drafter_cache
+        if draft_cache is None:
+            draft_cache = draft_model.create_cache(max_rollback=num_draft_tokens)
 
-    if not can_trim_prompt_cache(model_cache):
-        types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+        # The model drops up to every draft token, the drafter one fewer.
+        needs = ((model_cache, num_draft_tokens), (draft_cache, num_draft_tokens - 1))
+        for cache, needed in needs:
+            _continue_one_sequence(cache)
+            limit = cache.max_rollback
+            if limit is not None and limit < needed:
+                raise ValueError(
+                    f"Speculative decoding rolls back up to {needed} tokens, "
+                    f"but the cache rolls back at most {limit}."
+                )
+    elif drafter_cache is not None:
         raise ValueError(
-            f"Speculative decoding requires a trimmable prompt cache " f"(got {types})."
+            "A drafter_cache goes with a ModelCache for the model: a list of "
+            "legacy caches holds both models' caches."
         )
+    else:
+        if prompt_cache is None:
+            model_cache = make_prompt_cache(model)
+            draft_cache = make_prompt_cache(draft_model)
+        else:
+            model_cache = prompt_cache[: len(model.layers)]
+            draft_cache = prompt_cache[len(model.layers) :]
+
+        if not can_trim_prompt_cache(model_cache):
+            types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+            raise ValueError(
+                f"Speculative decoding requires a trimmable prompt cache "
+                f"(got {types})."
+            )
 
     sampler = sampler or greedy_sampler
 
@@ -575,7 +659,7 @@ def speculative_generate_step(
         return y, logprobs
 
     def _step(model, cache, y, n_predict=1):
-        logits = model(y[None], cache=cache)
+        logits = model(y[None], cache=_cache_for_forward(cache, y.size))
         logits = logits[:, -n_predict:, :]
 
         quantize_cache_fn(cache)
@@ -598,16 +682,16 @@ def speculative_generate_step(
     def _prefill(model, cache, y):
         while y.size > 1:
             n_to_process = min(prefill_step_size, y.size - 1)
-            model(y[:n_to_process][None], cache=cache)
+            model(y[:n_to_process][None], cache=_cache_for_forward(cache, n_to_process))
             quantize_cache_fn(cache)
-            mx.eval([c.state for c in cache])
+            mx.eval(_cache_state(cache))
             y = y[n_to_process:]
             mx.clear_cache()
         return y
 
     def _rewind_cache(num_draft, num_accept):
-        trim_prompt_cache(model_cache, num_draft - num_accept)
-        trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
+        _rollback(model_cache, num_draft - num_accept)
+        _rollback(draft_cache, max(num_draft - num_accept - 1, 0))
 
     def _draft_generate(y, num_draft):
         if num_draft == 0:
@@ -727,6 +811,7 @@ def stream_generate(
 
     if draft_model is None:
         kwargs.pop("num_draft_tokens", None)
+        kwargs.pop("drafter_cache", None)
         token_generator = generate_step(prompt, model, stream, **kwargs)
         # from_draft always false for non-speculative generation
         token_generator = (

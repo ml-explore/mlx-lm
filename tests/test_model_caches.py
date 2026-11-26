@@ -46,6 +46,8 @@ ATOL = 1e-4
 HISTORY_EFFECT = 100 * ATOL
 # Below every tiny model's vocabulary.
 NUM_TOKEN_IDS = 32
+# Packages whose caches hold one sequence, so they can't decode in a batch.
+ONE_SEQUENCE = frozenset({"deepseek_v41"})
 
 
 def reference_logits(model: nn.Module, tokens: mx.array) -> list[mx.array]:
@@ -71,13 +73,15 @@ def layer_cache_logits(
     start = 0
     for chunk in prompt_chunks:
         chunk_tokens = tokens[:, start : start + chunk]
-        last_logits = model(chunk_tokens, cache=cache.begin(chunk))[:, -1]
+        last_logits = model(
+            chunk_tokens, cache=cache.allocate_tokens(num_tokens=chunk)
+        )[:, -1]
         start += chunk
 
     logits = [last_logits]
     for position in range(start, tokens.shape[1]):
         step = tokens[:, position : position + 1]
-        logits.append(model(step, cache=cache.begin(1))[:, -1])
+        logits.append(model(step, cache=cache.allocate_tokens(num_tokens=1))[:, -1])
     return logits
 
 
@@ -96,9 +100,11 @@ class TestModelCaches(unittest.TestCase):
     def check_group(self, group: types.ModuleType) -> None:
         for package, build in group.TINY_MODELS.items():
             with self.subTest(package=package):
-                self.check_model(build)
+                self.check_model(build, batched=package not in ONE_SEQUENCE)
 
-    def check_model(self, build: Callable[[], nn.Module]) -> None:
+    def check_model(
+        self, build: Callable[[], nn.Module], *, batched: bool = True
+    ) -> None:
         mx.random.seed(0)
         model = build()
         mx.eval(model.parameters())
@@ -131,10 +137,12 @@ class TestModelCaches(unittest.TestCase):
                         close = mx.allclose(want, got, atol=ATOL).item()
                         self.assertTrue(close, f"step {step} differs")
 
+        if not batched:
+            return
         with self.subTest(batch=SCHEDULE):
             requests = scheduled_requests()
             make_layers = functools.partial(
-                model.layer_caches, dtype=model.activation_dtype
+                model.layer_caches, dtype=model.compute_dtype
             )
             outputs, _ = decode_batch(model, requests, make_layers=make_layers)
             for index, (request, given) in enumerate(

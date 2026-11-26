@@ -23,6 +23,7 @@ from mlx_lm.models import (
     openelm,
     phi,
     phi3,
+    phi3small,
     phimoe,
     phixtral,
     plamo,
@@ -290,6 +291,24 @@ def tiny_phi3() -> nn.Module:
     return phi3.Model(args)
 
 
+def tiny_phi3small() -> nn.Module:
+    # Block-sparse attention in layers 0 and 2, dense in 1 and 3.
+    args = phi3small.ModelArgs(
+        model_type="phi3small",
+        hidden_size=64,
+        dense_attention_every_n_layers=2,
+        ff_intermediate_size=64,
+        gegelu_limit=20.0,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        layer_norm_epsilon=1e-5,
+        vocab_size=64,
+        num_key_value_heads=2,
+        blocksparse_block_size=32,
+    )
+    return phi3small.Model(args)
+
+
 def tiny_phimoe() -> nn.Module:
     args = phimoe.ModelArgs(
         model_type="phimoe",
@@ -521,6 +540,7 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "openelm": tiny_openelm,
     "phi": tiny_phi,
     "phi3": tiny_phi3,
+    "phi3small": tiny_phi3small,
     "phimoe": tiny_phimoe,
     "phixtral": tiny_phixtral,
     "plamo": tiny_plamo,
@@ -542,8 +562,4 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
 
 # This group's packages that no tiny model checks yet. A package leaves the set
 # when it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED = frozenset(
-    {
-        "phi3small",
-    }
-)
+NOT_YET_CHECKED: frozenset[str] = frozenset()

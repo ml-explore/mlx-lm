@@ -39,14 +39,14 @@ class BaseModel(nn.Module):
         """An empty cache for this model's layers, each able to roll back
         ``max_rollback`` tokens."""
         return ModelCache(
-            self.layer_caches(dtype=self.activation_dtype, max_rollback=max_rollback)
+            self.layer_caches(dtype=self.compute_dtype, max_rollback=max_rollback)
         )
 
     def layer_caches(
         self, *, dtype: mx.Dtype, max_rollback: int = 0
     ) -> list[LayerEntry]:
         """A cache for each of ``self.layers``, the one its ``layer_cache``
-        gives, for a model computing in ``dtype``, usually ``activation_dtype``.
+        gives, for a model computing in ``dtype``, usually ``compute_dtype``.
         Models whose forward pairs caches with layers differently override
         this."""
         return [
@@ -55,7 +55,7 @@ class BaseModel(nn.Module):
         ]
 
     @property
-    def activation_dtype(self) -> mx.Dtype:
+    def compute_dtype(self) -> mx.Dtype:
         """The dtype the model computes in: what its token embedding outputs."""
         token_ids = mx.zeros((1,), dtype=mx.uint32)
         return self._token_embedding()(token_ids).dtype

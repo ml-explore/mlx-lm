@@ -67,7 +67,7 @@ class LayerCacheHandle(abc.ABC):
 
 class LayerCache(abc.ABC):
     """One layer's storage. A rollback only shortens the lengths, so a layer
-    that must undo something does it in the next ``begin``."""
+    that must undo something does it when it makes the next handle."""
 
     @abc.abstractmethod
     def allocate_sequence(self) -> None:
@@ -81,18 +81,14 @@ class LayerCache(abc.ABC):
         into the last sequence."""
 
     @abc.abstractmethod
-    def begin(self, span: TokenSpan) -> LayerCacheHandle:
+    def handle(self, span: TokenSpan) -> LayerCacheHandle:
         """Return the handle the model uses during the forward."""
 
+    @property
     @abc.abstractmethod
-    def can_rollback(
-        self,
-        *,
-        lengths: tuple[int, ...],
-        new_lengths: tuple[int, ...],
-        longest: tuple[int, ...],
-    ) -> bool:
-        """Whether every sequence can go back to ``new_lengths``."""
+    def max_rollback(self) -> int | None:
+        """How far below the longest it has been a sequence can roll back; None
+        for no limit."""
 
     @abc.abstractmethod
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:

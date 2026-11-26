@@ -59,9 +59,11 @@ class Model(BaseModel):
         self.model = Phi3Model(args)
         self.args = args
         self.mup_width_multiplier = args.mup_width_multiplier
+        dummy_ids = [100256, 100258, 100259, 100260, 100264, 100265]
+        dummy_ids += list(range(100267, 100352))
+        # Only those in the vocabulary.
         self._dummy_tokenizer_ids = mx.array(
-            [100256, 100258, 100259, 100260, 100264, 100265]
-            + list(range(100267, 100352))
+            [i for i in dummy_ids if i < args.vocab_size], dtype=mx.int32
         )
 
     def __call__(

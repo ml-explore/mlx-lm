@@ -123,7 +123,11 @@ class LanguageModel(nn.Module):
         per_layer_inputs = self.project_per_layer_inputs(h, per_layer_inputs)
 
         if cache is None:
-            cache = [None] * len(self.layers)
+            # The KV-shared layers read the keys and values of their source.
+            cache = [
+                legacy_cache.ConcatenateKVCache()
+                for _ in range(self.first_kv_shared_layer_idx)
+            ]
 
         global_mask = create_attention_mask(
             h,

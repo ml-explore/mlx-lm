@@ -8,8 +8,8 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import CacheList, KVCache
 from mlx_lm.models.deepseek_v32 import checkpoint
 from mlx_lm.models.deepseek_v32.config import ModelArgs
 from mlx_lm.models.deepseek_v32.layers import DeepseekV32DecoderLayer, DeepseekV32MLP
@@ -49,7 +49,11 @@ class DeepseekV32Model(PipelineMixin, nn.Module):
         for layer, c in zip(self.pipeline_layers, cache):
             h = layer(h, mask, c)
 
-        h = self.pipeline_send(h, cache=cache[-1])
+        # The send waits on the first of the last layer's caches.
+        send_cache = None
+        if cache[-1] is not None:
+            send_cache = cache[-1][0]
+        h = self.pipeline_send(h, cache=send_cache)
 
         return self.norm(h)
 
@@ -143,4 +147,7 @@ class Model(BaseModel):
         return self.model.pipeline_layers
 
     def make_cache(self):
-        return [CacheList(KVCache(), KVCache()) for _ in self.layers]
+        return [
+            legacy_cache.CacheList(legacy_cache.KVCache(), legacy_cache.KVCache())
+            for _ in self.layers
+        ]

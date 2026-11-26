@@ -3,8 +3,8 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import StateCache
 from mlx_lm.layers.common import swiglu
-from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.mamba.config import ModelArgs
 
 __all__ = [
@@ -69,7 +69,7 @@ class MambaBlock(nn.Module):
             x, conv_cache, state_cache
         )
 
-        if isinstance(cache, ArraysCache):
+        if cache is not None:
             cache[0] = new_conv_cache
             cache[1] = new_state_cache
 
@@ -127,6 +127,12 @@ class ResidualBlock(nn.Module):
 
     def __call__(self, x: mx.array, cache):
         return self.mixer(self.norm(x), cache) + x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+        del max_rollback
+        conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.intermediate_size)
+        ssm_state = (self.mixer.intermediate_size, self.mixer.ssm_state_size)
+        return StateCache((conv_window, ssm_state), (dtype, dtype))
 
 
 class Mamba(nn.Module):

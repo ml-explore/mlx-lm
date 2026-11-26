@@ -12,8 +12,8 @@ from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v41 import checkpoint
 from mlx_lm.models.deepseek_v41.config import ModelArgs
 from mlx_lm.models.deepseek_v41.layers import (
+    CompressedCache,
     DecoderLayer,
-    LayerCache,
     append,
     collapse,
 )
@@ -23,7 +23,8 @@ __all__ = [
     "TextModel",
 ]
 
-# The shared state that grows each step, kept in the LayerCache field of that name.
+# The shared state that grows each step, kept in the CompressedCache field of that
+# name.
 _CACHE_FIELDS = ("compress_kv", "index_k")
 
 # A view at a byte offset that is not a multiple of its item size reads the
@@ -156,7 +157,7 @@ class TextModel(PipelineMixin, nn.Module):
         self.args = args
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[LayerCache]] = None
+        self, inputs: mx.array, cache: Optional[list[CompressedCache]] = None
     ) -> mx.array:
         h = self.embed_tokens(inputs)
         batch, length, _ = h.shape
@@ -194,21 +195,24 @@ class TextModel(PipelineMixin, nn.Module):
             sent = self._send(streams, pre_mix, start_pos, shared)
             streams, pre_mix = mx.depends([streams, pre_mix], sent)
             # Prefill only evaluates the cache, which must still send.
-            cache[-1].window = mx.depends(cache[-1].window, sent)
+            cache[-1].depends_on(sent)
         out = collapse(streams, pre_mix)
         if size > 1:
             # Rank 0 runs the last layers, and every rank needs its output.
             out = mx.distributed.all_gather(out)[:batch]
         return self.norm(out)
 
-    def make_cache(self) -> list[LayerCache]:
-        return [LayerCache(self.args.sliding_window) for _ in self.pipeline_layers]
+    def make_cache(self) -> list[CompressedCache]:
+        return [
+            CompressedCache(window_size=self.args.sliding_window)
+            for _ in self.pipeline_layers
+        ]
 
     def _receive(
         self,
         like: mx.array,
         start_pos: int,
-        cache: LayerCache,
+        cache: CompressedCache,
         shared: dict[str, Optional[mx.array]],
     ) -> tuple[mx.array, mx.array]:
         """Receive the streams and pre_mix, and put the shared state in `shared`."""
@@ -285,7 +289,7 @@ class Model(BaseModel):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[LayerCache]] = None
+        self, inputs: mx.array, cache: Optional[list[CompressedCache]] = None
     ) -> mx.array:
         return self.lm_head(self.model(inputs, cache))
 
@@ -338,5 +342,5 @@ class Model(BaseModel):
     def layers(self) -> list[DecoderLayer]:
         return self.model.pipeline_layers
 
-    def make_cache(self) -> list[LayerCache]:
+    def make_cache(self) -> list[CompressedCache]:
         return self.model.make_cache()

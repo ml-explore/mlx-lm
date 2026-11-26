@@ -6,6 +6,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 
@@ -105,6 +106,8 @@ class RGLRU(nn.Module):
         self,
         x: mx.array,
         cache=None,
+        *,
+        offset: int | mx.array = 0,
     ):
         B, L, _ = x.shape
 
@@ -127,10 +130,10 @@ class RGLRU(nn.Module):
         # Gate the input.
         gated_x = x * gate_x
 
-        # Apply gamma normalization to the input.
+        # Apply gamma normalization to the input, except at position 0.
         multiplier = mx.sqrt(1 - a_square)
-        if cache is None:
-            multiplier[:, 0, :] = 1.0
+        positions = mx.array(offset).reshape(-1, 1) + mx.arange(L)
+        multiplier = mx.where(positions[..., None] == 0, 1.0, multiplier)
         normalized_x = gated_x * multiplier.astype(x.dtype)
 
         y, last_h = rnn_scan(
@@ -174,6 +177,8 @@ class RecurrentBlock(nn.Module):
         x: mx.array,
         cache=None,
         mask=None,
+        *,
+        offset: int | mx.array = 0,
     ):
         # y branch.
         y = self.linear_y(x)
@@ -184,12 +189,17 @@ class RecurrentBlock(nn.Module):
         if cache is None:
             cache = [None, None]
         x, cache[0] = self.conv_1d(x=x, cache=cache[0])
-        x, cache[1] = self.rg_lru(x=x, cache=cache[1])
+        x, cache[1] = self.rg_lru(x=x, cache=cache[1], offset=offset)
 
         x = x * y
         x = self.linear_out(x)
 
         return x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+        del max_rollback
+        conv_window = (self.conv1d_temporal_width - 1, self.lru_width)
+        return StateCache((conv_window, (self.lru_width,)), (dtype, dtype))
 
 
 class LocalAttentionBlock(nn.Module):
@@ -221,6 +231,8 @@ class LocalAttentionBlock(nn.Module):
         x: mx.array,
         cache=None,
         mask=None,
+        *,
+        offset: int | mx.array = 0,
     ):
         B, L, D = x.shape
 
@@ -230,19 +242,25 @@ class LocalAttentionBlock(nn.Module):
         keys = keys.reshape(B, L, 1, -1).transpose(0, 2, 1, 3)
         values = values.reshape(B, L, 1, -1).transpose(0, 2, 1, 3)
 
+        queries = self.rope(queries, offset=offset)
+        keys = self.rope(keys, offset=offset)
         if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
             keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+        return KVCache(
+            num_heads=1,
+            key_dim=self.head_dim,
+            dtype=dtype,
+            window=self.window_size,
+            max_rollback=max_rollback,
+        )
 
 
 class MLPBlock(nn.Module):
@@ -319,12 +337,16 @@ class ResidualBlock(nn.Module):
         x: mx.array,
         cache=None,
         mask=None,
+        *,
+        offset: int | mx.array = 0,
     ):
         raw_x = x
 
         inputs_normalized = self.temporal_pre_norm(raw_x)
 
-        x = self.temporal_block(inputs_normalized, cache=cache, mask=mask)
+        x = self.temporal_block(
+            inputs_normalized, cache=cache, mask=mask, offset=offset
+        )
         residual = x + raw_x
 
         x = self.channel_pre_norm(residual)
@@ -333,6 +355,9 @@ class ResidualBlock(nn.Module):
         x = x + residual
 
         return x
+
+    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+        return self.temporal_block.layer_cache(dtype=dtype, max_rollback=max_rollback)
 
 
 class Griffin(nn.Module):
@@ -381,7 +406,11 @@ class Griffin(nn.Module):
             x, cache[self.swa_idx], window_size=self.window_size
         )
 
+        offset = 0
+        if cache[self.swa_idx] is not None:
+            offset = cache[self.swa_idx].offset
+
         for i, block in enumerate(self.layers):
-            x = block(x, mask=mask, cache=cache[i])
+            x = block(x, mask=mask, cache=cache[i], offset=offset)
 
         return self.final_norm(x)
