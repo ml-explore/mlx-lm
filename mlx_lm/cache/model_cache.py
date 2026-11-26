@@ -26,18 +26,18 @@ class ModelCache:
         self._lengths: tuple[int, ...] = ()
         self._longest: tuple[int, ...] = ()
 
-    def add_sequence(self) -> int:
+    def allocate_sequence(self) -> int:
         sequence = self.num_sequences
         for cache in self._caches:
-            cache.add_sequence()
+            cache.allocate_sequence()
 
         self._lengths = (*self._lengths, 0)
         self._longest = (*self._longest, 0)
         return sequence
 
-    def add_sequence_from(self, source: "ModelCache", sequence: int) -> int:
-        """Add a copy of ``source``'s ``sequence`` after the others and return
-        its index."""
+    def copy_sequence_from(self, source: "ModelCache", sequence: int) -> int:
+        """Copy ``source``'s ``sequence`` into a new sequence after the others,
+        and return its index."""
         if not 0 <= sequence < source.num_sequences:
             raise ValueError(f"The source has no sequence {sequence}.")
         if len(source._caches) != len(self._caches):
@@ -46,7 +46,7 @@ class ModelCache:
                 f"{len(self._caches)}."
             )
 
-        target = self.add_sequence()
+        target = self.allocate_sequence()
         length = source.lengths[sequence]
         try:
             for cache, source_cache in zip(self._caches, source._caches, strict=True):
@@ -56,7 +56,7 @@ class ModelCache:
                     length=length,
                 )
         except ValueError:
-            self.remove_sequences((target,))
+            self.free_sequences((target,))
             raise
 
         # The copy is the last sequence.
@@ -118,7 +118,7 @@ class ModelCache:
 
         self._lengths = new_lengths
 
-    def remove_sequences(
+    def free_sequences(
         self, sequences: collections.abc.Sequence[int]
     ) -> tuple[int, ...]:
         """The last sequences move into the gaps. Returns the old index of each
