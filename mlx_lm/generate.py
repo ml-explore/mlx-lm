@@ -394,7 +394,9 @@ def generate_step(
           entries (except the first 4 tokens) will be overwritten.
         prompt_cache (ModelCache or List[Any], optional): A pre-computed prompt
           cache, updated in place: a ``ModelCache`` holding no sequence or the
-          one to continue, or a list of legacy caches.
+          one to continue, or a list of legacy caches. Default: a new
+          ``model.create_cache()``, or the legacy caches with ``kv_bits`` or
+          ``max_kv_size``.
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
@@ -425,13 +427,14 @@ def generate_step(
 
     tokens = None
 
-    # Create the KV cache for generation
+    # Create the KV cache for generation. Quantized and size-capped caches are
+    # still the legacy ones.
     if prompt_cache is None:
-        prompt_cache = make_prompt_cache(
-            model,
-            max_kv_size=max_kv_size,
-        )
-    elif isinstance(prompt_cache, ModelCache):
+        if kv_bits is None and max_kv_size is None:
+            prompt_cache = model.create_cache()
+        else:
+            prompt_cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+    if isinstance(prompt_cache, ModelCache):
         if kv_bits is not None or max_kv_size is not None:
             raise ValueError(
                 "kv_bits and max_kv_size are for the legacy caches: a "
@@ -577,7 +580,8 @@ def speculative_generate_step(
           logits. Default: ``None``.
         prompt_cache (ModelCache or List[Any], optional): The model's cache, as for
           :func:`generate_step`, able to roll back ``num_draft_tokens``; or a
-          list of trimmable legacy caches for both models.
+          list of trimmable legacy caches for both models. Default: a new
+          ``ModelCache``, or the legacy caches with ``kv_bits``.
         drafter_cache (ModelCache, optional): The draft model's cache, able to
           roll back ``num_draft_tokens - 1``. Default: a new one, when
           ``prompt_cache`` is a ``ModelCache``.
@@ -596,8 +600,9 @@ def speculative_generate_step(
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
 
-    # Create the KV cache for generation
-    if prompt_cache is None and drafter_cache is not None:
+    # Create the KV caches for generation. Quantized caches are still the legacy
+    # ones.
+    if prompt_cache is None and kv_bits is None:
         prompt_cache = model.create_cache(max_rollback=num_draft_tokens)
     if isinstance(prompt_cache, ModelCache):
         if kv_bits is not None:

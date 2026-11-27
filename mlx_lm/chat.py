@@ -1,9 +1,12 @@
 # Copyright © 2023 Apple Inc.
 
 import argparse
+from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 
+from .cache import ModelCache
 from .cli_ui import ChatUI
 from .generate import stream_generate
 from .models.cache import make_prompt_cache
@@ -96,6 +99,16 @@ def setup_arg_parser():
     return parser
 
 
+def _new_conversation_cache(
+    model: nn.Module, max_kv_size: int | None
+) -> ModelCache | list[Any]:
+    """The cache a conversation starts with. A size cap still needs the legacy
+    caches."""
+    if max_kv_size is None:
+        return model.create_cache()
+    return make_prompt_cache(model, max_kv_size)
+
+
 def main():
     parser = setup_arg_parser()
     args = parser.parse_args()
@@ -125,14 +138,14 @@ def main():
         )
 
     with ChatUI(args, rank=rank) as ui:
-        prompt_cache = make_prompt_cache(model, args.max_kv_size)
+        prompt_cache = _new_conversation_cache(model, args.max_kv_size)
         while True:
             query = ui.prompt()
             if query == "q":
                 ui.say_bye()
                 break
             if query == "r":
-                prompt_cache = make_prompt_cache(model, args.max_kv_size)
+                prompt_cache = _new_conversation_cache(model, args.max_kv_size)
                 ui.say_reset()
                 continue
             if query == "h":

@@ -76,7 +76,7 @@ class ModelCache:
         self._longest = (*self._longest, 0)
         return sequence
 
-    def copy_sequence_from(self, source: "ModelCache", sequence: int) -> int:
+    def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
         """Copy ``source``'s ``sequence`` into a new sequence after the others,
         and return its index."""
         if not 0 <= sequence < source.num_sequences:
