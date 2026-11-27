@@ -381,6 +381,34 @@ class TestModels(unittest.TestCase):
         self.assertTrue(mx.all(mx.isfinite(qout)).item())
         self.assertTrue(mx.allclose(out, qout, rtol=1e-2, atol=1e-2))
 
+    def test_quantized_sdpa_gqa_per_head_mask(self):
+        # A mask per query head, as minimax_m3_vl's sparse layers make: each
+        # query head's mask must meet its own scores after the GQA reshape.
+        B, n_q_heads, n_kv_heads, L, D = 1, 4, 2, 8, 32
+
+        cache = KVCache()
+        k = 1e-1 * mx.random.normal(shape=(B, n_kv_heads, L, D))
+        v = 1e-1 * mx.random.normal(shape=(B, n_kv_heads, L, D))
+        k_up, v_up = cache.update_and_fetch(k, v)
+        quant_cache = cache.to_quantized(group_size=32, bits=8)
+        qk_up, qv_up = quant_cache.keys_and_values()
+
+        q = 1e-1 * mx.random.normal(shape=(B, n_q_heads, L, D))
+        causal = mx.arange(L)[:, None] >= mx.arange(L)[None]
+        # Head h also hides the keys at positions h and below, except its own.
+        hidden = mx.arange(L)[None, :] <= mx.arange(n_q_heads)[:, None]
+        mask = causal[None] & ~(hidden[:, None, :] & ~mx.eye(L, dtype=mx.bool_))
+        mask = mask[None]
+
+        out = scaled_dot_product_attention(
+            q, k_up, v_up, cache=cache, mask=mask, scale=1.0
+        )
+        qout = scaled_dot_product_attention(
+            q, qk_up, qv_up, cache=quant_cache, mask=mask, scale=1.0
+        )
+        self.assertEqual(qout.shape, (B, n_q_heads, L, D))
+        self.assertTrue(mx.allclose(out, qout, rtol=1e-2, atol=1e-2))
+
     def model_test_runner(self, model, model_type, vocab_size, num_layers):
         self.assertEqual(len(model.layers), num_layers)
         self.assertEqual(model.model_type, model_type)

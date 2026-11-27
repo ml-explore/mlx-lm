@@ -5,7 +5,7 @@ from typing import Iterable, Sequence
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_map
 
-from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage, TokenSpan
+from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage
 
 __all__ = ["LayerEntry", "HandleEntry", "ModelCacheHandle", "ModelCache"]
 
@@ -20,13 +20,14 @@ class ModelCacheHandle(Sequence):
 
     def __init__(
         self,
-        span: TokenSpan,
         handles: Iterable[HandleEntry],
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
     ):
-        # The layers' handles keep the span, not this, so no cycle keeps them
-        # alive.
-        self._span = span
         self._handles = tuple(handles)
+        self._starts = starts
+        self._num_tokens = num_tokens
 
     def __getitem__(self, index: int | slice) -> HandleEntry | tuple[HandleEntry, ...]:
         return self._handles[index]
@@ -37,18 +38,18 @@ class ModelCacheHandle(Sequence):
     @property
     def starts(self) -> tuple[int, ...]:
         """Each sequence's length before the forward."""
-        return self._span.starts
+        return self._starts
 
     @property
     def num_tokens(self) -> int:
-        return self._span.num_tokens
+        return self._num_tokens
 
     @property
     def offset(self) -> mx.array:
         """The starts as an array, as RoPE takes them."""
-        return self._span.offset
+        return mx.array(self._starts)
 
-    def depends_on(self, array: mx.array) -> None:
+    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         """Evaluating any of the forward's caches evaluates ``array`` too."""
         for _, handle in tree_flatten(self._handles):
             handle.depends_on(array)
@@ -138,15 +139,17 @@ class ModelCache:
             raise ValueError("The cache has no sequences.")
 
         starts = self._lengths
-        span = TokenSpan(starts=starts, num_tokens=num_tokens)
-        handles = tree_map(lambda cache: cache.handle(span), self._layers)
+        handles = tree_map(
+            lambda cache: cache.handle(starts=starts, num_tokens=num_tokens),
+            self._layers,
+        )
 
         self._lengths = tuple(length + num_tokens for length in self._lengths)
         self._longest = tuple(
             max(most, length)
             for most, length in zip(self._longest, self._lengths, strict=True)
         )
-        return ModelCacheHandle(span, handles)
+        return ModelCacheHandle(handles, starts=starts, num_tokens=num_tokens)
 
     def rollback(self, num_tokens: Sequence[int]) -> None:
         """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every

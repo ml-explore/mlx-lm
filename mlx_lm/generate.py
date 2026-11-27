@@ -30,7 +30,7 @@ from transformers import PreTrainedTokenizer
 
 from .cache import (
     DenseAllocator,
-    EncodeFrom,
+    EncodingPolicy,
     ModelCache,
     ModelCacheHandle,
     QuantizedEncoding,
@@ -375,7 +375,7 @@ def _allocator(
     return DenseAllocator(
         max_rollback=max_rollback,
         max_kv_size=max_kv_size,
-        encoding_policy=EncodeFrom(length=quantized_kv_start, encoding=quantized),
+        encoding_policy=EncodingPolicy(quantized, from_length=quantized_kv_start),
     )
 
 

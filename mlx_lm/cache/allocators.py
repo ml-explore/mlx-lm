@@ -6,7 +6,7 @@ from typing import Mapping, Sequence
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encoding_policies import EncodingPolicy, StaticEncodingPolicy
+from mlx_lm.cache.kv.encoding_policy import EncodingPolicy
 from mlx_lm.cache.kv.encodings import IdentityEncoding
 from mlx_lm.cache.kv.storage import (
     DenseTokenStorage,
@@ -28,13 +28,13 @@ class Allocator(abc.ABC):
     ``max_rollback`` is how many tokens below the longest a sequence has been
     every layer can roll back, at least. With ``max_kv_size``, a layer whose
     window is missing or larger keeps its first ``num_sinks`` positions and the
-    last ``max_kv_size - num_sinks``. ``encoding_policy`` moves the keys and
-    values attention reads from one encoding to the next."""
+    last ``max_kv_size - num_sinks``. ``encoding_policy`` moves the rows of
+    every token storage from one encoding to the next."""
 
     max_rollback: int = 0
     max_kv_size: int | None = None
     num_sinks: int = 4
-    encoding_policy: EncodingPolicy = StaticEncodingPolicy(encoding=IdentityEncoding())
+    encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding())
 
     def __post_init__(self) -> None:
         if self.max_rollback < 0:
@@ -55,13 +55,10 @@ class Allocator(abc.ABC):
         shapes: Mapping[str, tuple[int, int]],
         dtypes: Mapping[str, mx.Dtype],
         window: int | None = None,
-        encoding_policy: EncodingPolicy,
     ) -> TokenStorage:
         """Rows of ``shapes`` [heads, width] per token for a layer with
-        ``window``, encoded as ``encoding_policy`` says: the allocator's for
-        the keys and values attention reads, the identity for others. Where
-        ``max_kv_size`` is smaller, the storage keeps the cap's window and
-        sinks instead."""
+        ``window``, encoded as ``encoding_policy`` says. Where ``max_kv_size``
+        is smaller, the storage keeps the cap's window and sinks instead."""
         num_sinks = 0
         cap = self.max_kv_size
         if cap is not None and (window is None or window > cap):
@@ -72,7 +69,6 @@ class Allocator(abc.ABC):
             dtypes=dtypes,
             window=window,
             num_sinks=num_sinks,
-            encoding_policy=encoding_policy,
         )
 
     def state_storage(
@@ -91,7 +87,6 @@ class Allocator(abc.ABC):
         dtypes: Mapping[str, mx.Dtype],
         window: int | None,
         num_sinks: int,
-        encoding_policy: EncodingPolicy,
     ) -> TokenStorage:
         """A token storage keeping ``window`` and ``num_sinks``, the cap
         applied."""
@@ -109,7 +104,6 @@ class DenseAllocator(Allocator):
         dtypes: Mapping[str, mx.Dtype],
         window: int | None,
         num_sinks: int,
-        encoding_policy: EncodingPolicy,
     ) -> TokenStorage:
         return DenseTokenStorage(
             shapes=shapes,
@@ -117,7 +111,7 @@ class DenseAllocator(Allocator):
             window=window,
             max_rollback=self.max_rollback,
             num_sinks=num_sinks,
-            encoding_policy=encoding_policy,
+            encoding_policy=self.encoding_policy,
         )
 
 
@@ -147,7 +141,6 @@ class PagedAllocator(Allocator):
         dtypes: Mapping[str, mx.Dtype],
         window: int | None,
         num_sinks: int,
-        encoding_policy: EncodingPolicy,
     ) -> TokenStorage:
         return PagedTokenStorage(
             shapes=shapes,
@@ -156,7 +149,7 @@ class PagedAllocator(Allocator):
             max_rollback=self.max_rollback,
             num_sinks=num_sinks,
             block_size=self.block_size,
-            encoding_policy=encoding_policy,
+            encoding_policy=self.encoding_policy,
         )
 
 
@@ -175,18 +168,12 @@ class TransientAllocator(Allocator):
         dtypes: Mapping[str, mx.Dtype],
         window: int | None,
         num_sinks: int,
-        encoding_policy: EncodingPolicy,
     ) -> TokenStorage:
         # Without a cap there are no sinks.
         del num_sinks
-        if encoding_policy != StaticEncodingPolicy(encoding=IdentityEncoding()):
-            raise ValueError(
-                "A transient storage keeps rows as given, not as "
-                f"{encoding_policy} says."
-            )
         return TransientTokenStorage(
             shapes=shapes,
             dtypes=dtypes,
             window=window,
-            encoding_policy=encoding_policy,
+            encoding_policy=self.encoding_policy,
         )

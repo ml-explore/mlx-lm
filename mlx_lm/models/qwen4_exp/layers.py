@@ -8,6 +8,8 @@ import mlx.nn as nn
 
 from mlx_lm.cache import (
     Allocator,
+    KeyCache,
+    KeyCacheHandle,
     KVCache,
     KVCacheHandle,
     LayerEntry,
@@ -18,6 +20,7 @@ from mlx_lm.cache import (
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.qwen4_exp.config import TextArgs
 
 __all__ = [
@@ -188,7 +191,7 @@ class QSAIndexer(nn.Module):
             rotary_dim, base=args.rope_theta, scale=self.compress_ratio
         )
 
-    def __call__(self, x: mx.array, *, cache: KVCacheHandle) -> mx.array | None:
+    def __call__(self, x: mx.array, *, cache: KeyCacheHandle) -> mx.array | None:
         B, S, _ = x.shape
         r = self.compress_ratio
         qk = self.index_qk_proj(x)
@@ -200,10 +203,8 @@ class QSAIndexer(nn.Module):
         offset = cache.offset
         # With left padding, each row's blocks start at its first real token.
         pad = getattr(cache, "left_padding", None)
-        # The keys alone: nothing reads values.
-        no_values = mx.zeros((B, 1, S, 0), raw_k.dtype)
-        raw_k, _ = cache.update_and_fetch(raw_k[:, None], no_values)
-        raw_k = raw_k[:, 0]
+        # The blocks pool the keys themselves.
+        raw_k = cache.decode(cache.update_and_fetch(raw_k[:, None]))[:, 0]
         kv_len = raw_k.shape[1]
 
         # Every visible token fits in the budget: the causal mask is enough.
@@ -281,11 +282,11 @@ class Attention(nn.Module):
         x: mx.array,
         *,
         mask: Mask | None = None,
-        cache: tuple[KVCacheHandle, KVCacheHandle],
+        cache: tuple[KVCacheHandle, KeyCacheHandle],
     ) -> mx.array:
         B, S, _ = x.shape
         # `cache` holds the attention keys and values, then the indexer keys.
-        kv_cache, idx_cache = cache[0], cache[1]
+        kv_cache, idx_cache = cache[0], legacy_cache.key_cache_handle(cache[1])
         offset = kv_cache.offset
 
         q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
@@ -305,10 +306,8 @@ class Attention(nn.Module):
         if sparse is not None:
             mask = sparse
         # Keep the indexer cache in the graph: within the budget nothing reads
-        # its keys, and nothing ever reads its values.
-        index_keys, index_values = idx_cache.keys_and_values()
-        kv_cache.depends_on(index_keys)
-        kv_cache.depends_on(index_values)
+        # its keys.
+        kv_cache.depends_on(idx_cache.keys)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=kv_cache, scale=self.scale, mask=mask
@@ -580,7 +579,7 @@ class DecoderLayer(nn.Module):
         *,
         mask: Mask | None = None,
         conv_mask: mx.array | None = None,
-        cache: StateCacheHandle | tuple[KVCacheHandle, KVCacheHandle],
+        cache: StateCacheHandle | tuple[KVCacheHandle, KeyCacheHandle],
         ids: mx.array,
     ) -> mx.array:
         if self.ple is not None:
@@ -620,10 +619,9 @@ class DecoderLayer(nn.Module):
             dtype=dtype,
             allocator=allocator,
         )
-        index_keys = KVCache(
+        index_keys = KeyCache(
             num_heads=1,
             key_dim=attention.indexer.head_dim,
-            value_dim=0,
             dtype=dtype,
             allocator=allocator,
         )
