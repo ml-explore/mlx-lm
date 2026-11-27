@@ -2,13 +2,14 @@
 
 import mlx.core as mx
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
+from mlx_lm.cache import Allocator, KeyCache, KeyCacheHandle, KVCache, KVCacheHandle
 from mlx_lm.layers.attention import (
     blocked_topk,
     min_context,
     scaled_dot_product_attention,
     sparse_attention,
 )
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.deepseek_v32.layers import (
     DeepseekV32Attention,
     DeepseekV32DecoderLayer,
@@ -38,7 +39,7 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: tuple[KVCacheHandle, KVCacheHandle] | tuple[KVCacheHandle],
+        cache: tuple[KVCacheHandle, KeyCacheHandle] | tuple[KVCacheHandle],
         prev_topk_indices: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         B, L, D = x.shape
@@ -70,16 +71,17 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
             and kv_latent.shape[2] >= min_context(self, q_pe, kv_latent, k_pe)
         )
         if self.indexer is not None:
+            index_cache = legacy_cache.key_cache_handle(cache[1])
             if sparse:
-                topk_indices = blocked_topk(self.indexer, x, qr, mask, cache[1])
+                topk_indices = blocked_topk(self.indexer, x, qr, mask, index_cache)
             else:
-                topk_indices = self.indexer(x, qr=qr, mask=mask, cache=cache[1])
+                topk_indices = self.indexer(x, qr=qr, mask=mask, cache=index_cache)
         else:
             topk_indices = prev_topk_indices
 
         if sparse and topk_indices is not None:
-            if self.indexer is not None and cache[0] is not None:
-                tie_index_cache(cache)
+            if self.indexer is not None:
+                tie_index_cache(cache[0], index_cache)
             out = sparse_attention(
                 self, q_nope, q_pe, kv_latent, k_pe, topk_indices, mask, B, L
             )
@@ -113,8 +115,8 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
 
         # Ensure the indexer cache is evaluated even if the topk_indices are unused
         # to keep the graph from getting too large
-        if self.indexer is not None and cache[0] is not None:
-            tie_index_cache(cache)
+        if self.indexer is not None:
+            tie_index_cache(cache[0], index_cache)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -151,7 +153,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: tuple[KVCacheHandle, KVCacheHandle] | tuple[KVCacheHandle],
+        cache: tuple[KVCacheHandle, KeyCacheHandle] | tuple[KVCacheHandle],
         prev_topk_indices: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         r, topk_indices = self.self_attn(
@@ -166,7 +168,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, allocator: Allocator
-    ) -> tuple[KVCache, ...]:
+    ) -> tuple[KVCache, KeyCache] | tuple[KVCache]:
         """A shared layer runs no indexer: it keeps only the latent and rope
         keys."""
         attention = self.self_attn

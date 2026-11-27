@@ -55,7 +55,12 @@ def quantized_scaled_dot_product_attention(
             k_indices = mx.arange(kL)
             mask = q_indices[:, None] >= k_indices[None]
         if n_repeats > 1 and mask.ndim > 3:
-            mask = mx.expand_dims(mask, -3)
+            if mask.shape[-3] == n_q_heads:
+                # A mask per query head, grouped like the queries.
+                grouped = (mask.shape[0], n_kv_heads, n_repeats, *mask.shape[-2:])
+                mask = mx.reshape(mask, grouped)
+            else:
+                mask = mx.expand_dims(mask, -3)
         if mask.dtype == mx.bool_:
             scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
         else:
@@ -324,13 +329,10 @@ def blocked_topk(indexer, x, qr, mask, cache, block=4096):
     q = q.reshape(b, s, indexer.n_heads, indexer.head_dim).swapaxes(1, 2)
     k = indexer.k_norm(indexer.wk(x))
     k = mx.reshape(k, (b, 1, s, indexer.head_dim))
-    offset = cache.offset if cache is not None else 0
-    q = indexer.rope(q, offset=offset)
-    k = indexer.rope(k, offset=offset)
-    if cache is not None:
-        # The keys alone: nothing reads values.
-        k, _ = cache.update_and_fetch(k, mx.zeros((b, 1, s, 0), k.dtype))
-    n = k.shape[2]
+    q = indexer.rope(q, offset=cache.offset)
+    k = indexer.rope(k, offset=cache.offset)
+    keys = cache.update_and_fetch(k)
+    n = cache.num_keys
     if n <= indexer.index_topk:
         return None
 
@@ -340,11 +342,12 @@ def blocked_topk(indexer, x, qr, mask, cache, block=4096):
     best_v = best_i = None
     for s0 in range(0, n, block):
         s1 = min(n, s0 + block)
-        kb = k[:, :, s0:s1]
+        block_queries = q
         if best_v is not None:
             # Only after the previous merge: one block's scores alive at a time.
-            kb = mx.depends(kb, best_v)
-        sc = head_sum(q @ kb.swapaxes(-1, -2), weights)  # [b, 1, s, blk]
+            block_queries = mx.depends(q, best_v)
+        block_scores = cache.scores(block_queries, keys, start=s0, stop=s1)
+        sc = head_sum(block_scores, weights)  # [b, 1, s, blk]
         if mask is not None:
             sc = mx.where(mask[..., s0:s1], sc, -float("inf"))
         ids = mx.broadcast_to(mx.arange(s0, s1), sc.shape)

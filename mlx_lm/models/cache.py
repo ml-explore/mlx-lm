@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
+from mlx_lm.cache import KeyCacheHandle
 from mlx_lm.layers.attention import create_causal_mask
 
 
@@ -878,6 +879,63 @@ class CacheList(_BaseCache):
     @property
     def nbytes(self):
         return sum(c.nbytes for c in self.caches)
+
+
+def key_cache_handle(cache: Any) -> Any:
+    """An indexer's keys as it reads them: a ``KeyCacheHandle`` as it is, and a
+    legacy ``KVCache`` or ``BatchKVCache`` with that handle's methods, until the
+    legacy caches go."""
+    if isinstance(cache, KeyCacheHandle):
+        return cache
+    return _LegacyKeyCache(cache)
+
+
+class _LegacyKeyCache:
+    """A legacy KVCache, or a batch of them, holding an indexer's keys beside
+    zero-width values."""
+
+    def __init__(self, cache: Any):
+        self._cache = cache
+        self._keys: mx.array | None = None
+
+    @property
+    def offset(self) -> Any:
+        return self._cache.offset
+
+    @property
+    def left_padding(self) -> mx.array | None:
+        return getattr(self._cache, "left_padding", None)
+
+    def update_and_fetch(self, keys: mx.array) -> mx.array:
+        no_values = mx.zeros((*keys.shape[:-1], 0), keys.dtype)
+        keys, values = self._cache.update_and_fetch(keys, no_values)
+        # Nothing reads the values: a tie to the keys evaluates them too.
+        self._keys = mx.depends(keys, values)
+        return self._keys
+
+    @property
+    def keys(self) -> mx.array:
+        if self._keys is None:
+            raise ValueError("No keys were written in this forward yet.")
+        return self._keys
+
+    @property
+    def num_keys(self) -> int:
+        return self.keys.shape[2]
+
+    def scores(
+        self,
+        queries: mx.array,
+        keys: mx.array,
+        *,
+        start: int = 0,
+        stop: int | None = None,
+    ) -> mx.array:
+        block = keys[:, :, start:stop].astype(queries.dtype)
+        return queries @ block.swapaxes(-1, -2)
+
+    def decode(self, keys: mx.array) -> mx.array:
+        return keys
 
 
 def dynamic_roll(x, shifts, axis):

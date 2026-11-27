@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, LayerCache, LayerCacheHandle, Storage, TokenSpan
+from mlx_lm.cache import Allocator, LayerCache, LayerCacheHandle, Storage
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
@@ -109,8 +109,8 @@ class CompressedCache(LayerCache, LayerCacheHandle, Storage):
         self.pending_kv = source.pending_kv
         self.pending_gate = source.pending_gate
 
-    def handle(self, span: TokenSpan) -> "CompressedCache":
-        del span
+    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> "CompressedCache":
+        del starts, num_tokens
         return self
 
     @property

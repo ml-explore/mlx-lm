@@ -14,9 +14,10 @@ import mlx.nn as nn
 from mlx_lm.cache import (
     Allocator,
     DenseAllocator,
-    EncodeFrom,
     Encoding,
+    EncodingPolicy,
     IdentityEncoding,
+    KeyCache,
     KVCache,
     KVCacheHandle,
     LayerCache,
@@ -29,7 +30,6 @@ from mlx_lm.cache import (
     QuantizedEncoding,
     StateCache,
     StateCacheHandle,
-    StaticEncodingPolicy,
     TransientAllocator,
 )
 from mlx_lm.models import cache as legacy_cache
@@ -47,7 +47,7 @@ def allocator_for(
 ) -> Allocator:
     """Dense storage, or paged storage when given a block size, with keys and
     values in ``encoding``."""
-    encoding_policy = StaticEncodingPolicy(encoding=encoding)
+    encoding_policy = EncodingPolicy(encoding)
     if block_size is None:
         return DenseAllocator(
             max_rollback=max_rollback, encoding_policy=encoding_policy
@@ -320,9 +320,9 @@ class CountCache(StateCache):
     def __init__(self):
         super().__init__([()], [mx.int32], allocator=DenseAllocator())
 
-    def handle(self, span):
-        handle = super().handle(span)
-        handle[0] = handle[0] + span.num_tokens
+    def handle(self, *, starts, num_tokens):
+        handle = super().handle(starts=starts, num_tokens=num_tokens)
+        handle[0] = handle[0] + num_tokens
         return handle
 
 
@@ -651,40 +651,6 @@ class TestCache(unittest.TestCase):
         self.assertEqual(queries.tolist(), [[3, 4], [0, 1]])
         self.assertEqual(keys.tolist(), [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
 
-    def test_masks_are_made_once_per_layout(self):
-        # Layers whose storages keep the same positions share a forward's key
-        # positions and masks; another window or paged storage has its own.
-        def layer(
-            *, window: int | None = None, block_size: int | None = None
-        ) -> KVCache:
-            return KVCache(
-                num_heads=1,
-                key_dim=4,
-                dtype=mx.float32,
-                window=window,
-                allocator=allocator_for(block_size=block_size),
-            )
-
-        cache = ModelCache(
-            [layer(), layer(), layer(window=4), layer(block_size=BLOCK_SIZE)]
-        )
-        # Sequences at different starts, so that the masks are arrays.
-        cache.allocate_sequence()
-        cache.allocate_tokens(num_tokens=3)
-        cache.allocate_sequence()
-
-        forward = cache.allocate_tokens(num_tokens=2)
-        first, same, windowed, paged = (handle.make_mask(2) for handle in forward)
-        self.assertIsInstance(first, mx.array)
-        self.assertIs(first, same)
-        self.assertIsNot(first, windowed)
-        self.assertIsNot(first, paged)
-        self.assertIs(forward[0].qk_positions()[1], forward[1].qk_positions()[1])
-
-        # The next forward makes its own.
-        next_forward = cache.allocate_tokens(num_tokens=2)
-        self.assertIsNot(next_forward[0].make_mask(2), first)
-
     def test_model_cache_handle(self):
         # The handles, which models index, iterate and slice, with what they share.
         state = StateCache(((2,),), (mx.float32,), allocator=DenseAllocator())
@@ -752,15 +718,6 @@ class TestCache(unittest.TestCase):
         for target, source in ((cache, dense), (dense, cache)):
             with self.assertRaises(ValueError):
                 target.copy_sequence_from(source, sequence=0)
-
-        with self.assertRaises(ValueError):
-            TransientAllocator().token_storage(
-                shapes={"keys": (1, 32)},
-                dtypes={"keys": mx.float32},
-                encoding_policy=StaticEncodingPolicy(
-                    encoding=QuantizedEncoding(bits=8, group_size=32)
-                ),
-            )
 
     def test_state_refuses_rollback(self):
         sequences = Sequences(
@@ -1115,10 +1072,10 @@ class TestCache(unittest.TestCase):
         )
         self.check_attention(paged, window=7, num_sinks=0)
 
-    def test_encode_from(self):
+    def test_encoding_policy(self):
         # As written until a sequence holds 6 tokens, then 8 bits.
         q8 = QuantizedEncoding(bits=8, group_size=32)
-        policy = EncodeFrom(length=6, encoding=q8)
+        policy = EncodingPolicy(q8, from_length=6)
         allocators = (
             DenseAllocator(max_rollback=2, encoding_policy=policy),
             PagedAllocator(
@@ -1162,6 +1119,76 @@ class TestCache(unittest.TestCase):
         handle.update_and_fetch(x[:, :, :1], x[:, :, :1])
         self.assertEqual(layer.storages[0].encoding, q8)
 
+    def test_key_cache(self):
+        # Keys only, next to the attention's keys and values: as written, then 8
+        # bits once a sequence holds 6 tokens, scored in their encoding.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        allocator = DenseAllocator(
+            max_rollback=2, encoding_policy=EncodingPolicy(q8, from_length=6)
+        )
+        index = KeyCache(num_heads=2, key_dim=32, dtype=mx.float32, allocator=allocator)
+        attention = KVCache(
+            num_heads=2, key_dim=32, dtype=mx.float32, allocator=allocator
+        )
+        cache = ModelCache([(attention, index)])
+        cache.allocate_sequence()
+
+        written = []
+        # Tolerances for 8-bit keys of 32 dims: a dequantize, and a sum of 32.
+        steps = ((4, IdentityEncoding(), 1e-5, 1e-5), (3, q8, 0.05, 0.25))
+        for num_tokens, encoding, keys_atol, scores_atol in steps:
+            attention_handle, index_handle = cache.allocate_tokens(
+                num_tokens=num_tokens
+            )[0]
+            keys = mx.random.normal((1, 2, num_tokens, 32))
+            written.append(keys)
+            attention_handle.update_and_fetch(keys, keys)
+            stored = index_handle.update_and_fetch(keys)
+            all_keys = mx.concatenate(written, axis=2)
+
+            self.assertEqual(index.storages[0].encoding, encoding)
+            self.assertEqual(len(index.state), len(attention.state) // 2)
+            self.assertIs(index_handle.keys, stored)
+            self.assertEqual(index_handle.num_keys, all_keys.shape[2])
+            self.assertTrue(
+                mx.array_equal(
+                    index_handle.qk_positions()[1], attention_handle.qk_positions()[1]
+                )
+            )
+
+            # Four query heads read each key head.
+            queries = mx.random.normal((1, 8, num_tokens, 32))
+            rows = queries.reshape(1, 2, 4 * num_tokens, 32)
+            expected = rows @ all_keys.swapaxes(-1, -2)
+            expected = expected.reshape(1, 8, num_tokens, -1)
+            scores = index_handle.scores(queries, stored)
+            self.assertTrue(mx.allclose(scores, expected, atol=scores_atol))
+            some = index_handle.scores(queries, stored, start=1, stop=3)
+            self.assertTrue(mx.allclose(some, expected[..., 1:3], atol=scores_atol))
+            decoded = index_handle.decode(stored)
+            self.assertTrue(mx.allclose(decoded, all_keys, atol=keys_atol))
+
+        # No kernel scores keys in an encoding it doesn't know.
+        class Halves(Encoding[mx.array]):
+            def encode(self, array: mx.array) -> mx.array:
+                return array.astype(mx.float16)
+
+            def decode(self, rows: mx.array) -> mx.array:
+                return rows.astype(mx.float32)
+
+        halves = KeyCache(
+            num_heads=1,
+            key_dim=4,
+            dtype=mx.float32,
+            allocator=DenseAllocator(encoding_policy=EncodingPolicy(Halves())),
+        )
+        halves_cache = ModelCache([halves])
+        halves_cache.allocate_sequence()
+        (handle,) = halves_cache.allocate_tokens(num_tokens=2)
+        stored = handle.update_and_fetch(mx.zeros((1, 1, 2, 4)))
+        with self.assertRaises(ValueError):
+            handle.scores(mx.zeros((1, 1, 2, 4)), stored)
+
     def test_convert(self):
         q8 = QuantizedEncoding(bits=8, group_size=32)
         layer = KVCache(
@@ -1185,7 +1212,6 @@ class TestCache(unittest.TestCase):
         transient = TransientAllocator().token_storage(
             shapes={"keys": (1, 32)},
             dtypes={"keys": mx.float32},
-            encoding_policy=StaticEncodingPolicy(encoding=IdentityEncoding()),
         )
         with self.assertRaises(ValueError):
             transient.convert(q8)
@@ -1203,7 +1229,7 @@ class TestCache(unittest.TestCase):
             with self.subTest(**arguments), self.assertRaises(ValueError):
                 PagedAllocator(**arguments)
         with self.assertRaises(ValueError):
-            EncodeFrom(length=-1, encoding=QuantizedEncoding())
+            EncodingPolicy(QuantizedEncoding(), from_length=-1)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             DenseAllocator().max_rollback = 2
 

@@ -8,7 +8,6 @@ from mlx_lm.cache.layer_cache import (
     LayerCache,
     LayerCacheHandle,
     Storage,
-    TokenSpan,
     check_array,
 )
 
@@ -83,7 +82,7 @@ class StateStorage(Storage):
 
         self._states[index] = value
 
-    def depends_on(self, array: mx.array) -> None:
+    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         """Evaluating the first state evaluates ``array`` too."""
         self._states[0] = mx.depends(self._states[0], array)
 
@@ -105,18 +104,18 @@ class StateCacheHandle(LayerCacheHandle):
     lengths = None
     left_padding = None
 
-    def __init__(self, storage: StateStorage, span: TokenSpan):
+    def __init__(self, storage: StateStorage, *, starts: tuple[int, ...]):
         super().__init__()
         self._storage = storage
-        self._span = span
+        self._starts = starts
 
     @property
     def offset(self) -> mx.array:
-        return self._span.offset
+        return mx.array(self._starts)
 
     @property
     def starts(self) -> tuple[int, ...]:
-        return self._span.starts
+        return self._starts
 
     def make_mask(
         self,
@@ -134,7 +133,7 @@ class StateCacheHandle(LayerCacheHandle):
     def __setitem__(self, index: int, value: mx.array) -> None:
         self._storage.write(index, value)
 
-    def depends_on(self, array: mx.array) -> None:
+    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         self._storage.depends_on(array)
 
     def advance(self, num_tokens: int) -> None:
@@ -159,5 +158,6 @@ class StateCache(LayerCache):
     def storages(self) -> tuple[Storage, ...]:
         return (self._storage,)
 
-    def handle(self, span: TokenSpan) -> StateCacheHandle:
-        return StateCacheHandle(self._storage, span)
+    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> StateCacheHandle:
+        del num_tokens
+        return StateCacheHandle(self._storage, starts=starts)

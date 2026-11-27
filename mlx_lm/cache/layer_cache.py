@@ -1,9 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import abc
-import dataclasses
-import functools
-from typing import Any, Hashable
+from typing import Any
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -12,7 +10,6 @@ __all__ = [
     "Mask",
     "leaves",
     "check_array",
-    "TokenSpan",
     "LayerCacheHandle",
     "Storage",
     "LayerCache",
@@ -37,38 +34,6 @@ def check_array(
         )
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class TokenSpan:
-    """New tokens for every sequence, and what the forward's layers work out
-    for them once."""
-
-    starts: tuple[int, ...]
-    num_tokens: int
-
-    # Made by the first storage of each layout that needs them, and shared by
-    # the storages of that layout.
-    key_positions: dict[Hashable, mx.array] = dataclasses.field(
-        default_factory=dict, init=False, repr=False
-    )
-    masks: dict[tuple[Hashable, bool], Mask | None] = dataclasses.field(
-        default_factory=dict, init=False, repr=False
-    )
-
-    @property
-    def num_sequences(self) -> int:
-        return len(self.starts)
-
-    @functools.cached_property
-    def offset(self) -> mx.array:
-        """``starts`` as an array, as models use it."""
-        return mx.array(self.starts)
-
-    @functools.cached_property
-    def query_positions(self) -> mx.array:
-        """The position of each new token, [sequences, tokens]."""
-        return self.offset[:, None] + mx.arange(self.num_tokens)
-
-
 class LayerCacheHandle(abc.ABC):
     """A layer cache during one forward, as the model uses it."""
 
@@ -82,8 +47,9 @@ class LayerCacheHandle(abc.ABC):
     ) -> Mask | None: ...
 
     @abc.abstractmethod
-    def depends_on(self, array: mx.array) -> None:
-        """Evaluating the cache evaluates ``array`` too."""
+    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
+        """Evaluating the cache evaluates ``array`` too, or each array of a
+        tuple, as encoded keys are."""
 
 
 class Storage(abc.ABC):
@@ -135,8 +101,9 @@ class LayerCache(abc.ABC):
     def storages(self) -> tuple[Storage, ...]: ...
 
     @abc.abstractmethod
-    def handle(self, span: TokenSpan) -> LayerCacheHandle:
-        """Return the handle the model uses during the forward."""
+    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> LayerCacheHandle:
+        """The handle the model uses during a forward that adds ``num_tokens``
+        tokens to sequences of ``starts`` tokens."""
 
     @property
     def state(self) -> tuple[mx.array, ...]:
