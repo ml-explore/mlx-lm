@@ -3,7 +3,7 @@
 import abc
 import dataclasses
 import functools
-from typing import Any
+from typing import Any, Hashable
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -38,15 +38,30 @@ def check_array(
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class TokenSpan:
-    """New tokens for every sequence."""
+    """New tokens for every sequence, and what the forward's layers work out
+    for them once."""
 
     starts: tuple[int, ...]
     num_tokens: int
+
+    # Made by the first storage of each layout that needs them, and shared by
+    # the storages of that layout.
+    key_positions: dict[Hashable, mx.array] = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
+    masks: dict[tuple[Hashable, bool], Mask] = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @functools.cached_property
     def offset(self) -> mx.array:
         """``starts`` as an array, as models use it."""
         return mx.array(self.starts)
+
+    @functools.cached_property
+    def query_positions(self) -> mx.array:
+        """The position of each new token, [sequences, tokens]."""
+        return self.offset[:, None] + mx.arange(self.num_tokens)
 
 
 class LayerCacheHandle(abc.ABC):
