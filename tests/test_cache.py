@@ -16,6 +16,7 @@ from mlx_lm.cache import (
     DenseAllocator,
     Encoding,
     ForwardBatch,
+    FullPrecisionEncoding,
     KVCache,
     KVCacheHandle,
     LayerCache,
@@ -926,6 +927,37 @@ class TestCache(unittest.TestCase):
         restored = mx.dequantize(packed, scales, biases, group_size=32, bits=8)
         restored = restored[:, :, :5]
         self.assertTrue(mx.allclose(restored, keys, atol=0.05))
+
+    def test_copies_decode(self):
+        def one_layer(encoding: Encoding) -> ModelCache:
+            layer = KVCache(
+                num_heads=1,
+                key_dim=32,
+                dtype=mx.float32,
+                allocator=allocator_for(encoding=encoding),
+            )
+            return ModelCache([layer])
+
+        prompt = mx.random.normal((1, 1, 5, 32))
+        token = mx.random.normal((1, 1, 1, 32))
+        prefill = one_layer(QuantizedEncoding(bits=8, group_size=32))
+        prefill.allocate_sequence()
+        (handle,) = prefill.allocate_tokens(num_tokens=5)
+        handle.update_and_fetch(prompt, prompt)
+
+        # From 8 bits into full precision and into 4 bits; the next forward
+        # reads the copied keys back.
+        expected = mx.concatenate([prompt, token], axis=2)
+        targets = (
+            (FullPrecisionEncoding(), 0.05),
+            (QuantizedEncoding(bits=4, group_size=32), 0.5),
+        )
+        for encoding, atol in targets:
+            cache = one_layer(encoding)
+            cache.copy_sequence_from(prefill, sequence=0)
+            (handle,) = cache.allocate_tokens(num_tokens=1)
+            keys, _ = handle.update_and_fetch(token, token)
+            self.assertTrue(mx.allclose(encoding.decode(keys), expected, atol=atol))
 
     def test_storage_grows_and_shrinks(self):
         layer = KVCache(

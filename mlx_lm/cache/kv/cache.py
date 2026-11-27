@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Generic
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encodings import Encoded
+from mlx_lm.cache.kv.encodings import Encoded, FullPrecisionEncoding, QuantizedEncoding
 from mlx_lm.cache.kv.storage import TokenStorage
 from mlx_lm.cache.layer_cache import (
     LayerCache,
@@ -13,6 +13,7 @@ from mlx_lm.cache.layer_cache import (
     Storage,
     TokenSpan,
 )
+from mlx_lm.layers.attention import quantized_scaled_dot_product_attention
 
 if TYPE_CHECKING:
     from mlx_lm.cache.allocators import Allocator
@@ -76,9 +77,26 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         mask: Mask,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        return self._cache._storage.encoding.attention(
-            queries, keys, values, scale=scale, mask=mask, sinks=sinks
-        )
+        """Attention over the keys and values ``update_and_fetch`` returned,
+        with the kernel that reads their encoding."""
+        encoding = self._cache._storage.encoding
+        if isinstance(encoding, FullPrecisionEncoding):
+            return mx.fast.scaled_dot_product_attention(
+                queries, keys, values, scale=scale, mask=mask, sinks=sinks
+            )
+        if isinstance(encoding, QuantizedEncoding):
+            if sinks is not None:
+                raise ValueError("Quantized attention does not support sinks.")
+            return quantized_scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                scale=scale,
+                mask=mask,
+                group_size=encoding.group_size,
+                bits=encoding.bits,
+            )
+        raise ValueError(f"No attention reads keys and values in {encoding}.")
 
     def depends_on(self, array: mx.array) -> None:
         self._cache._storage.depends_on(array)
