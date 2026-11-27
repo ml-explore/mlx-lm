@@ -8,7 +8,7 @@ from typing import Generic, Mapping, Sequence
 import mlx.core as mx
 from mlx.utils import tree_map
 
-from mlx_lm.cache.kv.encodings import Encoded, Encoding, FullPrecisionEncoding
+from mlx_lm.cache.kv.encodings import Encoded, Encoding
 from mlx_lm.cache.layer_cache import Storage, TokenSpan, check_array, leaves
 
 __all__ = ["TokenStorage", "DenseTokenStorage", "PagedTokenStorage"]
@@ -83,10 +83,6 @@ class TokenStorage(Storage, Generic[Encoded]):
     ) -> None:
         self._check_source(source)
         reencode = source.encoding != self._encoding
-        if reencode and not isinstance(source.encoding, FullPrecisionEncoding):
-            raise ValueError(
-                f"Cannot copy rows in {source.encoding} into {self._encoding}."
-            )
 
         first = self._num_sequences - len(sequences)
         for target, (sequence, length) in enumerate(
@@ -97,7 +93,8 @@ class TokenStorage(Storage, Generic[Encoded]):
             rows = source._read(sequence, start=start, stop=length)
             if reencode:
                 rows = {
-                    name: self._encoding.encode(array) for name, array in rows.items()
+                    name: self._encoding.encode(source.encoding.decode(array))
+                    for name, array in rows.items()
                 }
             self._check_rows(rows, num_sequences=1, num_tokens=length - start)
             self._place(target, start=start, rows=rows)
