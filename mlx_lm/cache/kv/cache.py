@@ -143,7 +143,8 @@ class KVCache(LayerCache, Generic[Encoded]):
         return_array: bool = False,
         window_size: int | None = None,
     ) -> Mask:
-        """The mask of the span's queries over the keys ``_write`` returns."""
+        """The mask of the span's queries over the keys ``_write`` returns, made
+        once per forward for each layout."""
         window = self._storage.window
         if num_queries != span.num_tokens:
             raise ValueError(
@@ -154,11 +155,18 @@ class KVCache(LayerCache, Generic[Encoded]):
                 f"The model's window is {window_size}, the cache's {window}."
             )
 
+        key = (self._storage.layout, return_array)
+        if key not in span.masks:
+            span.masks[key] = self._new_mask(span, return_array=return_array)
+        return span.masks[key]
+
+    def _new_mask(self, span: TokenSpan, *, return_array: bool) -> Mask:
+        window = self._storage.window
         key_range = self._storage.aligned_key_range(span)
         if key_range is not None:
             low, end = key_range
             if window is None or end - low <= window:
-                if num_queries == 1:
+                if span.num_tokens == 1:
                     return None
                 if not return_array:
                     return "causal"
@@ -172,8 +180,7 @@ class KVCache(LayerCache, Generic[Encoded]):
         return mask[:, None]
 
     def _qk_positions(self, span: TokenSpan) -> tuple[mx.array, mx.array]:
-        queries = span.offset[:, None] + mx.arange(span.num_tokens)
-        return queries, self._storage.key_positions(span)
+        return span.query_positions, self._storage.key_positions(span)
 
     def _write(
         self, span: TokenSpan, *, keys: mx.array, values: mx.array

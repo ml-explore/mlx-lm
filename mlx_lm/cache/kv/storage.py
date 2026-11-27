@@ -74,6 +74,12 @@ class TokenStorage(Storage, Generic[Encoded]):
     def window(self) -> int | None:
         return self._window
 
+    @property
+    def layout(self) -> tuple[type, int | None, int]:
+        """What decides the position of each row ``write`` returns. Storages of
+        one layout share a forward's key positions and masks."""
+        return type(self), self._window, self._max_rollback
+
     def copy_sequences(
         self,
         *,
@@ -122,14 +128,22 @@ class TokenStorage(Storage, Generic[Encoded]):
         """``(low, end)`` when every sequence's rows are positions ``low`` to
         ``end - 1``, in order; otherwise None."""
 
-    @abc.abstractmethod
     def key_positions(self, span: TokenSpan) -> mx.array:
         """The position of each row ``write`` returns, [sequences, rows];
         negative where there is none."""
+        layout = self.layout
+        if layout not in span.key_positions:
+            span.key_positions[layout] = self._key_positions(span)
+        return span.key_positions[layout]
 
     @abc.abstractmethod
     def depends_on(self, array: mx.array) -> None:
         """Evaluating the stored rows evaluates ``array`` too."""
+
+    @abc.abstractmethod
+    def _key_positions(self, span: TokenSpan) -> mx.array:
+        """``key_positions``, for the first storage of the layout that needs
+        them in the forward."""
 
     @abc.abstractmethod
     def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
@@ -266,21 +280,6 @@ class DenseTokenStorage(TokenStorage[Encoded]):
             return None
         return 0, end
 
-    def key_positions(self, span: TokenSpan) -> mx.array:
-        if self._is_ordered(span):
-            history = self._history_length(span)
-            return span.offset[:, None] - history + mx.arange(history + span.num_tokens)
-
-        end = max(span.starts) + span.num_tokens
-        if self._ring_size is None or end <= self._ring_size:
-            num_sequences = len(span.starts)
-            return mx.broadcast_to(mx.arange(end), (num_sequences, end))
-
-        # Each slot's latest position up to the last query; negative if unwritten.
-        slots = mx.arange(self._ring_size)
-        last = span.offset[:, None] + span.num_tokens - 1
-        return slots + self._ring_size * ((last - slots) // self._ring_size)
-
     def depends_on(self, array: mx.array) -> None:
         # One array is enough: evaluating the storage evaluates them all.
         first = next(iter(self._rows))
@@ -295,6 +294,21 @@ class DenseTokenStorage(TokenStorage[Encoded]):
     @property
     def state(self) -> tuple[mx.array, ...]:
         return leaves(self._rows)
+
+    def _key_positions(self, span: TokenSpan) -> mx.array:
+        if self._is_ordered(span):
+            history = self._history_length(span)
+            return span.offset[:, None] - history + mx.arange(history + span.num_tokens)
+
+        end = max(span.starts) + span.num_tokens
+        if self._ring_size is None or end <= self._ring_size:
+            num_sequences = len(span.starts)
+            return mx.broadcast_to(mx.arange(end), (num_sequences, end))
+
+        # Each slot's latest position up to the last query; negative if unwritten.
+        slots = mx.arange(self._ring_size)
+        last = span.offset[:, None] + span.num_tokens - 1
+        return slots + self._ring_size * ((last - slots) // self._ring_size)
 
     def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         slots = mx.arange(start, stop)
@@ -511,11 +525,6 @@ class PagedTokenStorage(TokenStorage[Encoded]):
             return None
         return lows[0], ends[0]
 
-    def key_positions(self, span: TokenSpan) -> mx.array:
-        lows, ends = self._key_bounds(span)
-        num_keys = max(end - low for low, end in zip(lows, ends, strict=True))
-        return mx.array(lows)[:, None] + mx.arange(num_keys)
-
     def depends_on(self, array: mx.array) -> None:
         # One array is enough: evaluating the storage evaluates them all.
         first = next(iter(self._rows))
@@ -536,6 +545,11 @@ class PagedTokenStorage(TokenStorage[Encoded]):
     @property
     def state(self) -> tuple[mx.array, ...]:
         return leaves(self._rows)
+
+    def _key_positions(self, span: TokenSpan) -> mx.array:
+        lows, ends = self._key_bounds(span)
+        num_keys = max(end - low for low, end in zip(lows, ends, strict=True))
+        return mx.array(lows)[:, None] + mx.arange(num_keys)
 
     def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         positions = mx.arange(start, stop)[None]

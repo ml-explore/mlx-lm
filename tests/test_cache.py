@@ -620,6 +620,40 @@ class TestCache(unittest.TestCase):
         self.assertEqual(queries.tolist(), [[3, 4], [0, 1]])
         self.assertEqual(keys.tolist(), [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
 
+    def test_masks_are_made_once_per_layout(self):
+        # Layers whose storages keep the same positions share a forward's key
+        # positions and masks; another window or paged storage has its own.
+        def layer(
+            *, window: int | None = None, block_size: int | None = None
+        ) -> KVCache:
+            return KVCache(
+                num_heads=1,
+                key_dim=4,
+                dtype=mx.float32,
+                window=window,
+                allocator=allocator_for(block_size=block_size),
+            )
+
+        cache = ModelCache(
+            [layer(), layer(), layer(window=4), layer(block_size=BLOCK_SIZE)]
+        )
+        # Sequences at different starts, so that the masks are arrays.
+        cache.allocate_sequence()
+        cache.allocate_tokens(num_tokens=3)
+        cache.allocate_sequence()
+
+        forward = cache.allocate_tokens(num_tokens=2)
+        first, same, windowed, paged = (handle.make_mask(2) for handle in forward)
+        self.assertIsInstance(first, mx.array)
+        self.assertIs(first, same)
+        self.assertIsNot(first, windowed)
+        self.assertIsNot(first, paged)
+        self.assertIs(forward[0].qk_positions()[1], forward[1].qk_positions()[1])
+
+        # The next forward makes its own.
+        next_forward = cache.allocate_tokens(num_tokens=2)
+        self.assertIsNot(next_forward[0].make_mask(2), first)
+
     def test_forward_batch(self):
         # The handles, which models index, iterate and slice, with what they share.
         state = StateCache(((2,),), (mx.float32,), allocator=DenseAllocator())
