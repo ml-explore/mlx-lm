@@ -5,7 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, StateCache
+from mlx_lm.cache import Allocator, KVCache, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.baichuan_m1.config import ModelArgs
@@ -153,17 +153,17 @@ class DecoderLayer(nn.Module):
         return x + r
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, max_rollback: int
+        self, *, dtype: mx.Dtype, allocator: Allocator
     ) -> tuple[StateCache, KVCache]:
         """The last key and value for the convolution, then keys and values."""
         last_token = (self.self_attn.num_kv_heads, 1, self.self_attn.head_dim)
         return (
-            StateCache((last_token, last_token), (dtype, dtype)),
+            StateCache((last_token, last_token), (dtype, dtype), allocator=allocator),
             KVCache(
                 num_heads=self.self_attn.num_kv_heads,
                 key_dim=self.self_attn.head_dim,
                 dtype=dtype,
                 window=self.self_attn.window,
-                max_rollback=max_rollback,
+                allocator=allocator,
             ),
         )

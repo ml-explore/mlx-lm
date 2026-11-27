@@ -5,7 +5,7 @@ from typing import Any, Optional, Union
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.cache import ArraysCache
@@ -339,14 +339,16 @@ class DecoderLayer(nn.Module):
         h = self.mlp(self.pre_feedforward_layernorm(h))
         return residual + self.post_feedforward_layernorm(h)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
         if self.is_attention_layer:
             return KVCache(
                 num_heads=self.self_attn.n_kv_heads,
                 key_dim=self.self_attn.head_dim,
                 dtype=dtype,
                 window=self.self_attn.window,
-                max_rollback=max_rollback,
+                allocator=allocator,
             )
         conv_window = (self.local_mixer.L_cache - 1, self.local_mixer.kv_dim)
-        return StateCache((conv_window, conv_window), (dtype, dtype))
+        return StateCache(
+            (conv_window, conv_window), (dtype, dtype), allocator=allocator
+        )

@@ -5,7 +5,7 @@ from typing import Any
 import mlx.core as mx
 from mlx import nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -137,14 +137,14 @@ class BailingKDA(nn.Module):
         )
         return self.o_proj(output.reshape(batch, length, -1))
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         """The queries', keys' and values' conv windows, then the recurrent state."""
-        del max_rollback
         conv_window = (self.conv_kernel_size - 1, self.projection_size)
         recurrent_state = (self.num_heads, self.head_dim, self.head_dim)
         return StateCache(
             (conv_window, conv_window, conv_window, recurrent_state),
             (dtype, dtype, dtype, mx.float32),
+            allocator=allocator,
         )
 
     def _causal_conv(
@@ -291,14 +291,14 @@ class BailingMLA(nn.Module):
         output = output * gate[..., None]
         return self.dense(output.reshape(batch, length, -1))
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         """The latent as keys and the rope keys as values."""
         return KVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -398,5 +398,5 @@ class BailingDecoderLayer(nn.Module):
         hidden = x + self.attention(self.input_layernorm(x), mask, cache)
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
-        return self.attention.layer_cache(dtype=dtype, max_rollback=max_rollback)
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+        return self.attention.layer_cache(dtype=dtype, allocator=allocator)

@@ -6,7 +6,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import StateCache
+from mlx_lm.cache import Allocator, StateCache
 from mlx_lm.models.rwkv7.config import ModelArgs
 from mlx_lm.models.rwkv7.kernels import wkv7_kernel
 
@@ -280,10 +280,13 @@ class Rwkv7Layer(nn.Module):
         out = h + self.ffn(self.ffn_norm(h), cache)
         return out, v_first
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         """One cache for both mixings: the time mixing's last input and wkv
         state, then the channel mixing's last input."""
-        del max_rollback
         last_input = (1, self.attn.hidden_size)
         wkv_state = (self.attn.num_heads, self.attn.head_dim, self.attn.head_dim)
-        return StateCache((last_input, wkv_state, last_input), (dtype, dtype, dtype))
+        return StateCache(
+            (last_input, wkv_state, last_input),
+            (dtype, dtype, dtype),
+            allocator=allocator,
+        )

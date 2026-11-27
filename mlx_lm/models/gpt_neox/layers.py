@@ -5,7 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache
+from mlx_lm.cache import Allocator, KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.gpt_neox.config import ModelArgs
 
@@ -123,10 +123,10 @@ class TransformerBlock(nn.Module):
             x = x + ffn_output
             return x
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         return KVCache(
             num_heads=self.attention.num_attention_heads,
             key_dim=self.attention.head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )

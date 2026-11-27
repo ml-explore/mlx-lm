@@ -14,6 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 import mlx_lm.models
+from mlx_lm.cache import DenseAllocator
 from tests.test_cache import Request, decode_batch, reference_log_probabilities
 from tests.tiny_models import (
     full_attention_a,
@@ -67,7 +68,7 @@ def layer_cache_logits(
 ) -> list[mx.array]:
     """The same logits through a ModelCache: the prompt in chunks, then one token
     per forward."""
-    cache = model.create_cache(max_rollback=max_rollback)
+    cache = model.create_cache(allocator=DenseAllocator(max_rollback=max_rollback))
     cache.allocate_sequence()
 
     start = 0
@@ -142,7 +143,9 @@ class TestModelCaches(unittest.TestCase):
         with self.subTest(batch=SCHEDULE):
             requests = scheduled_requests()
             make_layers = functools.partial(
-                model.layer_caches, dtype=model.compute_dtype
+                model.layer_caches,
+                dtype=model.compute_dtype,
+                allocator=DenseAllocator(),
             )
             outputs, _ = decode_batch(model, requests, make_layers=make_layers)
             for index, (request, given) in enumerate(

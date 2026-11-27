@@ -1,11 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-import collections.abc
+from typing import Iterable, Sequence
 
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_map
 
-from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, TokenSpan
+from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage, TokenSpan
 
 __all__ = ["LayerEntry", "HandleEntry", "ForwardBatch", "ModelCache"]
 
@@ -13,7 +13,7 @@ LayerEntry = LayerCache | tuple[LayerCache, ...]
 HandleEntry = LayerCacheHandle | tuple[LayerCacheHandle, ...]
 
 
-class ForwardBatch(collections.abc.Sequence):
+class ForwardBatch(Sequence):
     """One forward over every sequence: the handles to pass to the model, one per
     layer entry (a tuple of handles for a tuple entry), and what they share. It
     is read-only; a slice is a tuple of entries."""
@@ -21,7 +21,7 @@ class ForwardBatch(collections.abc.Sequence):
     def __init__(
         self,
         span: TokenSpan,
-        handles: collections.abc.Iterable[HandleEntry],
+        handles: Iterable[HandleEntry],
     ):
         # The handles keep the span, not the forward, so no cycle keeps them alive.
         self._span = span
@@ -56,57 +56,77 @@ class ForwardBatch(collections.abc.Sequence):
 class ModelCache:
     """A model's layer caches for sequences numbered from 0."""
 
-    def __init__(self, layers: collections.abc.Sequence[LayerEntry]):
+    def __init__(self, layers: Sequence[LayerEntry]):
         self._layers = tuple(layers)
         self._caches: tuple[LayerCache, ...] = tuple(
             cache for _, cache in tree_flatten(self._layers)
         )
         if len({id(cache) for cache in self._caches}) != len(self._caches):
             raise ValueError("A layer cache is in more than one entry.")
+        self._storages: tuple[Storage, ...] = tuple(
+            storage for cache in self._caches for storage in cache.storages
+        )
+        if len({id(storage) for storage in self._storages}) != len(self._storages):
+            raise ValueError("A storage belongs to more than one layer cache.")
 
         self._lengths: tuple[int, ...] = ()
         self._longest: tuple[int, ...] = ()
 
+    def allocate_sequences(self, *, num_sequences: int) -> range:
+        """Allocate ``num_sequences`` empty sequences after the others, each
+        storage growing once, and return their indices."""
+        if num_sequences < 0:
+            raise ValueError(f"Cannot allocate {num_sequences} sequences.")
+        first = self.num_sequences
+        for storage in self._storages:
+            storage.allocate_sequences(num_sequences)
+
+        self._lengths = (*self._lengths, *(0 for _ in range(num_sequences)))
+        self._longest = (*self._longest, *(0 for _ in range(num_sequences)))
+        return range(first, first + num_sequences)
+
     def allocate_sequence(self) -> int:
-        sequence = self.num_sequences
-        for cache in self._caches:
-            cache.allocate_sequence()
+        return self.allocate_sequences(num_sequences=1)[0]
 
-        self._lengths = (*self._lengths, 0)
-        self._longest = (*self._longest, 0)
-        return sequence
-
-    def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
-        """Copy ``source``'s ``sequence`` into a new sequence after the others,
-        and return its index."""
-        if not 0 <= sequence < source.num_sequences:
-            raise ValueError(f"The source has no sequence {sequence}.")
-        if len(source._caches) != len(self._caches):
+    def copy_sequences_from(
+        self, source: "ModelCache", *, sequences: Sequence[int]
+    ) -> range:
+        """Copy ``source``'s ``sequences`` into new sequences after the others, in
+        order, and return their indices. A sequence may repeat."""
+        sequences = tuple(sequences)
+        for sequence in sequences:
+            if not 0 <= sequence < source.num_sequences:
+                raise ValueError(f"The source has no sequence {sequence}.")
+        if len(source._storages) != len(self._storages):
             raise ValueError(
-                f"The source has {len(source._caches)} layer caches, not "
-                f"{len(self._caches)}."
+                f"The source has {len(source._storages)} storages, not "
+                f"{len(self._storages)}."
             )
 
-        target = self.allocate_sequence()
-        length = source.lengths[sequence]
+        targets = self.allocate_sequences(num_sequences=len(sequences))
+        lengths = tuple(source.lengths[sequence] for sequence in sequences)
         try:
-            for cache, source_cache in zip(self._caches, source._caches, strict=True):
-                cache.copy_sequence(
-                    source=source_cache,
-                    source_sequence=sequence,
-                    length=length,
+            for storage, source_storage in zip(
+                self._storages, source._storages, strict=True
+            ):
+                storage.copy_sequences(
+                    source=source_storage, sequences=sequences, lengths=lengths
                 )
         except ValueError:
-            self.free_sequences((target,))
+            self.free_sequences(tuple(targets))
             raise
 
-        # The copy is the last sequence.
-        self._lengths = (*self._lengths[:target], length)
-        self._longest = (*self._longest[:target], source._longest[sequence])
+        # The copies are the last sequences.
+        longest = tuple(source._longest[sequence] for sequence in sequences)
+        self._lengths = (*self._lengths[: targets.start], *lengths)
+        self._longest = (*self._longest[: targets.start], *longest)
 
         # A lazy copy would keep the whole source alive.
         mx.eval(self.state)
-        return target
+        return targets
+
+    def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
+        return self.copy_sequences_from(source, sequences=(sequence,))[0]
 
     def allocate_tokens(self, *, num_tokens: int) -> ForwardBatch:
         """Give every sequence ``num_tokens`` more tokens, which the next forward
@@ -127,7 +147,7 @@ class ModelCache:
         )
         return ForwardBatch(span, handles)
 
-    def rollback(self, num_tokens: collections.abc.Sequence[int]) -> None:
+    def rollback(self, num_tokens: Sequence[int]) -> None:
         """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every
         layer allows it."""
         if len(num_tokens) != self.num_sequences:
@@ -157,9 +177,7 @@ class ModelCache:
 
         self._lengths = new_lengths
 
-    def free_sequences(
-        self, sequences: collections.abc.Sequence[int]
-    ) -> tuple[int, ...]:
+    def free_sequences(self, sequences: Sequence[int]) -> tuple[int, ...]:
         """The last sequences move into the gaps. Returns the old index of each
         remaining sequence."""
         for sequence in sequences:
@@ -172,8 +190,8 @@ class ModelCache:
             order.pop()
 
         remaining = tuple(order)
-        for cache in self._caches:
-            cache.keep_sequences(remaining)
+        for storage in self._storages:
+            storage.keep_sequences(remaining)
         self._lengths = tuple(self._lengths[old] for old in remaining)
         self._longest = tuple(self._longest[old] for old in remaining)
         return remaining
@@ -192,9 +210,9 @@ class ModelCache:
         """How far below the longest it has been a sequence can roll back: the
         least of the layers' limits, None for no limit."""
         limits = [
-            cache.max_rollback
-            for cache in self._caches
-            if cache.max_rollback is not None
+            storage.max_rollback
+            for storage in self._storages
+            if storage.max_rollback is not None
         ]
         if not limits:
             return None
@@ -202,8 +220,8 @@ class ModelCache:
 
     @property
     def state(self) -> tuple[mx.array, ...]:
-        return tuple(array for cache in self._caches for array in cache.state)
+        return tuple(array for storage in self._storages for array in storage.state)
 
     @property
     def nbytes(self) -> int:
-        return sum(cache.nbytes for cache in self._caches)
+        return sum(storage.nbytes for storage in self._storages)

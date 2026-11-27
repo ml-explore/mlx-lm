@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -200,12 +200,13 @@ class KimiK3DeltaAttention(nn.Module):
         ).reshape(B, T, -1)
         return self.o_proj(out)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         """One conv window of the queries, keys and values, then the recurrent state."""
-        del max_rollback
         conv_window = (self.conv_kernel - 1, 3 * self.projection_dim)
         recurrent_state = (self.num_heads, self.head_dim, self.head_dim)
-        return StateCache((conv_window, recurrent_state), (dtype, mx.float32))
+        return StateCache(
+            (conv_window, recurrent_state), (dtype, mx.float32), allocator=allocator
+        )
 
     def _decode_core(self, x, conv_state, ssm_state):
         B = x.shape[0]
@@ -343,14 +344,14 @@ class KimiK3MLAAttention(nn.Module):
             output = output * mx.sigmoid(self.g_proj(x))
         return self.o_proj(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         """The latent as keys and the rope keys as values."""
         return KVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -570,5 +571,5 @@ class KimiK3DecoderLayer(nn.Module):
         partial_sum = partial_sum + self.mlp(self.post_attention_layernorm(h))
         return partial_sum, blocks
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
-        return self.self_attn.layer_cache(dtype=dtype, max_rollback=max_rollback)
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+        return self.self_attn.layer_cache(dtype=dtype, allocator=allocator)

@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import KVCache
+from mlx_lm.cache import Allocator, KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI, ZeroCenteredRMSNorm
 from mlx_lm.layers.moe import SwitchGLU
@@ -302,14 +302,16 @@ class DecoderLayer(nn.Module):
             r = r + self.mlp(self.post_attention_layernorm(r))
         return r
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, allocator: Allocator
+    ) -> tuple[KVCache, ...]:
         """The attention's keys and values, then a sparse layer's index keys."""
         attention = self.self_attn
         keys_and_values = KVCache(
             num_heads=attention.num_key_value_heads,
             key_dim=attention.head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
         if not attention.is_sparse_attn:
             return (keys_and_values,)
@@ -319,6 +321,6 @@ class DecoderLayer(nn.Module):
             key_dim=attention.index_head_dim,
             value_dim=0,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
         return keys_and_values, index_keys

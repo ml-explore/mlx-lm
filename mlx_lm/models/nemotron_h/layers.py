@@ -5,7 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchMLP
@@ -128,11 +128,12 @@ class NemotronHMamba2Mixer(nn.Module):
         y = self.norm(y, gate)
         return self.out_proj(y)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
-        del max_rollback
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         conv_window = (self.conv_kernel_size - 1, self.conv_dim)
         ssm_state = (self.num_heads, self.head_dim, self.ssm_state_size)
-        return StateCache((conv_window, ssm_state), (dtype, mx.float32))
+        return StateCache(
+            (conv_window, ssm_state), (dtype, mx.float32), allocator=allocator
+        )
 
     def _conv(
         self,
@@ -266,12 +267,12 @@ class NemotronHAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         return KVCache(
             num_heads=self.num_key_value_heads,
             key_dim=self.head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -420,5 +421,5 @@ class NemotronHBlock(nn.Module):
 
         return x + hidden_states
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
-        return self.mixer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+        return self.mixer.layer_cache(dtype=dtype, allocator=allocator)

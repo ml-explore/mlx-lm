@@ -5,7 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -375,15 +375,17 @@ class GraniteMoeHybridLayer(nn.Module):
 
         return hidden_states
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
         if self.layer_type == "mamba":
             mamba = self.mamba
             conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
             ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
-            return StateCache((conv_window, ssm_state), (dtype, mx.float32))
+            return StateCache(
+                (conv_window, ssm_state), (dtype, mx.float32), allocator=allocator
+            )
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )

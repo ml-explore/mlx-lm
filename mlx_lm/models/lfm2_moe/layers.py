@@ -5,7 +5,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -242,13 +242,13 @@ class Lfm2DecoderLayer(nn.Module):
         out = h + self.feed_forward(self.ffn_norm(h))
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
         if self.is_attention_layer:
             return KVCache(
                 num_heads=self.self_attn.n_kv_heads,
                 key_dim=self.self_attn.head_dim,
                 dtype=dtype,
-                max_rollback=max_rollback,
+                allocator=allocator,
             )
         conv_window = (self.conv.L_cache - 1, self.conv.args.hidden_size)
-        return StateCache((conv_window,), (dtype,))
+        return StateCache((conv_window,), (dtype,), allocator=allocator)

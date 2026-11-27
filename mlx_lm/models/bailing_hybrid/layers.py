@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -151,14 +151,14 @@ class MultiLatentAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.dense(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         """The latent as keys and the rope keys as values."""
         return KVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -379,10 +379,10 @@ class LinearAttention(nn.Module):
         output = self.g_norm(output) * mx.sigmoid(self.g_proj(x))
         return self.dense(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
-        del dtype, max_rollback
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+        del dtype
         recurrent_state = (self.num_key_value_heads, self.head_dim, self.head_dim)
-        return StateCache((recurrent_state,), (mx.float32,))
+        return StateCache((recurrent_state,), (mx.float32,), allocator=allocator)
 
     def _get_slopes(self) -> mx.array:
         n = self.num_attention_heads
@@ -527,5 +527,5 @@ class DecoderLayer(nn.Module):
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
-        return self.attention.layer_cache(dtype=dtype, max_rollback=max_rollback)
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+        return self.attention.layer_cache(dtype=dtype, allocator=allocator)

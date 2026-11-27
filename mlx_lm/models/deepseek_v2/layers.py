@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import KVCache
+from mlx_lm.cache import Allocator, KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -352,11 +352,11 @@ class DeepseekV2DecoderLayer(nn.Module):
         out = h + r
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         return KVCache(
             num_heads=self.self_attn.num_heads,
             key_dim=self.self_attn.q_head_dim,
             value_dim=self.self_attn.v_head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
