@@ -1,11 +1,11 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Optional, Union
+from typing import Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.openelm.config import ModelArgs
@@ -42,10 +42,7 @@ class Attention(nn.Module):
         self.rope = nn.RoPE(head_dim, traditional=False, base=args.rope_freq_constant)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -64,13 +61,9 @@ class Attention(nn.Module):
             queries = self.q_norm(queries)
             keys = self.k_norm(keys)
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -140,12 +133,9 @@ class TransformerBlock(nn.Module):
         self.attn_norm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = self.attn(self.attn_norm(x), mask, cache)
+        r = self.attn(self.attn_norm(x), mask=mask, cache=cache)
         h = x + r
         r = self.ffn(self.ffn_norm(h))
         out = h + r

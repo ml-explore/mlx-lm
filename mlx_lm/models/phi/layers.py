@@ -5,7 +5,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.phi.config import ModelArgs
@@ -56,7 +56,9 @@ class PhiAttention(nn.Module):
             config.max_position_embeddings,
         )
 
-    def __call__(self, x, mask=None, cache=None):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
         # Extract some shapes
@@ -74,13 +76,9 @@ class PhiAttention(nn.Module):
         values = values.reshape(B, L, n_kv_heads, -1).moveaxis(1, 2)
 
         # Add RoPE to the queries and keys and combine them with the cache
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         scale = math.sqrt(1 / queries.shape[-1])
         output = scaled_dot_product_attention(
@@ -116,9 +114,11 @@ class PhiDecoderLayer(nn.Module):
         )
         self.mlp = PhiMLP(config)
 
-    def __call__(self, x, mask, cache):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         h = self.input_layernorm(x)
-        attn_h = self.self_attn(h, mask, cache)
+        attn_h = self.self_attn(h, mask=mask, cache=cache)
         ff_h = self.mlp(h)
         return attn_h + ff_h + x
 

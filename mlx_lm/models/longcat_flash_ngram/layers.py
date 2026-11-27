@@ -1,11 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Dict, List, Optional
+from typing import Dict, List
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, StateCache
+from mlx_lm.cache import Allocator, StateCache, StateCacheHandle
 from mlx_lm.models.longcat_flash_ngram.config import ModelArgs
 
 __all__ = [
@@ -35,23 +35,16 @@ class NgramEmbedding(nn.Module):
             self.post_projs.append(nn.Linear(emb_dim, args.hidden_size, bias=False))
         self._compute_vocab_mods()
 
-    def __call__(
-        self,
-        input_ids: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, input_ids: mx.array, *, cache: StateCacheHandle) -> mx.array:
         seq_len = input_ids.shape[-1]
 
         input_ids = input_ids.astype(mx.int64)
-        if cache is not None:
-            context = cache[0]
-            if context is None:
-                context = input_ids
-            else:
-                context = mx.concatenate([context, input_ids], axis=-1)
-            cache[0] = context[..., max(0, context.shape[-1] - self.n + 1) :]
-        else:
+        context = cache[0]
+        if context is None:
             context = input_ids
+        else:
+            context = mx.concatenate([context, input_ids], axis=-1)
+        cache[0] = context[..., max(0, context.shape[-1] - self.n + 1) :]
 
         x = self.word_embeddings(input_ids)
         vocab_mods = self._vocab_mods

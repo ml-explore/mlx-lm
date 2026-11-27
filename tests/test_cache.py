@@ -15,7 +15,6 @@ from mlx_lm.cache import (
     Allocator,
     DenseAllocator,
     Encoding,
-    ForwardBatch,
     FullPrecisionEncoding,
     KVCache,
     KVCacheHandle,
@@ -23,6 +22,7 @@ from mlx_lm.cache import (
     LayerCacheHandle,
     LayerEntry,
     ModelCache,
+    ModelCacheHandle,
     PagedAllocator,
     PagedTokenStorage,
     QuantizedEncoding,
@@ -655,7 +655,7 @@ class TestCache(unittest.TestCase):
         next_forward = cache.allocate_tokens(num_tokens=2)
         self.assertIsNot(next_forward[0].make_mask(2), first)
 
-    def test_forward_batch(self):
+    def test_model_cache_handle(self):
         # The handles, which models index, iterate and slice, with what they share.
         state = StateCache(((2,),), (mx.float32,), allocator=DenseAllocator())
         cache = ModelCache(
@@ -671,7 +671,7 @@ class TestCache(unittest.TestCase):
         cache.allocate_sequence()
         forward = cache.allocate_tokens(num_tokens=2)
 
-        self.assertIsInstance(forward, ForwardBatch)
+        self.assertIsInstance(forward, ModelCacheHandle)
         self.assertEqual((forward.starts, forward.num_tokens), ((3, 0), 2))
         self.assertEqual(forward.offset.tolist(), [3, 0])
         keys_handle, state_handle = forward
@@ -689,7 +689,7 @@ class TestCache(unittest.TestCase):
         mx.eval(cache.state)
         self.assertEqual(graph_size([sent]), 0)
 
-    def test_forward_without_cache(self):
+    def test_transient_cache(self):
         # Transient storage gives what an empty cache gives, past llama's
         # window and with states too, and a forward given no cache runs on it.
         inputs = mx.array(tokens(2, 7))

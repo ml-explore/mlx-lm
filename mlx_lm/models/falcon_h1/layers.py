@@ -5,7 +5,14 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    Mask,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.recurrent import ssm_update
@@ -117,7 +124,13 @@ class FalconH1Mixer(nn.Module):
             self.intermediate_size, self.hidden_size, bias=args.projectors_bias
         )
 
-    def __call__(self, input_states, cache=None, mask: Optional[mx.array] = None):
+    def __call__(
+        self,
+        input_states: mx.array,
+        *,
+        cache: StateCacheHandle,
+        mask: mx.array | None = None,
+    ) -> mx.array:
         projected_states = self.in_proj(input_states)
 
         gate, conv_input, dt = mx.split(
@@ -157,27 +170,22 @@ class FalconH1Mixer(nn.Module):
         if mask is not None:
             conv_input = mx.where(mask[..., None], conv_input, 0)
 
-        if cache is not None:
-            if cache[0] is None:
-                conv_state = mx.zeros(
-                    (conv_input.shape[0], self.conv_kernel_size - 1, self.conv_dim),
-                    dtype=conv_input.dtype,
-                )
-            else:
-                conv_state = cache[0]
-            padded_input = mx.concatenate([conv_state, conv_input], axis=1)
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                t = padded_input.shape[1]
-                ends = mx.clip(cache.lengths, 0, t - n_keep)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
-            else:
-                cache[0] = padded_input[:, -n_keep:, :]
-        else:
-            padded_input = mx.pad(
-                conv_input, [(0, 0), (self.conv_kernel_size - 1, 0), (0, 0)]
+        if cache[0] is None:
+            conv_state = mx.zeros(
+                (conv_input.shape[0], self.conv_kernel_size - 1, self.conv_dim),
+                dtype=conv_input.dtype,
             )
+        else:
+            conv_state = cache[0]
+        padded_input = mx.concatenate([conv_state, conv_input], axis=1)
+        n_keep = self.conv_kernel_size - 1
+        if cache.lengths is not None:
+            t = padded_input.shape[1]
+            ends = mx.clip(cache.lengths, 0, t - n_keep)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
+        else:
+            cache[0] = padded_input[:, -n_keep:, :]
 
         conv_output = self.conv1d(padded_input)
         return nn.silu(conv_output)
@@ -256,7 +264,9 @@ class FalconH1Attention(nn.Module):
             args.max_position_embeddings,
         )
 
-    def __call__(self, x, mask=None, cache=None):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, L, _ = x.shape
 
         queries = self.q_proj(x)
@@ -267,13 +277,9 @@ class FalconH1Attention(nn.Module):
         keys = keys.reshape(B, L, self.num_kv_heads, -1).transpose(0, 2, 1, 3)
         values = values.reshape(B, L, self.num_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, mask=mask, scale=self.scale, cache=cache
@@ -304,9 +310,10 @@ class FalconH1DecoderLayer(nn.Module):
     def __call__(
         self,
         h: mx.array,
-        cache,
-        attn_mask: Optional[mx.array],
-        mamba_mask: Optional[mx.array],
+        *,
+        cache: tuple[StateCacheHandle, KVCacheHandle],
+        attn_mask: Mask | None = None,
+        mamba_mask: mx.array | None = None,
     ) -> mx.array:
 
         residual = h

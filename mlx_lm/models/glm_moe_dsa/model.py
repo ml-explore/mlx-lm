@@ -1,9 +1,8 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.deepseek_v32.model import DeepseekV32Model
@@ -25,15 +24,9 @@ class GlmMoeDsaModel(DeepseekV32Model):
             for idx in range(config.num_hidden_layers)
         ]
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        h = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
         mask = create_attention_mask(
             h, cache[0][0] if cache[0] else None, return_array=True
         )
@@ -42,7 +35,9 @@ class GlmMoeDsaModel(DeepseekV32Model):
 
         prev_topk_indices = None
         for layer, c in zip(self.pipeline_layers, cache):
-            h, prev_topk_indices = layer(h, mask, c, prev_topk_indices)
+            h, prev_topk_indices = layer(
+                h, mask=mask, cache=c, prev_topk_indices=prev_topk_indices
+            )
 
         # The send is tied to the last layer's first cache.
         send_cache = None

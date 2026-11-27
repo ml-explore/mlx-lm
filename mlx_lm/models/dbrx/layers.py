@@ -1,12 +1,10 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.dbrx.config import ModelArgs
@@ -116,10 +114,7 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
 
         qkv = self.Wqkv(x)
@@ -136,13 +131,9 @@ class Attention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -159,10 +150,7 @@ class NormAttnNorm(nn.Module):
         self.attn = Attention(args)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         h = self.attn(self.norm_1(x), mask=mask, cache=cache)
         x = h + x
@@ -176,12 +164,9 @@ class DecoderLayer(nn.Module):
         self.norm_attn_norm = NormAttnNorm(args)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r, h = self.norm_attn_norm(x, mask, cache)
+        r, h = self.norm_attn_norm(x, mask=mask, cache=cache)
         out = self.ffn(h) + r
         return out
 
@@ -202,19 +187,12 @@ class DBRX(nn.Module):
         self.blocks = [DecoderLayer(args=args) for _ in range(args.n_layers)]
         self.norm_f = nn.LayerNorm(args.d_model, bias=False)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.wte(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.blocks)
 
         mask = create_attention_mask(h, cache[0])
 
         for layer, c in zip(self.blocks, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm_f(h)

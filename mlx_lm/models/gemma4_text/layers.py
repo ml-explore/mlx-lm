@@ -1,12 +1,11 @@
 # Copyright © 2025 Apple Inc.
 
 from functools import partial
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.rope import initialize_rope
@@ -101,10 +100,11 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        shared_kv: Optional[tuple] = None,
-        offset: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | None = None,
+        shared_kv: tuple[mx.array, mx.array] | None = None,
+        offset: mx.array | None = None,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -123,7 +123,7 @@ class Attention(nn.Module):
             if not self.use_k_eq_v:
                 values = self.v_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
 
-            offset = mx.array(cache.offset) if cache is not None else 0
+            offset = mx.array(cache.offset)
 
             keys = self.k_norm(keys)
             keys = keys.transpose(0, 2, 1, 3)
@@ -282,17 +282,18 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        per_layer_input: Optional[mx.array] = None,
-        shared_kv: Optional[tuple] = None,
-        offset: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | None = None,
+        per_layer_input: mx.array | None = None,
+        shared_kv: tuple[mx.array, mx.array] | None = None,
+        offset: mx.array | None = None,
     ) -> mx.array:
         residual = x
 
         h = self.input_layernorm(x)
         h, shared_kv, offset = self.self_attn(
-            h, mask, cache, shared_kv=shared_kv, offset=offset
+            h, mask=mask, cache=cache, shared_kv=shared_kv, offset=offset
         )
         h = self.post_attention_layernorm(h)
         h = residual + h

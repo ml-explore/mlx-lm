@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, StateCache
+from mlx_lm.cache import Allocator, ModelCacheHandle, StateCache, StateCacheHandle
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.mamba.config import ModelArgs
 
@@ -59,19 +59,15 @@ class MambaBlock(nn.Module):
             self.intermediate_size, self.hidden_size, bias=args.use_bias
         )
 
-    def __call__(self, x, cache):
-        if cache is None:
-            conv_cache, state_cache = None, None
-        else:
-            conv_cache, state_cache = cache[0], cache[1]
+    def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
+        conv_cache, state_cache = cache[0], cache[1]
 
         output, (new_conv_cache, new_state_cache) = self._process_sequence(
             x, conv_cache, state_cache
         )
 
-        if cache is not None:
-            cache[0] = new_conv_cache
-            cache[1] = new_state_cache
+        cache[0] = new_conv_cache
+        cache[1] = new_state_cache
 
         return output
 
@@ -125,8 +121,8 @@ class ResidualBlock(nn.Module):
         self.mixer = MambaBlock(args)
         self.norm = nn.RMSNorm(args.hidden_size)
 
-    def __call__(self, x: mx.array, cache):
-        return self.mixer(self.norm(x), cache) + x
+    def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
+        return self.mixer(self.norm(x), cache=cache) + x
 
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.intermediate_size)
@@ -141,10 +137,8 @@ class Mamba(nn.Module):
         self.layers = [ResidualBlock(args) for _ in range(args.num_hidden_layers)]
         self.norm_f = nn.RMSNorm(args.hidden_size)
 
-    def __call__(self, x: mx.array, cache):
-        x = self.embeddings(x)
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        x = self.embeddings(inputs)
         for layer, c in zip(self.layers, cache):
-            x = layer(x, c)
+            x = layer(x, cache=c)
         return self.norm_f(x)

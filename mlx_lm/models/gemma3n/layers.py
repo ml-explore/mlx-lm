@@ -2,12 +2,11 @@
 
 import math
 from functools import partial
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.gemma3n.config import TextConfig
 
@@ -70,9 +69,10 @@ class Gemma3nAttention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        offset: int = 0,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
+        offset: int | mx.array = 0,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -80,7 +80,7 @@ class Gemma3nAttention(nn.Module):
         queries = queries.reshape(B, L, -1, self.head_dim)
         queries = self.q_norm(queries)
 
-        if self.is_kv_shared_layer and cache is not None:
+        if self.is_kv_shared_layer:
             # For shared layers, retrieve KV from the designated cache layer
             keys, values = cache.keys_and_values()
 
@@ -94,8 +94,7 @@ class Gemma3nAttention(nn.Module):
             values = self.v_norm(values)
             values = values.transpose(0, 2, 1, 3)
 
-            if cache is not None:
-                keys, values = cache.update_and_fetch(keys, values)
+            keys, values = cache.update_and_fetch(keys, values)
 
         queries = queries.transpose(0, 2, 1, 3)
         queries = self.rope(queries, offset=offset)
@@ -299,11 +298,12 @@ class Gemma3nDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        per_layer_input: Optional[mx.array] = None,
-        offset: int = 0,
-    ):
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
+        per_layer_input: mx.array | None = None,
+        offset: int | mx.array = 0,
+    ) -> mx.array:
         predictions = self.altup.predict(x)
         active_prediction = predictions[self.config.altup_active_idx]
 
@@ -312,8 +312,8 @@ class Gemma3nDecoderLayer(nn.Module):
 
         attn = self.self_attn(
             active_prediction_normed,
-            mask,
-            cache,
+            mask=mask,
+            cache=cache,
             offset=offset,
         )
 

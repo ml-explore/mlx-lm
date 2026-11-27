@@ -6,7 +6,15 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    ModelCacheHandle,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 
@@ -32,10 +40,13 @@ class Conv1d(nn.Module):
         self.weight = mx.zeros((channels, kernel_size, 1))
         self.bias = mx.zeros((channels,))
 
-    def __call__(self, x, cache=None):
+    def __call__(
+        self, x: mx.array, *, cache: mx.array | None
+    ) -> tuple[mx.array, mx.array]:
         B, L, C = x.shape
         groups, K, _ = self.weight.shape
 
+        # The legacy caches hold no state before the first forward.
         if cache is not None:
             x = mx.concatenate([cache, x], axis=1)
         else:
@@ -103,12 +114,8 @@ class RGLRU(nn.Module):
         self.recurrent_gate_bias = mx.zeros((self.num_heads, self.head_dim))
 
     def __call__(
-        self,
-        x: mx.array,
-        cache=None,
-        *,
-        offset: int | mx.array = 0,
-    ):
+        self, x: mx.array, *, cache: mx.array | None, offset: int | mx.array = 0
+    ) -> tuple[mx.array, mx.array]:
         B, L, _ = x.shape
 
         def apply_block_linear(h, w, b):
@@ -175,19 +182,17 @@ class RecurrentBlock(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        cache=None,
-        mask=None,
         *,
+        cache: StateCacheHandle,
+        mask: mx.array | None = None,
         offset: int | mx.array = 0,
-    ):
+    ) -> mx.array:
         # y branch.
         y = self.linear_y(x)
         y = nn.gelu_approx(y)
 
         # x branch.
         x = self.linear_x(x)
-        if cache is None:
-            cache = [None, None]
         x, cache[0] = self.conv_1d(x=x, cache=cache[0])
         x, cache[1] = self.rg_lru(x=x, cache=cache[1], offset=offset)
 
@@ -230,11 +235,11 @@ class LocalAttentionBlock(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        cache=None,
-        mask=None,
         *,
+        cache: KVCacheHandle,
+        mask: mx.array | None = None,
         offset: int | mx.array = 0,
-    ):
+    ) -> mx.array:
         B, L, D = x.shape
 
         queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
@@ -245,8 +250,7 @@ class LocalAttentionBlock(nn.Module):
 
         queries = self.rope(queries, offset=offset)
         keys = self.rope(keys, offset=offset)
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -336,11 +340,11 @@ class ResidualBlock(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        cache=None,
-        mask=None,
         *,
+        cache: KVCacheHandle | StateCacheHandle,
+        mask: mx.array | None = None,
         offset: int | mx.array = 0,
-    ):
+    ) -> mx.array:
         raw_x = x
 
         inputs_normalized = self.temporal_pre_norm(raw_x)
@@ -391,17 +395,10 @@ class Griffin(nn.Module):
         self.window_size = config.attention_window_size
         self.swa_idx = block_types.index("attention")
 
-    def __call__(
-        self,
-        tokens,
-        cache=None,
-    ):
-        x = self.embed_tokens(tokens)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        x = self.embed_tokens(inputs)
         if self.scale_by_sqrt_dim:
             x = x * math.sqrt(x.shape[-1])
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         mask = create_attention_mask(
             x, cache[self.swa_idx], window_size=self.window_size

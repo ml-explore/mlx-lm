@@ -1,11 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Optional, Tuple
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.cohere2.config import ModelArgs
@@ -49,10 +47,7 @@ class Attention(nn.Module):
             self.window = args.sliding_window
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Tuple[mx.array, mx.array]] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -64,15 +59,10 @@ class Attention(nn.Module):
 
         # Apply RoPE only if sliding window is enabled
         if self.use_sliding_window:
-            if cache is None:
-                queries = self.rope(queries)
-                keys = self.rope(keys)
-            else:
-                queries = self.rope(queries, offset=cache.offset)
-                keys = self.rope(keys, offset=cache.offset)
+            queries = self.rope(queries, offset=cache.offset)
+            keys = self.rope(keys, offset=cache.offset)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         # TODO: maybe remove cast once fused mask is supported since attention
         # may be in higher precision
@@ -114,14 +104,11 @@ class TransformerBlock(nn.Module):
         self.args = args
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Tuple[mx.array, mx.array]] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
 
         h = self.input_layernorm(x)
-        attn_h = self.self_attn(h, mask, cache)
+        attn_h = self.self_attn(h, mask=mask, cache=cache)
         ff_h = self.mlp(h)
 
         return attn_h + ff_h + x

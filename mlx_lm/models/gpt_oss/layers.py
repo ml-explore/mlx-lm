@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI
 from mlx_lm.layers.moe import SwitchGLU
@@ -61,7 +61,9 @@ class AttentionBlock(nn.Module):
             scaling_config=config.rope_scaling,
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, L, _ = x.shape
         D = self.head_dim
 
@@ -69,13 +71,9 @@ class AttentionBlock(nn.Module):
         k = self.k_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
         v = self.v_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
 
-        if cache is not None:
-            q = self.rope(q, offset=cache.offset)
-            k = self.rope(k, offset=cache.offset)
-            k, v = cache.update_and_fetch(k, v)
-        else:
-            q = self.rope(q)
-            k = self.rope(k)
+        q = self.rope(q, offset=cache.offset)
+        k = self.rope(k, offset=cache.offset)
+        k, v = cache.update_and_fetch(k, v)
 
         v_hat = scaled_dot_product_attention(
             q, k, v, cache, self.sm_scale, mask=mask, sinks=self.sinks
@@ -144,10 +142,12 @@ class TransformerBlock(nn.Module):
             config.hidden_size, config.rms_norm_eps
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         residual = x
         x = self.input_layernorm(x)
-        x = self.self_attn(x, mask, cache)
+        x = self.self_attn(x, mask=mask, cache=cache)
         x = residual + x
 
         residual = x

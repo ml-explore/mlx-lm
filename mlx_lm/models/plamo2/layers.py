@@ -5,7 +5,16 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    ModelCacheHandle,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.recurrent import create_ssm_mask, ssm_update
@@ -81,9 +90,10 @@ class Mamba(nn.Module):
     def __call__(
         self,
         hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache=None,
-    ):
+        *,
+        mask: mx.array | None = None,
+        cache: StateCacheHandle,
+    ) -> mx.array:
         bsize, length, _ = hidden_states.shape
 
         zx = self.in_proj(hidden_states)
@@ -140,31 +150,26 @@ class Mamba(nn.Module):
         if mask is not None:
             conv_input = mx.where(mask[..., None], conv_input, 0)
 
-        if cache is not None:
-            if cache[0] is None:
-                conv_state = mx.zeros(
-                    (
-                        conv_input.shape[0],
-                        self.conv_kernel_size - 1,
-                        self.intermediate_size,
-                    ),
-                    dtype=conv_input.dtype,
-                )
-            else:
-                conv_state = cache[0]
-            padded_input = mx.concatenate([conv_state, conv_input], axis=1)
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                t = padded_input.shape[1]
-                ends = mx.clip(cache.lengths, 0, t - n_keep)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
-            else:
-                cache[0] = padded_input[:, -n_keep:, :]
-        else:
-            padded_input = mx.pad(
-                conv_input, [(0, 0), (self.conv_kernel_size - 1, 0), (0, 0)]
+        if cache[0] is None:
+            conv_state = mx.zeros(
+                (
+                    conv_input.shape[0],
+                    self.conv_kernel_size - 1,
+                    self.intermediate_size,
+                ),
+                dtype=conv_input.dtype,
             )
+        else:
+            conv_state = cache[0]
+        padded_input = mx.concatenate([conv_state, conv_input], axis=1)
+        n_keep = self.conv_kernel_size - 1
+        if cache.lengths is not None:
+            t = padded_input.shape[1]
+            ends = mx.clip(cache.lengths, 0, t - n_keep)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
+        else:
+            cache[0] = padded_input[:, -n_keep:, :]
 
         conv_output = self.conv1d(padded_input)
         return nn.silu(conv_output)
@@ -239,11 +244,8 @@ class Attention(nn.Module):
         self.rope = nn.RoPE(self.qk_dim)
 
     def __call__(
-        self,
-        hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache=None,
-    ):
+        self, hidden_states: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, T, _ = hidden_states.shape
 
         qkv = self.qkv_proj(hidden_states)
@@ -257,13 +259,9 @@ class Attention(nn.Module):
         q = mx.fast.rms_norm(q, weight=None, eps=1e-6) * self.q_weight[:, None]
         k = mx.fast.rms_norm(k, weight=None, eps=1e-6) * self.k_weight[:, None]
 
-        if cache is not None:
-            q = self.rope(q, offset=cache.offset)
-            k = self.rope(k, offset=cache.offset)
-            k, v = cache.update_and_fetch(k, v)
-        else:
-            q = self.rope(q)
-            k = self.rope(k)
+        q = self.rope(q, offset=cache.offset)
+        k = self.rope(k, offset=cache.offset)
+        k, v = cache.update_and_fetch(k, v)
 
         output = mx.fast.scaled_dot_product_attention(
             q,
@@ -349,9 +347,10 @@ class PlamoDecoderLayer(nn.Module):
     def __call__(
         self,
         hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache=None,
-    ):
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
+    ) -> mx.array:
         residual = hidden_states
         hidden_states = self.pre_mixer_norm(hidden_states)
 
@@ -389,9 +388,7 @@ class PlamoDecoder(nn.Module):
         self.ssm_idx = 0 if config.mamba_enabled else None
         self.fa_idx = config.mamba_step // 2
 
-    def __call__(self, x: mx.array, cache):
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, x: mx.array, *, cache: ModelCacheHandle) -> mx.array:
 
         attn_mask = create_attention_mask(x, cache[self.fa_idx])
         if self.ssm_idx is not None:

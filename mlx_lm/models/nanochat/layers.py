@@ -1,12 +1,11 @@
 # Copyright © 2025 Apple Inc.
 
 import math
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.nanochat.config import ModelArgs
 
@@ -88,10 +87,7 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -111,7 +107,7 @@ class Attention(nn.Module):
         )
 
         # Apply RoPE using precomputed frequencies (expects B, H, T, D format)
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         queries = apply_rotary_emb(
             queries, offset=offset, base=self.rope_theta, freqs=self._rope_freqs
         )
@@ -124,8 +120,7 @@ class Attention(nn.Module):
         keys = rms_norm(keys)
 
         # Handle KV cache after transpose
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -156,10 +151,7 @@ class TransformerBlock(nn.Module):
         self.mlp = MLP(args)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         # Pre-norm architecture with functional RMSNorm
         h = x + self.attn(rms_norm(x), mask=mask, cache=cache)

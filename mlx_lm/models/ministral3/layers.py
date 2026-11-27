@@ -1,7 +1,5 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import (
@@ -9,7 +7,7 @@ from mlx.nn.layers.distributed import (
     QuantizedShardedToAllLinear,
 )
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -122,9 +120,10 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        attn_scale: Optional[mx.array] = None,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        attn_scale: mx.array | None = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -141,14 +140,10 @@ class Attention(nn.Module):
         values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
         offset = 0
-        if cache is not None:
-            offset = cache.offset
-            queries = self.rope(queries, offset=offset)
-            keys = self.rope(keys, offset=offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        offset = cache.offset
+        queries = self.rope(queries, offset=offset)
+        keys = self.rope(keys, offset=offset)
+        keys, values = cache.update_and_fetch(keys, values)
         if attn_scale is None:
             attn_scale = get_llama_4_attn_scale(
                 L,
@@ -196,11 +191,14 @@ class TransformerBlock(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        attn_scale: Optional[mx.array] = None,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        attn_scale: mx.array | None = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), attn_scale, mask, cache)
+        r = self.self_attn(
+            self.input_layernorm(x), attn_scale=attn_scale, mask=mask, cache=cache
+        )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r

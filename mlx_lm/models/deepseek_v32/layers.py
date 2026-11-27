@@ -1,7 +1,7 @@
 # Copyright © 2025 Apple Inc.
 
 import math
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -84,10 +84,11 @@ class Indexer(nn.Module):
     def __call__(
         self,
         x: mx.array,
+        *,
         qr: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[Any] = None,
-    ):
+        mask: mx.array | None = None,
+        cache: KVCacheHandle,
+    ) -> mx.array:
         # Computes top_k indices for attention
         b, s, _ = x.shape
         q = self.wq_b(qr)
@@ -96,13 +97,12 @@ class Indexer(nn.Module):
         k = self.k_norm(k)
         k = mx.reshape(k, (b, 1, s, self.head_dim))
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
 
         q = self.rope(q, offset=offset)
         k = self.rope(k, offset=offset)
 
-        if cache is not None:
-            k, _ = cache.update_and_fetch(k, mx.zeros((b, 1, s, 0), k.dtype))
+        k, _ = cache.update_and_fetch(k, mx.zeros((b, 1, s, 0), k.dtype))
         if k.shape[2] <= self.index_topk:
             return None
         scores = q @ k.swapaxes(-1, -2)
@@ -209,8 +209,9 @@ class DeepseekV32Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle],
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -224,16 +225,13 @@ class DeepseekV32Attention(nn.Module):
         k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = self.kv_a_layernorm(compressed_kv)
 
-        offset = cache[0].offset if cache is not None else 0
+        offset = cache[0].offset
         q_pe = self.rope(q_pe, offset)
         k_pe = self.rope(k_pe, offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
-        else:
-            cache = [None] * 2
+        kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
 
         # Sparse prefill supports one sequence. Batches use the masked dense path.
         # Below the minimum context the dense path is faster (see dsa.min_context).
@@ -246,7 +244,7 @@ class DeepseekV32Attention(nn.Module):
         if sparse:
             topk_indices = blocked_topk(self.indexer, x, qr, mask, cache[1])
         else:
-            topk_indices = self.indexer(x, qr, mask, cache=cache[1])
+            topk_indices = self.indexer(x, qr=qr, mask=mask, cache=cache[1])
 
         if sparse and topk_indices is not None:
             if cache[0] is not None:
@@ -440,10 +438,11 @@ class DeepseekV32DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle],
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
