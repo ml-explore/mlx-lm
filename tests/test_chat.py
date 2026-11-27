@@ -67,7 +67,7 @@ class TestChat(unittest.TestCase):
         self.assertEqual(args.system_prompt, "You are a helpful assistant.")
 
     @patch("mlx_lm.chat.load")
-    @patch("mlx_lm.chat.make_prompt_cache")
+    @patch("mlx_lm.chat._new_conversation_cache")
     @patch("mlx_lm.chat.stream_generate")
     @patch("builtins.input")
     @patch("builtins.print")
@@ -76,7 +76,7 @@ class TestChat(unittest.TestCase):
         mock_print,
         mock_input,
         mock_stream_generate,
-        mock_make_prompt_cache,
+        mock_new_conversation_cache,
         mock_load,
     ):
         from mlx_lm.chat import main
@@ -89,7 +89,7 @@ class TestChat(unittest.TestCase):
 
         # Mock prompt cache
         mock_prompt_cache = MagicMock()
-        mock_make_prompt_cache.return_value = mock_prompt_cache
+        mock_new_conversation_cache.return_value = mock_prompt_cache
 
         # Mock stream_generate to return some responses
         mock_response = MagicMock()
@@ -126,7 +126,7 @@ class TestChat(unittest.TestCase):
         self.assertEqual(call_args[1]["content"], "What is the weather?")
 
     @patch("mlx_lm.chat.load")
-    @patch("mlx_lm.chat.make_prompt_cache")
+    @patch("mlx_lm.chat._new_conversation_cache")
     @patch("mlx_lm.chat.stream_generate")
     @patch("builtins.input")
     @patch("builtins.print")
@@ -135,7 +135,7 @@ class TestChat(unittest.TestCase):
         mock_print,
         mock_input,
         mock_stream_generate,
-        mock_make_prompt_cache,
+        mock_new_conversation_cache,
         mock_load,
     ):
         from mlx_lm.chat import main
@@ -148,7 +148,7 @@ class TestChat(unittest.TestCase):
 
         # Mock prompt cache
         mock_prompt_cache = MagicMock()
-        mock_make_prompt_cache.return_value = mock_prompt_cache
+        mock_new_conversation_cache.return_value = mock_prompt_cache
 
         # Mock stream_generate to return some responses
         mock_response = MagicMock()

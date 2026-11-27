@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Generic
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encodings import Encoded, FullPrecisionEncoding, QuantizedEncoding
+from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding, QuantizedEncoding
 from mlx_lm.cache.kv.storage import TokenStorage
 from mlx_lm.cache.layer_cache import (
     LayerCache,
@@ -80,7 +80,7 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         """Attention over the keys and values ``update_and_fetch`` returned,
         with the kernel that reads their encoding."""
         encoding = self._cache._storage.encoding
-        if isinstance(encoding, FullPrecisionEncoding):
+        if isinstance(encoding, IdentityEncoding):
             return mx.fast.scaled_dot_product_attention(
                 queries, keys, values, scale=scale, mask=mask, sinks=sinks
             )
@@ -105,7 +105,7 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
 class KVCache(LayerCache, Generic[Encoded]):
     """The keys and values of an attention layer: all of them, or the last
     ``window`` plus the allocator's ``max_rollback``. They live in one token
-    storage the allocator makes, in its encoding."""
+    storage the allocator makes, encoded as its encoding policy says."""
 
     def __init__(
         self,
@@ -120,12 +120,14 @@ class KVCache(LayerCache, Generic[Encoded]):
         super().__init__()
         if value_dim is None:
             value_dim = key_dim
+        # The layer's window; a cap may make the storage's smaller.
+        self._window = window
 
         self._storage: TokenStorage[Encoded] = allocator.token_storage(
             shapes={"keys": (num_heads, key_dim), "values": (num_heads, value_dim)},
             dtypes={"keys": dtype, "values": dtype},
             window=window,
-            encoding=allocator.encoding,
+            encoding_policy=allocator.encoding_policy,
         )
 
     @property
@@ -145,14 +147,13 @@ class KVCache(LayerCache, Generic[Encoded]):
     ) -> Mask | None:
         """The mask of the span's queries over the keys ``_write`` returns, made
         once per forward for each layout."""
-        window = self._storage.window
         if num_queries != span.num_tokens:
             raise ValueError(
                 f"The forward adds {span.num_tokens} tokens, not {num_queries}."
             )
-        if window_size is not None and window_size != window:
+        if window_size is not None and window_size != self._window:
             raise ValueError(
-                f"The model's window is {window_size}, the cache's {window}."
+                f"The model's window is {window_size}, the cache's {self._window}."
             )
 
         key = (self._storage.layout, return_array)
@@ -162,10 +163,13 @@ class KVCache(LayerCache, Generic[Encoded]):
 
     def _new_mask(self, span: TokenSpan, *, return_array: bool) -> Mask | None:
         window = self._storage.window
+        sinks = self._storage.num_sinks
         key_range = self._storage.aligned_key_range(span)
         if key_range is not None:
             low, end = key_range
-            if window is None or end - low <= window:
+            # Every query sees every key before it while the sinks and the
+            # window hold them all.
+            if window is None or end - low <= window + sinks:
                 if span.num_tokens == 1:
                     return None
                 if not return_array:
@@ -176,7 +180,10 @@ class KVCache(LayerCache, Generic[Encoded]):
         keys = key_positions[:, None, :]
         mask = (keys >= 0) & (keys <= queries)
         if window is not None:
-            mask = mask & (keys > queries - window)
+            seen = keys > queries - window
+            if sinks:
+                seen = seen | (keys < sinks)
+            mask = mask & seen
         return mask[:, None]
 
     def _qk_positions(self, span: TokenSpan) -> tuple[mx.array, mx.array]:

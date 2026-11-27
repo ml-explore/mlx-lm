@@ -236,7 +236,7 @@ class TestGenerate(unittest.TestCase):
         two_sequences.allocate_sequence()
         two_sequences.allocate_sequence()
         refused = [
-            # The legacy caches' options.
+            # Options a given cache has from its allocator.
             generate_step(
                 prompt, self.model, prompt_cache=self.model.create_cache(), kv_bits=4
             ),
