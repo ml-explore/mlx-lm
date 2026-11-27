@@ -112,7 +112,7 @@ class Gemma4TextModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
         else:
-            cache = cache + [None] * (len(self.layers) - len(cache))
+            cache = list(cache) + [None] * (len(self.layers) - len(cache))
 
         # Apply each layer. We save all intermediate kvs and offset and grab
         # the previous one for the shared kv layers.

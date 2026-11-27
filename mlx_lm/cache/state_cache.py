@@ -19,9 +19,18 @@ class StateCacheHandle(LayerCacheHandle):
     lengths = None
     left_padding = None
 
-    def __init__(self, cache: "StateCache"):
+    def __init__(self, cache: "StateCache", span: TokenSpan):
         super().__init__()
         self._cache = cache
+        self._span = span
+
+    @property
+    def offset(self) -> mx.array:
+        return self._span.offset
+
+    @property
+    def starts(self) -> tuple[int, ...]:
+        return self._span.starts
 
     def make_mask(
         self,
@@ -85,8 +94,7 @@ class StateCache(LayerCache):
             state[-1:] = part
 
     def handle(self, span: TokenSpan) -> StateCacheHandle:
-        del span
-        return StateCacheHandle(self)
+        return StateCacheHandle(self, span)
 
     def _read(self, index: int) -> mx.array:
         return self._states[index]

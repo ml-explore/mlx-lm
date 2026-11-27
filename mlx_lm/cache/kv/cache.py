@@ -45,6 +45,10 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
     def offset(self) -> mx.array:
         return self._span.offset
 
+    @property
+    def starts(self) -> tuple[int, ...]:
+        return self._span.starts
+
     def qk_positions(self) -> tuple[mx.array, mx.array]:
         """Query positions [sequences, tokens] and key positions [sequences, keys]."""
         return self._cache._qk_positions(self._span)

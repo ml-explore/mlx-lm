@@ -14,6 +14,7 @@ import mlx.nn as nn
 
 from mlx_lm.cache import (
     Encoding,
+    ForwardBatch,
     KVCache,
     KVCacheHandle,
     LayerCache,
@@ -569,6 +570,33 @@ class TestCache(unittest.TestCase):
         queries, keys = handle.qk_positions()
         self.assertEqual(queries.tolist(), [[3, 4], [0, 1]])
         self.assertEqual(keys.tolist(), [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
+
+    def test_forward_batch(self):
+        # The handles, which models index, iterate and slice, with what they share.
+        state = StateCache(((2,),), (mx.float32,))
+        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32), state])
+        cache.allocate_sequence()
+        cache.allocate_tokens(num_tokens=3)
+        cache.allocate_sequence()
+        forward = cache.allocate_tokens(num_tokens=2)
+
+        self.assertIsInstance(forward, ForwardBatch)
+        self.assertEqual((forward.starts, forward.num_tokens), ((3, 0), 2))
+        self.assertEqual(forward.offset.tolist(), [3, 0])
+        keys_handle, state_handle = forward
+        self.assertIsInstance(keys_handle, KVCacheHandle)
+        self.assertEqual(state_handle.starts, (3, 0))
+        self.assertEqual(state_handle.offset.tolist(), [3, 0])
+        self.assertEqual(forward[1:], (state_handle,))
+        with self.assertRaises(TypeError):
+            forward[0] = None  # read-only
+
+        # Evaluating the cache evaluates what the forward depends on.
+        sent = mx.ones((2,)) * 2
+        forward.depends_on(sent)
+        self.assertGreater(graph_size([sent]), 0)
+        mx.eval(cache.state)
+        self.assertEqual(graph_size([sent]), 0)
 
     def test_state_refuses_rollback(self):
         sequences = Sequences(

@@ -239,8 +239,8 @@ def tiny_longcat_flash_ngram() -> nn.Module:
 
 
 def tiny_minimax_m3_vl() -> nn.Module:
-    # Layer 0 attends to every key. Each query of layer 1 attends to its own
-    # block of 2 keys and to the best other one, once there are more than 2.
+    # Layer 0 attends to every key. Past 2 blocks of 2 keys, each query of layer
+    # 1 attends to its own block and to the best other one.
     text_config = {
         "model_type": "minimax_m3_vl",
         "vocab_size": 64,

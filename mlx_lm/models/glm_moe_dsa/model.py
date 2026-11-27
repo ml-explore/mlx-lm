@@ -44,7 +44,7 @@ class GlmMoeDsaModel(DeepseekV32Model):
         for layer, c in zip(self.pipeline_layers, cache):
             h, prev_topk_indices = layer(h, mask, c, prev_topk_indices)
 
-        # The send waits on the first of the last layer's caches.
+        # The send is tied to the last layer's first cache.
         send_cache = None
         if cache[-1] is not None:
             send_cache = cache[-1][0]
