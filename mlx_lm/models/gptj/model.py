@@ -1,10 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 from mlx import core as mx
 from mlx import nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gptj import checkpoint
@@ -28,16 +27,9 @@ class GPTJModel(nn.Module):
         self.h = [GPTJBlock(args=args) for _ in range(args.n_layer)]
         self.ln_f = nn.LayerNorm(self.embed_dim, eps=args.layer_norm_epsilon)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
 
         batch_size, input_length = inputs.shape
-
-        if cache is None:
-            cache = [None] * len(self.h)
 
         hidden_states = self.wte(inputs)
 
@@ -59,11 +51,11 @@ class Model(BaseModel):
         self.lm_head = nn.Linear(args.n_embd, args.vocab_size, bias=True)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
 
+        if cache is None:
+            cache = self.transient_cache(inputs)
         hidden_states = self.model(inputs=inputs, cache=cache)
         return self.lm_head(hidden_states)
 

@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -39,16 +40,14 @@ class GptOssMoeModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is not None:
             x = input_embeddings
         else:
             x = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         full_mask = create_attention_mask(x, cache[self.ga_idx])
         swa_mask = create_attention_mask(
@@ -57,7 +56,7 @@ class GptOssMoeModel(nn.Module):
 
         for layer, c, layer_type in zip(self.layers, cache, self.layer_types):
             mask = full_mask if layer_type == "full_attention" else swa_mask
-            x = layer(x, mask, c)
+            x = layer(x, mask=mask, cache=c)
         x = self.norm(x)
         return x
 
@@ -70,8 +69,12 @@ class Model(BaseModel):
         self.model = GptOssMoeModel(args)
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache=None):
-        return self.lm_head(self.model(inputs, cache))
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        return self.lm_head(self.model(inputs, cache=cache))
 
     def sanitize(self, weights):
         return checkpoint.sanitize(self, weights)

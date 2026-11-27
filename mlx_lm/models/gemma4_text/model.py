@@ -6,7 +6,7 @@ from typing import Optional, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -83,11 +83,12 @@ class Gemma4TextModel(nn.Module):
 
     def __call__(
         self,
-        inputs: mx.array = None,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-        per_layer_inputs: Optional[mx.array] = None,
-    ):
+        inputs: mx.array | None = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+        per_layer_inputs: mx.array | None = None,
+    ) -> mx.array:
         # Make the initial hidden state
         if input_embeddings is None:
             input_embeddings = self.embed_tokens(inputs)
@@ -108,10 +109,7 @@ class Gemma4TextModel(nn.Module):
 
         # Make the kv cache list, be sure to append None for all the shared kv
         # layers
-        if cache is None:
-            cache = [None] * len(self.layers)
-        else:
-            cache = list(cache) + [None] * (len(self.layers) - len(cache))
+        cache = list(cache) + [None] * (len(self.layers) - len(cache))
 
         # Apply each layer. We save all intermediate kvs and offset and grab
         # the previous one for the shared kv layers.
@@ -130,8 +128,8 @@ class Gemma4TextModel(nn.Module):
 
             h, kvs, offset = layer(
                 h,
-                mask,
-                c,
+                mask=mask,
+                cache=c,
                 per_layer_input=per_layer_input,
                 shared_kv=kvs,
                 offset=offset,
@@ -269,10 +267,14 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-        per_layer_inputs: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+        per_layer_inputs: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         out = self.model(
             inputs,
             cache=cache,

@@ -1,11 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Dict, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import SuScaledRoPE
@@ -77,11 +75,8 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Dict[str, mx.array]] = None,
-    ):
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, L, _ = x.shape
 
         # Project query
@@ -100,12 +95,8 @@ class Attention(nn.Module):
         k_nope, values = mx.split(kv, [self.qk_nope_head_dim], axis=-1)
 
         # Apply RoPE to the query and key parts that need position embedding
-        if cache is not None:
-            q_pe = self.rope(q_pe, offset=cache.offset)
-            k_pe = self.rope(k_pe, offset=cache.offset)
-        else:
-            q_pe = self.rope(q_pe)
-            k_pe = self.rope(k_pe)
+        q_pe = self.rope(q_pe, offset=cache.offset)
+        k_pe = self.rope(k_pe, offset=cache.offset)
 
         # Create the full query and key tensors by combining the parts
         # Broadcast k_pe to all heads
@@ -120,8 +111,7 @@ class Attention(nn.Module):
         keys = mx.concatenate([k_nope, k_pe_broadcasted], axis=-1)
 
         # Update cache if needed
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         # Perform attention
         output = scaled_dot_product_attention(
@@ -160,12 +150,9 @@ class DecoderLayer(nn.Module):
         self.num_hidden_layers = args.num_hidden_layers
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r * (self.scale_depth / (self.num_hidden_layers**0.5))
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r * (self.scale_depth / (self.num_hidden_layers**0.5))

@@ -5,6 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
 from mlx_lm.models import llama, ministral3, mistral4
 from mlx_lm.models.base import BaseModel
@@ -63,16 +64,15 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if cache is None:
             batch = input_embeddings if input_embeddings is not None else inputs
-            cache = self.forward_without_cache(
-                num_sequences=batch.shape[0], num_tokens=batch.shape[1]
-            )
+            cache = self.transient_cache(batch)
         language_model = self.model.language_model
-        out = language_model(inputs, cache, input_embeddings)
+        out = language_model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.text.tie_word_embeddings:
             return language_model.embed_tokens.as_linear(out)
         out = self.lm_head(out)

@@ -1,10 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.plamo3 import checkpoint
@@ -29,8 +30,9 @@ class Plamo3Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Optional[Any] = None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
@@ -39,7 +41,7 @@ class Plamo3Model(nn.Module):
             if self.config.scale_embedding:
                 h = h * self.config.hidden_size**0.5
 
-        h = self.layers(h, cache)
+        h = self.layers(h, cache=cache)
         return self.norm(h)
 
 
@@ -59,9 +61,13 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Optional[Any] = None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         outputs = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.config.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(outputs)

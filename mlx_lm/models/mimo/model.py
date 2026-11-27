@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.mimo import checkpoint
@@ -30,20 +31,13 @@ class MiMoModel(nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         mask = create_attention_mask(h, cache[0])
 
         for layer, c in zip(self.layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         h = self.norm(h)
 
@@ -60,11 +54,11 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
 
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)

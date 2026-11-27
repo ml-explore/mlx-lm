@@ -1,11 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Optional, Tuple
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -90,9 +88,10 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        kv_states=None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
+        kv_states: tuple[mx.array, mx.array] | None = None,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -115,8 +114,7 @@ class Attention(nn.Module):
             queries = self.query_layernorm(queries)
             keys = self.key_layernorm(keys)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -205,12 +203,13 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        shared_kv_states: Optional[Tuple[mx.array, mx.array]] = None,
-    ):
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
+        shared_kv_states: tuple[mx.array, mx.array] | None = None,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
         r, shared_kv_states = self.self_attn(
-            self.input_layernorm(x), mask, cache, shared_kv_states
+            self.input_layernorm(x), mask=mask, cache=cache, kv_states=shared_kv_states
         )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))

@@ -1,10 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma3 import checkpoint
 from mlx_lm.models.gemma3.config import ModelArgs
@@ -39,11 +38,15 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         language_model = self.model.language_model
-        out = language_model(inputs, cache, input_embeddings)
+        out = language_model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.tie_word_embeddings:
             return language_model.embed_tokens.as_linear(out)
         return self.lm_head(out)

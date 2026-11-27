@@ -1,10 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.layers.recurrent import create_ssm_mask
@@ -31,15 +30,8 @@ class LanguageModel(PipelineMixin, nn.Module):
         self.layer_group_size = args.layer_group_size
         self._set_mask_indices()
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.word_embeddings(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
 
         attn_cache = cache[self._attn_idx] if self._attn_idx is not None else None
         attn_mask = create_attention_mask(h, attn_cache, return_array=True)
@@ -54,7 +46,7 @@ class LanguageModel(PipelineMixin, nn.Module):
 
         for layer, c in zip(self.pipeline_layers, cache):
             mask = attn_mask if layer.is_global else gla_mask
-            h = layer(h, mask, c, offset=offset)
+            h = layer(h, mask=mask, cache=c, offset=offset)
 
         h = self.pipeline_send(h, cache=cache[-1])
 
@@ -93,11 +85,11 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        out = self.model(inputs, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             return self.model.word_embeddings.as_linear(out)
         return self.lm_head(out)

@@ -1,12 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 from mlx.utils import tree_map
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
 from mlx_lm.layers.recurrent import create_ssm_mask
@@ -38,16 +37,14 @@ class Qwen3_5TextModel(PipelineMixin, nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Optional[Any] = None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
         if input_embeddings is not None:
             hidden_states = input_embeddings
         else:
             hidden_states = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
 
         fa_mask = None
         ssm_mask = None
@@ -118,11 +115,15 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Optional[Any] = None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         language_model = self.model.language_model
-        out = language_model(inputs, cache, input_embeddings=input_embeddings)
+        out = language_model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.text.tie_word_embeddings:
             return language_model.embed_tokens.as_linear(out)
         out = self.lm_head(out)

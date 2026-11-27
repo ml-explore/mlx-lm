@@ -1,11 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models import cache as legacy_cache
@@ -42,15 +40,9 @@ class NemotronHModel(nn.Module):
             elif b == "M":
                 break
 
-    def __call__(
-        self,
-        inputs,
-        cache: Optional[Any] = None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         hidden_states = self.embeddings(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.layers)
         attn_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
         ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
 
@@ -80,10 +72,10 @@ class Model(BaseModel):
         self.model_type = args.model_type
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         out = self.backbone(inputs, cache=cache)
         return self.lm_head(out)
 

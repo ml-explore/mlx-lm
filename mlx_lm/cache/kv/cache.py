@@ -36,7 +36,7 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         *,
         return_array: bool = False,
         window_size: int | None = None,
-    ) -> Mask:
+    ) -> Mask | None:
         return self._cache._mask(
             self._span,
             num_queries,
@@ -74,7 +74,7 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         values: Encoded,
         *,
         scale: float,
-        mask: Mask,
+        mask: Mask | None,
         sinks: mx.array | None = None,
     ) -> mx.array:
         """Attention over the keys and values ``update_and_fetch`` returned,
@@ -142,7 +142,7 @@ class KVCache(LayerCache, Generic[Encoded]):
         *,
         return_array: bool = False,
         window_size: int | None = None,
-    ) -> Mask:
+    ) -> Mask | None:
         """The mask of the span's queries over the keys ``_write`` returns, made
         once per forward for each layout."""
         window = self._storage.window
@@ -160,7 +160,7 @@ class KVCache(LayerCache, Generic[Encoded]):
             span.masks[key] = self._new_mask(span, return_array=return_array)
         return span.masks[key]
 
-    def _new_mask(self, span: TokenSpan, *, return_array: bool) -> Mask:
+    def _new_mask(self, span: TokenSpan, *, return_array: bool) -> Mask | None:
         window = self._storage.window
         key_range = self._storage.aligned_key_range(span)
         if key_range is not None:

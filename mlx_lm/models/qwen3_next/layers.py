@@ -1,12 +1,18 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu, swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -94,17 +100,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         B, S, _ = inputs.shape
         q, k, v, z, b, a = self.fix_query_key_value_ordering(
             self.in_proj_qkvz(inputs), self.in_proj_ba(inputs)
         )
 
-        if cache is not None and cache[0] is not None:
+        if cache[0] is not None:
             conv_state = cache[0]
         else:
             conv_state = mx.zeros(
@@ -119,14 +122,13 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
 
-        if cache is not None:
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, S)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-            else:
-                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+        n_keep = self.conv_kernel_size - 1
+        if cache.lengths is not None:
+            ends = mx.clip(cache.lengths, 0, S)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+        else:
+            cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
 
         conv_out = nn.silu(self.conv1d(conv_input))
 
@@ -155,9 +157,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             use_kernel=not self.training,
         )
 
-        if cache is not None:
-            cache[1] = state
-            cache.advance(S)
+        cache[1] = state
+        cache.advance(S)
 
         out = self.norm(out, z)
         return self.out_proj(out.reshape(B, S, -1))
@@ -226,10 +227,7 @@ class Qwen3NextAttention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -249,13 +247,9 @@ class Qwen3NextAttention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -338,13 +332,14 @@ class Qwen3NextDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         if self.is_linear:
-            r = self.linear_attn(self.input_layernorm(x), mask, cache)
+            r = self.linear_attn(self.input_layernorm(x), mask=mask, cache=cache)
         else:
-            r = self.self_attn(self.input_layernorm(x), mask, cache)
+            r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
         out = h + self.mlp(self.post_attention_layernorm(h))
         return out

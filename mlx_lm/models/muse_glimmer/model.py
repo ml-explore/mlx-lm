@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -27,17 +28,14 @@ class MuseGlimmerTextModel(nn.Module):
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.window = args.sliding_window
 
-    def __call__(self, inputs: mx.array, cache=None):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
         # Scaleless RMSNorm on the embeddings (not Gemma's sqrt scaling).
         h = mx.fast.rms_norm(h, None, self.embed_eps)
 
-        if cache is None:
-            cache = [None] * len(self.layers)
-
         masks = self._masks(h, cache)
         for layer, c, mask in zip(self.layers, cache, masks):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
         return self.norm(h)
 
     def _masks(self, h, cache):
@@ -71,7 +69,11 @@ class Model(BaseModel):
         if not self.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache=None):
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         language_model = self.model.language_model
         out = language_model(inputs, cache=cache)
         if self.tie_word_embeddings:

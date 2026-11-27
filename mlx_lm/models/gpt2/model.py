@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gpt2 import checkpoint
@@ -29,17 +30,10 @@ class GPT2Model(nn.Module):
         self.h = [TransformerBlock(args=args) for _ in range(self.n_layer)]
         self.ln_f = nn.LayerNorm(self.n_embd, eps=self.layer_norm_epsilon)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         _, L = inputs.shape
 
         hidden_states = self.wte(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.h)
 
         offset = 0
         if cache[0] is not None:
@@ -53,7 +47,7 @@ class GPT2Model(nn.Module):
         mask = create_attention_mask(hidden_states, cache[0])
 
         for layer, c in zip(self.h, cache):
-            hidden_states = layer(hidden_states, mask, cache=c)
+            hidden_states = layer(hidden_states, mask=mask, cache=c)
 
         return self.ln_f(hidden_states)
 
@@ -66,11 +60,11 @@ class Model(BaseModel):
         self.model = GPT2Model(args)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         out = self.model.wte.as_linear(out)
         return out
 

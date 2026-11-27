@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
 from mlx_lm.models import cache as legacy_cache
@@ -73,19 +74,16 @@ class LanguageModel(PipelineMixin, nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
         else:
             h = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
-            offset = 0
-        else:
-            offset = cache[0].offset
+        offset = cache[0].offset
 
         swa_mask = fa_mask = None
         if self.fa_idx is not None:
@@ -106,7 +104,7 @@ class LanguageModel(PipelineMixin, nn.Module):
 
         for l, c in zip(self.pipeline_layers, cache):
             mask = swa_mask if l.use_sliding else fa_mask
-            h = l(h, attn_scale, mask, cache=c)
+            h = l(h, attn_scale=attn_scale, mask=mask, cache=c)
 
         h = self.pipeline_send(h, cache=cache[-1])
 
@@ -180,10 +178,14 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
-        out = self.model(inputs, cache, input_embeddings)
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

@@ -18,7 +18,8 @@ __all__ = [
     "LayerCache",
 ]
 
-Mask = mx.array | str | None
+# A mask array, or "causal".
+Mask = mx.array | str
 
 
 def leaves(tree: Any) -> tuple[mx.array, ...]:
@@ -49,7 +50,7 @@ class TokenSpan:
     key_positions: dict[Hashable, mx.array] = dataclasses.field(
         default_factory=dict, init=False, repr=False
     )
-    masks: dict[tuple[Hashable, bool], Mask] = dataclasses.field(
+    masks: dict[tuple[Hashable, bool], Mask | None] = dataclasses.field(
         default_factory=dict, init=False, repr=False
     )
 
@@ -78,7 +79,7 @@ class LayerCacheHandle(abc.ABC):
         *,
         return_array: bool = False,
         window_size: int | None = None,
-    ) -> Mask: ...
+    ) -> Mask | None: ...
 
     @abc.abstractmethod
     def depends_on(self, array: mx.array) -> None:

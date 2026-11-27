@@ -5,7 +5,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCacheHandle
+from mlx_lm.cache import KVCacheHandle, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ChunkedKVCache, KVCache
@@ -32,15 +32,8 @@ class Llama4TextModel(nn.Module):
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.attention_chunk_size = args.attention_chunk_size
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         chunk_mask = self._chunk_mask(h, cache)
         global_mask = create_attention_mask(h, cache[3])
@@ -48,7 +41,7 @@ class Llama4TextModel(nn.Module):
         for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             use_chunked_attention = (idx + 1) % 4 != 0
             mask = chunk_mask if use_chunked_attention else global_mask
-            h = layer(h, mask, cache=c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
@@ -107,11 +100,11 @@ class Model(BaseModel):
         )
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        return self.lm_head(self.model.language_model(inputs, cache))
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        return self.lm_head(self.model.language_model(inputs, cache=cache))
 
     def sanitize(self, weights):
         return checkpoint.sanitize(self, weights)

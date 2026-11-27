@@ -1,12 +1,10 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.rope import apply_yarn_mscale, initialize_rope
@@ -84,9 +82,10 @@ class Mistral4Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
+        *,
         attn_scale: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -103,7 +102,7 @@ class Mistral4Attention(nn.Module):
         k_rope = k_rope.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = mx.expand_dims(self.kv_a_layernorm(k_latent), axis=1)
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         q_rope = self.rope(q_rope, offset)
         k_rope = self.rope(k_rope, offset)
 
@@ -111,8 +110,7 @@ class Mistral4Attention(nn.Module):
         q_nope = q_nope * attn_scale
         q_rope = q_rope * attn_scale
 
-        if cache is not None:
-            kv_latent, k_rope = cache.update_and_fetch(kv_latent, k_rope)
+        kv_latent, k_rope = cache.update_and_fetch(kv_latent, k_rope)
 
         if L == 1:
             # Decode: attend to the latent directly. pe_scores is [B, H, 1, L].
@@ -250,11 +248,14 @@ class Mistral4DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
+        *,
         attn_scale: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), attn_scale, mask, cache)
+        r = self.self_attn(
+            self.input_layernorm(x), attn_scale=attn_scale, mask=mask, cache=cache
+        )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r

@@ -1,11 +1,12 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models import cache as legacy_cache
@@ -31,15 +32,9 @@ class DeepseekV32Model(PipelineMixin, nn.Module):
         ]
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        h = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
         mask = create_attention_mask(
             h, cache[0][0] if cache[0] else None, return_array=True
         )
@@ -47,7 +42,7 @@ class DeepseekV32Model(PipelineMixin, nn.Module):
         h = self.pipeline_receive(h)
 
         for layer, c in zip(self.pipeline_layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         # The send is tied to the last layer's first cache.
         send_cache = None
@@ -67,11 +62,11 @@ class Model(BaseModel):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         return self.lm_head(out)
 
     def sanitize(self, weights):

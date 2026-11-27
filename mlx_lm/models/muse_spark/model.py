@@ -1,12 +1,13 @@
 # Copyright © 2026 Apple Inc.
 
 import re
-from typing import Any, Callable
+from typing import Callable
 
 import mlx.core as mx
 from mlx import nn
 from mlx.nn.layers.distributed import shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import splice
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
@@ -49,7 +50,7 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
         self,
         inputs: mx.array,
         *,
-        cache: list[Any] | None = None,
+        cache: ModelCacheHandle,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         # input_embeddings are already normalized.
@@ -57,8 +58,6 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
         h = h.astype(mx.float32)
 
         layers = self.pipeline_layers
-        if cache is None:
-            cache = [None] * len(layers)
 
         fa_mask = create_attention_mask(h, cache[self.fa_idx])
         if self.swa_idx is not None:
@@ -179,10 +178,13 @@ class Model(BaseModel):
         self,
         inputs: mx.array,
         *,
-        cache: list[Any] | None = None,
+        cache: ModelCacheHandle | None = None,
         input_embeddings: mx.array | None = None,
         pixel_values: mx.array | list[mx.array] | None = None,
     ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         if pixel_values is not None:
             assert input_embeddings is None, "Pass pixel_values or input_embeddings."
             input_embeddings = self.embed_inputs(inputs, pixel_values=pixel_values)

@@ -1,11 +1,12 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -38,15 +39,8 @@ class ExaoneMoEModel(nn.Module):
 
         self.window_size = args.sliding_window
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         global_mask = create_attention_mask(
             h, cache[self.ga_idx] if self.ga_idx is not None else cache[0]
@@ -59,7 +53,7 @@ class ExaoneMoEModel(nn.Module):
 
         for layer, c in zip(self.layers, cache):
             mask = swa_mask if layer.is_sliding_window else global_mask
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
@@ -75,11 +69,11 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

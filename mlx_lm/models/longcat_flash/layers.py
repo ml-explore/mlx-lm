@@ -1,13 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
 import math
-from typing import Any, Optional, Tuple
+from typing import Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -180,10 +180,7 @@ class LongcatFlashMLA(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -209,14 +206,13 @@ class LongcatFlashMLA(nn.Module):
         if self.mla_scale_kv_lora is not None:
             kv_latent = kv_latent * self.mla_scale_kv_lora
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         q_pe = self.rope(q_pe, offset)
         k_pe = self.rope(k_pe, offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+        kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -274,14 +270,12 @@ class LongcatFlashDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle],
     ) -> mx.array:
         hidden_states = x
         shortcut_mlp_output = None
-
-        if cache is None:
-            cache = (None, None)
 
         for i in range(2):
             residual = hidden_states

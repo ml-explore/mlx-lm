@@ -1,12 +1,10 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any
-
 import mlx.core as mx
 from mlx import nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
@@ -81,10 +79,7 @@ class Attention(nn.Module):
             self.window = args.sliding_window
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: mx.array | None = None,
-        cache: Any | None = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -100,7 +95,7 @@ class Attention(nn.Module):
         }
         if self.use_rope:
             # Also rotates q and k, at the positions after the cache.
-            offset = cache.offset if cache is not None else 0
+            offset = cache.offset
             queries, keys = qk_norm_rope(
                 qkvg, **norm_args, rope_base=self.rope.base, offset=offset
             )
@@ -113,8 +108,7 @@ class Attention(nn.Module):
         keys = keys.transpose(0, 2, 1, 3)
         values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -253,14 +247,14 @@ class TransformerBlock(nn.Module):
         self,
         x: mx.array,
         *,
-        mask: mx.array | None = None,
-        cache: Any | None = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
         attn_input: mx.array | None = None,
         next_norm: nn.Module | None = None,
     ) -> tuple[mx.array, mx.array | None]:
         if attn_input is None:
             attn_input = self.input_layernorm(x).astype(mx.bfloat16)
-        r = self.self_attn(attn_input, mask, cache)
+        r = self.self_attn(attn_input, mask=mask, cache=cache)
         h, ffn_input = norm_add_norm(
             r,
             x,

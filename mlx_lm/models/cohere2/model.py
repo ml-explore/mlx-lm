@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -32,15 +33,8 @@ class CohereModel(nn.Module):
             args.hidden_size, eps=args.layer_norm_eps, bias=args.layer_norm_bias
         )
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         j = self.args.sliding_window_pattern
         full_mask = create_attention_mask(h, cache[j - 1])
@@ -54,7 +48,7 @@ class CohereModel(nn.Module):
 
             mask = full_mask if is_global else swa_mask
 
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
@@ -67,11 +61,11 @@ class Model(BaseModel):
         self.args = args
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         out = self.model.embed_tokens.as_linear(out)
         out = out * self.model.args.logit_scale
         return out

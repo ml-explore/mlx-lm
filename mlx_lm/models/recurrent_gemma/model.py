@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 from mlx_lm.models.recurrent_gemma import checkpoint
@@ -21,8 +22,12 @@ class Model(BaseModel):
         self.model_type = config.model_type
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def __call__(self, tokens: mx.array, cache=None) -> mx.array:
-        logits = self.model(tokens, cache=cache)
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        logits = self.model(inputs, cache=cache)
         if "lm_head" in self:
             logits = self.lm_head(logits)
         else:

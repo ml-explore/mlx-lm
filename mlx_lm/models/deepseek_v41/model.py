@@ -184,7 +184,7 @@ class TextModel(PipelineMixin, nn.Module):
         for layer, layer_cache in zip(layers, cache, strict=True):
             streams, pre_mix = layer(
                 streams,
-                pre_mix,
+                pre_mix=pre_mix,
                 start_pos=start_pos,
                 window_idx=window_idx,
                 cache=layer_cache,
@@ -291,7 +291,7 @@ class Model(BaseModel):
     def __call__(
         self, inputs: mx.array, cache: Optional[list[CompressedCache]] = None
     ) -> mx.array:
-        return self.lm_head(self.model(inputs, cache))
+        return self.lm_head(self.model(inputs, cache=cache))
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return checkpoint.sanitize(self, weights)

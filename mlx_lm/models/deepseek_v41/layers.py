@@ -510,7 +510,7 @@ class Attention(nn.Module):
         shared: dict[str, Optional[mx.array]],
     ) -> None:
         """Add the new compressed KV and index keys to the cache, and share them."""
-        latent, first = self.compressor(x, start_pos, cache)
+        latent, first = self.compressor(x, start_pos=start_pos, cache=cache)
         if latent is not None:
             kv = _apply_rope(
                 latent,

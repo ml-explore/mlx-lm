@@ -2,12 +2,11 @@
 
 import math
 from functools import partial
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.phi3small.config import ModelArgs
@@ -63,10 +62,7 @@ class Attention(nn.Module):
             self.block_sparse = False
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -81,15 +77,10 @@ class Attention(nn.Module):
         keys = keys.transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            offset = cache.offset
-            queries = self.rope(queries, offset=offset)
-            keys = self.rope(keys, offset=offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            offset = 0
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        offset = cache.offset
+        queries = self.rope(queries, offset=offset)
+        keys = self.rope(keys, offset=offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         if self.block_sparse:
             query_positions = mx.array(offset).reshape(-1, 1) + mx.arange(L)
@@ -226,12 +217,9 @@ class TransformerBlock(nn.Module):
         self.args = args
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r

@@ -1,10 +1,8 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
 from mlx_lm.layers.attention import (
     blocked_topk,
     min_context,
@@ -38,10 +36,11 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        prev_topk_indices: Optional[mx.array] = None,
-    ):
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle] | tuple[KVCacheHandle],
+        prev_topk_indices: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
         B, L, D = x.shape
 
         qr = self.q_a_layernorm(self.q_a_proj(x))
@@ -54,16 +53,13 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
         k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = self.kv_a_layernorm(compressed_kv)
 
-        offset = cache[0].offset if cache is not None else 0
+        offset = cache[0].offset
         q_pe = self.rope(q_pe, offset)
         k_pe = self.rope(k_pe, offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
-        else:
-            cache = [None] * 2
+        kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
 
         # Sparse prefill supports one sequence. Batches use the masked dense path.
         # Below the minimum context the dense path is faster (see dsa.min_context).
@@ -77,7 +73,7 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
             if sparse:
                 topk_indices = blocked_topk(self.indexer, x, qr, mask, cache[1])
             else:
-                topk_indices = self.indexer(x, qr, mask, cache=cache[1])
+                topk_indices = self.indexer(x, qr=qr, mask=mask, cache=cache[1])
         else:
             topk_indices = prev_topk_indices
 
@@ -153,12 +149,16 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        prev_topk_indices: Optional[mx.array] = None,
-    ):
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle] | tuple[KVCacheHandle],
+        prev_topk_indices: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
         r, topk_indices = self.self_attn(
-            self.input_layernorm(x), mask, cache, prev_topk_indices
+            self.input_layernorm(x),
+            mask=mask,
+            cache=cache,
+            prev_topk_indices=prev_topk_indices,
         )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))

@@ -1,11 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.gpt2.config import ModelArgs
 
@@ -32,10 +30,7 @@ class Attention(nn.Module):
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=True)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -47,8 +42,7 @@ class Attention(nn.Module):
         keys = keys.reshape(B, L, self.n_head, -1).transpose(0, 2, 1, 3)
         values = values.reshape(B, L, self.n_head, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -86,12 +80,9 @@ class TransformerBlock(nn.Module):
         self.ln_2 = nn.LayerNorm(self.n_embd, eps=self.layer_norm_epsilon)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = self.attn(self.ln_1(x), mask, cache)
+        r = self.attn(self.ln_1(x), mask=mask, cache=cache)
         h = x + r
         r = self.mlp(self.ln_2(h))
         out = h + r

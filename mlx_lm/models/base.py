@@ -11,9 +11,9 @@ from mlx.utils import tree_flatten
 from mlx_lm.cache import (
     Allocator,
     DenseAllocator,
-    ForwardBatch,
     LayerEntry,
     ModelCache,
+    ModelCacheHandle,
     TransientAllocator,
 )
 
@@ -38,7 +38,13 @@ class BaseModelArgs:
 
 class BaseModel(nn.Module):
     """The base of every model, built-in or plug-in. ``model_args`` is the class
-    of its arguments, set in the class body: ``model_args = ModelArgs``."""
+    of its arguments, set in the class body: ``model_args = ModelArgs``.
+
+    Its ``__call__`` takes the inputs [sequences, tokens] positionally and the
+    rest by keyword: ``model(inputs, cache=cache, input_embeddings=...)``. Given
+    no cache, it runs on ``self.transient_cache(inputs)``. Every module below
+    that takes a cache follows the same rule: its data positionally, then
+    ``cache`` and the rest by keyword."""
 
     model_args: type[BaseModelArgs]
 
@@ -51,11 +57,10 @@ class BaseModel(nn.Module):
             self.layer_caches(dtype=self.compute_dtype, allocator=allocator)
         )
 
-    def forward_without_cache(
-        self, *, num_sequences: int, num_tokens: int
-    ) -> ForwardBatch:
-        """What a forward given no cache runs on: storage for that one forward,
-        which keeps nothing, so that it runs the same code as with a cache."""
+    def transient_cache(self, inputs: mx.array) -> ModelCacheHandle:
+        """The cache a forward of ``inputs`` [sequences, tokens, ...] runs on
+        when given none: storage for that one forward, which keeps nothing."""
+        num_sequences, num_tokens = inputs.shape[:2]
         cache = self.create_cache(allocator=TransientAllocator())
         cache.allocate_sequences(num_sequences=num_sequences)
         return cache.allocate_tokens(num_tokens=num_tokens)

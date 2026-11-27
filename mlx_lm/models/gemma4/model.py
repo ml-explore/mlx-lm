@@ -1,11 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma4 import checkpoint
 from mlx_lm.models.gemma4.config import ModelArgs
@@ -45,10 +43,14 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-        per_layer_inputs: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+        per_layer_inputs: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         language_model = self.model.language_model
         out = language_model(
             inputs,

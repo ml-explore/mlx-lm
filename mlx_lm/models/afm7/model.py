@@ -3,12 +3,12 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.afm7.config import ModelArgs
 from mlx_lm.models.afm7.layers import KVReuseTransformerBlock, TransformerBlock
 from mlx_lm.models.base import BaseModel
-from mlx_lm.models.cache import ConcatenateKVCache, KVCache
+from mlx_lm.models.cache import KVCache
 
 __all__ = [
     "AFMModel",
@@ -32,16 +32,8 @@ class AFMModel(nn.Module):
         ]
         self.output_norm = nn.RMSNorm(args.hidden_dim, eps=args.rms_norm_eps)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embedding(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
-            cache[-1] = ConcatenateKVCache()
 
         mask = create_attention_mask(h, cache[0])
 
@@ -49,7 +41,7 @@ class AFMModel(nn.Module):
         offset = cache[-1].offset
 
         for layer, c in zip(self.layers, cache):
-            h = layer(h, mask, cache=c)
+            h = layer(h, mask=mask, cache=c)
 
         keys, values = cache[-1].keys_and_values()
         for layer in self.kv_reuse_layers:
@@ -66,11 +58,11 @@ class Model(BaseModel):
         self.model = AFMModel(args)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         out = self.model.embedding.as_linear(out)
         return out
 

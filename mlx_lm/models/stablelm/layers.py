@@ -5,7 +5,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.stablelm.config import ModelArgs
@@ -82,7 +82,9 @@ class Attention(nn.Module):
                 self.head_dim, self.num_key_value_heads, eps=config.layer_norm_eps
             )
 
-    def __call__(self, x, mask=None, cache=None):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
         # Extract some shapes
@@ -100,13 +102,9 @@ class Attention(nn.Module):
         )
 
         # Add RoPE to the queries and keys and combine them with the cache
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         queries = queries.astype(mx.float32)
         keys = keys.astype(mx.float32)
@@ -147,9 +145,11 @@ class DecoderLayer(nn.Module):
                 eps=config.layer_norm_eps,
             )
 
-    def __call__(self, x, mask, cache):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         h = self.input_layernorm(x)
-        r = self.self_attn(h, mask, cache)
+        r = self.self_attn(h, mask=mask, cache=cache)
 
         if self.use_parallel_residual:
             out = x + r + self.mlp(h)
@@ -175,14 +175,12 @@ class StableLM(nn.Module):
         self.layers = [DecoderLayer(config) for i in range(config.num_hidden_layers)]
         self.norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
-    def __call__(self, x, cache):
-        x = self.embed_tokens(x)
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        x = self.embed_tokens(inputs)
 
         mask = create_attention_mask(x, cache[0])
 
         for layer, c in zip(self.layers, cache):
-            x = layer(x, mask, cache=c)
+            x = layer(x, mask=mask, cache=c)
 
         return self.norm(x)

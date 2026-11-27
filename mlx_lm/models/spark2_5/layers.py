@@ -1,11 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.spark2_5.config import ModelArgs
 
@@ -61,10 +59,7 @@ class Attention(nn.Module):
         self.rope = _make_rope(args, layer_type)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         batch_size, sequence_length, _ = x.shape
 
@@ -93,12 +88,11 @@ class Attention(nn.Module):
 
         # The cache offset is the absolute token position, so RoPE stays
         # correct even after a rotating cache wraps its bounded storage.
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         queries = self.rope(queries, offset=offset)
         keys = self.rope(keys, offset=offset)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries,
@@ -150,12 +144,11 @@ class TransformerBlock(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        attention_output = self.self_attn(self.input_layernorm(x), mask, cache)
+        attention_output = self.self_attn(
+            self.input_layernorm(x), mask=mask, cache=cache
+        )
         hidden_states = x + attention_output
         mlp_output = self.mlp(self.post_attention_layernorm(hidden_states))
         return hidden_states + mlp_output

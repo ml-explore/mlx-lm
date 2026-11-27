@@ -1,12 +1,11 @@
 # Copyright © 2025 Apple Inc.
 
 from functools import partial
-from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -110,10 +109,11 @@ class LanguageModel(nn.Module):
 
     def __call__(
         self,
-        inputs: mx.array = None,
-        cache=None,
-        input_embeddings: mx.array = None,
-    ):
+        inputs: mx.array | None = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is None:
             h = self.embed_tokens(inputs) * (self.hidden_size**0.5)
         else:
@@ -121,13 +121,6 @@ class LanguageModel(nn.Module):
 
         per_layer_inputs = self.get_per_layer_inputs(inputs)
         per_layer_inputs = self.project_per_layer_inputs(h, per_layer_inputs)
-
-        if cache is None:
-            # The KV-shared layers read the keys and values of their source.
-            cache = [
-                legacy_cache.ConcatenateKVCache()
-                for _ in range(self.first_kv_shared_layer_idx)
-            ]
 
         global_mask = create_attention_mask(
             h,
@@ -150,7 +143,7 @@ class LanguageModel(nn.Module):
         h[1:] = h[1:] * (target_magnitude / mx.maximum(mags, mx.finfo(h0.dtype).min))
         # One position offset for the whole forward pass, so KV-shared layers
         # do not read a cache their owner has already advanced.
-        offset = cache[0].offset if cache is not None and cache[0] is not None else 0
+        offset = cache[0].offset
         for i, layer in enumerate(self.layers):
             per_layer_input = per_layer_inputs[:, :, i, :]
 
@@ -163,9 +156,9 @@ class LanguageModel(nn.Module):
 
             h = layer(
                 h,
-                mask,
-                cache[self.layer_idx_to_cache_idx[i]],
-                per_layer_input,
+                mask=mask,
+                cache=cache[self.layer_idx_to_cache_idx[i]],
+                per_layer_input=per_layer_input,
                 offset=offset,
             )
 
@@ -236,9 +229,10 @@ class Gemma3n(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         return self.language_model(
             inputs, cache=cache, input_embeddings=input_embeddings
         )
@@ -257,9 +251,13 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         return self.model(inputs, cache=cache, input_embeddings=input_embeddings)
 
     def sanitize(self, weights):

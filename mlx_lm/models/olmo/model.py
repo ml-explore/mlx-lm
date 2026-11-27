@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.olmo.config import ModelArgs
 from mlx_lm.models.olmo.layers import Transformer
@@ -18,12 +19,8 @@ class OlmoModel(nn.Module):
         super().__init__()
         self.transformer = Transformer(args)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        return self.transformer(inputs, cache)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        return self.transformer(inputs, cache=cache)
 
 
 class Model(BaseModel):
@@ -34,11 +31,11 @@ class Model(BaseModel):
         self.args = args
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        return self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        return self.model(inputs, cache=cache)
 
     @property
     def layers(self):

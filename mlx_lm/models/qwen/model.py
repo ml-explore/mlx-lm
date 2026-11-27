@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.qwen.config import ModelArgs
@@ -21,15 +22,13 @@ class QwenModel(nn.Module):
         self.h = [TransformerBlock(args) for _ in range(args.num_hidden_layers)]
         self.ln_f = nn.RMSNorm(args.hidden_size, eps=args.layer_norm_epsilon)
 
-    def __call__(self, inputs, cache=None):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         x = self.wte(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.h)
         mask = create_attention_mask(x, cache[0])
 
         for layer, c in zip(self.h, cache):
-            x = layer(x, mask, c)
+            x = layer(x, mask=mask, cache=c)
 
         return self.ln_f(x)
 
@@ -45,11 +44,11 @@ class Model(BaseModel):
         self.args = config
 
     def __call__(
-        self,
-        x: mx.array,
-        cache=None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        y = self.transformer(x, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        y = self.transformer(inputs, cache=cache)
         return self.lm_head(y)
 
     @property

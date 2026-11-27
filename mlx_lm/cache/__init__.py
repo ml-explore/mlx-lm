@@ -17,11 +17,23 @@ from mlx_lm.cache.kv import (
     TokenStorage,
     TransientTokenStorage,
 )
-from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage, TokenSpan
-from mlx_lm.cache.model_cache import ForwardBatch, HandleEntry, LayerEntry, ModelCache
+from mlx_lm.cache.layer_cache import (
+    LayerCache,
+    LayerCacheHandle,
+    Mask,
+    Storage,
+    TokenSpan,
+)
+from mlx_lm.cache.model_cache import (
+    HandleEntry,
+    LayerEntry,
+    ModelCache,
+    ModelCacheHandle,
+)
 from mlx_lm.cache.state_cache import StateCache, StateCacheHandle, StateStorage
 
 __all__ = [
+    "Mask",
     "TokenSpan",
     "LayerCacheHandle",
     "Storage",
@@ -44,6 +56,6 @@ __all__ = [
     "TransientAllocator",
     "LayerEntry",
     "HandleEntry",
-    "ForwardBatch",
+    "ModelCacheHandle",
     "ModelCache",
 ]

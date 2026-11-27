@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI, ZeroCenteredRMSNorm
 from mlx_lm.layers.moe import SwitchGLU
@@ -99,12 +99,13 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle] | tuple[KVCacheHandle],
     ) -> mx.array:
         B, L, _ = x.shape
-        kv_cache = cache[0] if cache is not None else None
-        offset = kv_cache.offset if kv_cache is not None else 0
+        kv_cache = cache[0]
+        offset = kv_cache.offset
 
         q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         q = q.reshape(B, L, self.num_attention_heads, self.head_dim)
@@ -123,18 +124,15 @@ class Attention(nn.Module):
 
         # Select before the cache advances: it moves its offset array in place.
         if self.is_sparse_attn:
-            mask = self._block_mask(
-                x, mask, offset, cache[1] if cache is not None else None
-            )
-        if kv_cache is not None:
-            k, v = kv_cache.update_and_fetch(k, v)
-            # Keep the indexer cache in the graph: below the block budget nothing
-            # consumes its keys, and nothing ever consumes its values.
-            # Metal buffers are exhausted on long generations.
-            if self.is_sparse_attn:
-                index_keys, index_values = cache[1].keys_and_values()
-                kv_cache.depends_on(index_keys)
-                kv_cache.depends_on(index_values)
+            mask = self._block_mask(x, mask, offset, cache[1])
+        k, v = kv_cache.update_and_fetch(k, v)
+        # Keep the indexer cache in the graph: below the block budget nothing
+        # consumes its keys, and nothing ever consumes its values.
+        # Metal buffers are exhausted on long generations.
+        if self.is_sparse_attn:
+            index_keys, index_values = cache[1].keys_and_values()
+            kv_cache.depends_on(index_keys)
+            kv_cache.depends_on(index_values)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=kv_cache, scale=self.scale, mask=mask
@@ -157,8 +155,7 @@ class Attention(nn.Module):
         k = self.index_k_proj(x).reshape(B, L, 1, D)
         k = self.index_k_norm(k).transpose(0, 2, 1, 3)
         k = self.index_rope(k, offset=offset)
-        if cache is not None:
-            k, _ = cache.update_and_fetch(k, mx.zeros((B, 1, L, 0), k.dtype))
+        k, _ = cache.update_and_fetch(k, mx.zeros((B, 1, L, 0), k.dtype))
 
         block_size = self.index_block_size
         topk = self.index_topk_blocks
@@ -292,10 +289,11 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: tuple[KVCacheHandle, KVCacheHandle] | tuple[KVCacheHandle],
     ) -> mx.array:
-        r = x + self.self_attn(self.input_layernorm(x), mask, cache)
+        r = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         if self.is_moe:
             r = r + self.block_sparse_moe(self.post_attention_layernorm(r))
         else:

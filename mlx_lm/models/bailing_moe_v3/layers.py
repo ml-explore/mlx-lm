@@ -1,11 +1,16 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any
-
 import mlx.core as mx
 from mlx import nn
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -94,10 +99,7 @@ class BailingKDA(nn.Module):
         self.o_proj = nn.Linear(self.projection_size, args.hidden_size, bias=False)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: mx.array | None = None,
-        cache: ArraysCache | None = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         batch, length, _ = x.shape
         q = self._causal_conv(self.q_proj(x), self.q_conv1d, cache, 0, mask)
@@ -110,7 +112,7 @@ class BailingKDA(nn.Module):
         q, k = normalize_qk(q, k, inv_scale=self.head_dim**-0.5, eps=1e-6)
 
         raw_gate = self.f_proj(x).reshape(batch, length, self.num_heads, self.head_dim)
-        state = None if cache is None else cache[3]
+        state = cache[3]
         output, state = gated_delta_update(
             q,
             k,
@@ -124,9 +126,8 @@ class BailingKDA(nn.Module):
             use_kernel=not self.training,
             lower_bound=self.lower_bound,
         )
-        if cache is not None:
-            cache[3] = state
-            cache.advance(length)
+        cache[3] = state
+        cache.advance(length)
 
         output_gate = self.g_proj(x).reshape(
             batch, length, self.num_heads, self.head_dim
@@ -158,18 +159,17 @@ class BailingKDA(nn.Module):
         batch, length, dim = x.shape
         if mask is not None:
             x = mx.where(mask[..., None], x, 0)
-        previous = None if cache is None else cache[cache_index]
+        previous = cache[cache_index]
         if previous is None:
             previous = mx.zeros((batch, self.conv_kernel_size - 1, dim), dtype=x.dtype)
         conv_input = mx.concatenate([previous, x], axis=1)
-        if cache is not None:
-            keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, length)
-                positions = (ends[:, None] + mx.arange(keep))[..., None]
-                cache[cache_index] = mx.take_along_axis(conv_input, positions, axis=1)
-            else:
-                cache[cache_index] = mx.contiguous(conv_input[:, -keep:, :])
+        keep = self.conv_kernel_size - 1
+        if cache.lengths is not None:
+            ends = mx.clip(cache.lengths, 0, length)
+            positions = (ends[:, None] + mx.arange(keep))[..., None]
+            cache[cache_index] = mx.take_along_axis(conv_input, positions, axis=1)
+        else:
+            cache[cache_index] = mx.contiguous(conv_input[:, -keep:, :])
         return nn.silu(conv(conv_input))
 
 
@@ -230,10 +230,7 @@ class BailingMLA(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: mx.array | None = None,
-        cache: Any | None = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
     ) -> mx.array:
         batch, length, _ = x.shape
         if self.q_lora_rank is None:
@@ -252,13 +249,12 @@ class BailingMLA(nn.Module):
             0, 2, 1, 3
         )
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         q_rope = self.rope(q_rope, offset=offset)
         k_rope = self.rope(k_rope, offset=offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
-        if cache is not None:
-            kv_latent, k_rope = cache.update_and_fetch(kv_latent, k_rope)
+        kv_latent, k_rope = cache.update_and_fetch(kv_latent, k_rope)
 
         pe_scores = (q_rope * self.scale) @ k_rope.swapaxes(-1, -2)
         if mask is not None:
@@ -392,10 +388,11 @@ class BailingDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
+        *,
         mask: mx.array | None = None,
-        cache: Any | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
     ) -> mx.array:
-        hidden = x + self.attention(self.input_layernorm(x), mask, cache)
+        hidden = x + self.attention(self.input_layernorm(x), mask=mask, cache=cache)
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:

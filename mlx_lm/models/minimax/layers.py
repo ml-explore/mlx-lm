@@ -1,13 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.models.minimax.config import ModelArgs
@@ -108,10 +108,7 @@ class MiniMaxAttention(nn.Module):
         self.rope = nn.RoPE(args.rotary_dim, traditional=False, base=args.rope_theta)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -129,13 +126,9 @@ class MiniMaxAttention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -199,12 +192,9 @@ class MiniMaxDecoderLayer(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = x + self.self_attn(self.input_layernorm(x), mask, cache)
+        r = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         r = r + self.block_sparse_moe(self.post_attention_layernorm(r))
         return r
 

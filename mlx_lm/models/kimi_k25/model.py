@@ -1,10 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v3.model import DeepseekV3Model, shard_layers
 from mlx_lm.models.kimi_k25 import checkpoint
@@ -51,11 +52,11 @@ class Model(BaseModel):
         )
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        return self.lm_head(self.model.language_model(inputs, cache))
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        return self.lm_head(self.model.language_model(inputs, cache=cache))
 
     def sanitize(self, weights):
         return checkpoint.sanitize(self, weights)

@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.rwkv7 import checkpoint
@@ -24,14 +25,12 @@ class Rwkv7Model(nn.Module):
         ]
         self.norm = nn.LayerNorm(args.hidden_size, eps=args.norm_eps)
 
-    def __call__(self, x: mx.array, cache):
-        x = self.embeddings(x)
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        x = self.embeddings(inputs)
 
         v_first = None
         for layer, c in zip(self.layers, cache):
-            x, v_first = layer(x, v_first, c)
+            x, v_first = layer(x, v_first=v_first, cache=c)
         return self.norm(x)
 
 
@@ -44,8 +43,12 @@ class Model(BaseModel):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache=None):
-        x = self.model(inputs, cache)
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        x = self.model(inputs, cache=cache)
 
         if self.args.tie_word_embeddings:
             logits = self.model.embeddings.as_linear(x)

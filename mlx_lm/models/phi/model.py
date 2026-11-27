@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.phi.config import ModelArgs
@@ -23,15 +24,13 @@ class PhiModel(nn.Module):
             config.hidden_size, eps=config.layer_norm_eps
         )
 
-    def __call__(self, x, cache):
-        x = self.embed_tokens(x)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        x = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.layers)
         mask = create_attention_mask(x, cache[0])
 
         for layer, c in zip(self.layers, cache):
-            x = layer(x, mask, c)
+            x = layer(x, mask=mask, cache=c)
         return self.final_layernorm(x)
 
 
@@ -44,11 +43,11 @@ class Model(BaseModel):
         self.args = config
 
     def __call__(
-        self,
-        x: mx.array,
-        cache=None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        y = self.model(x, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        y = self.model(inputs, cache=cache)
         return self.lm_head(y)
 
     @property

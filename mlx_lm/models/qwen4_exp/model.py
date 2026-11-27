@@ -6,6 +6,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models import cache as legacy_cache
@@ -35,25 +36,22 @@ class Qwen4ExpModel(nn.Module):
 
     def __call__(
         self,
-        ids: mx.array,
-        cache: list[Any] | None = None,
+        inputs: mx.array,
+        *,
+        cache: ModelCacheHandle,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
-        if cache is None:
-            cache = [None] * len(self.layers)
+        h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
 
         # Each kind of layer shares the mask of its first layer.
         attn_cache = cache[self.first_attention]
-        mask = create_attention_mask(
-            h, cache=attn_cache[0] if attn_cache is not None else None
-        )
+        mask = create_attention_mask(h, cache=attn_cache[0])
         # The deltanet and PLE must skip the padding.
         conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
 
         h = mx.tile(h, (1, 1, self.hc))
         for layer, c in zip(self.layers, cache, strict=True):
-            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=inputs)
         return self.hyper_connection_mixer(h)
 
 
@@ -71,10 +69,14 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache: list[Any] | None = None,
+        *,
+        cache: ModelCacheHandle | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.text.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)

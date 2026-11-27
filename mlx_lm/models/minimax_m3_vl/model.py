@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.layers.distributed import PipelineMixin
@@ -33,19 +34,17 @@ class TextModel(PipelineMixin, nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        cache: ModelCacheHandle,
     ) -> mx.array:
         h = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
         mask = create_attention_mask(h, cache[0][0] if cache[0] else None)
 
         h = self.pipeline_receive(h)
 
         for layer, c in zip(self.pipeline_layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         # The send is tied to the last layer's first cache.
         send_cache = None
@@ -91,7 +90,11 @@ class Model(BaseModel):
                 config.text.hidden_size, config.text.vocab_size, bias=False
             )
 
-    def __call__(self, inputs: mx.array, cache: Optional[Any] = None) -> mx.array:
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         language_model = self.model.language_model
         out = language_model(inputs, cache=cache)
         if self.args.text.tie_word_embeddings:

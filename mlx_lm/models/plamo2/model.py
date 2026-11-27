@@ -5,6 +5,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.plamo2 import checkpoint
@@ -28,18 +29,14 @@ class PlamoModel(nn.Module):
         self.layers = PlamoDecoder(config)  # type: ignore
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         batch_size, seq_length = inputs.shape
 
         h = self.embed_tokens(inputs)
 
         out = self.layers(
             h,
-            cache,
+            cache=cache,
         )
 
         return self.norm(out)
@@ -59,7 +56,11 @@ class Model(BaseModel):
                 config.hidden_size, self.vocab_size, bias=False
             )
 
-    def __call__(self, inputs: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         outputs = self.model(
             inputs=inputs,
             cache=cache,

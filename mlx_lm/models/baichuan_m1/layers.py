@@ -1,11 +1,18 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    Mask,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.baichuan_m1.config import ModelArgs
@@ -63,7 +70,11 @@ class Attention(nn.Module):
         self.conv_v = mx.zeros((1, 1, self.num_kv_heads, 1, self.conv_window))
 
     def __call__(
-        self, x: mx.array, mask: mx.array = None, cache: Any = None
+        self,
+        x: mx.array,
+        *,
+        mask: Mask | None = None,
+        cache: tuple[StateCacheHandle, KVCacheHandle],
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -73,9 +84,6 @@ class Attention(nn.Module):
         q = q.reshape(B, L, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
         k = k.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = v.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-
-        if cache is None:
-            cache = (None, None)
 
         if cache[0] is not None:
             offset = cache[1].offset
@@ -145,9 +153,13 @@ class DecoderLayer(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, mask: mx.array = None, cache: Any = None
+        self,
+        x: mx.array,
+        *,
+        mask: Mask | None = None,
+        cache: tuple[StateCacheHandle, KVCacheHandle],
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         x = x + r
         r = self.mlp(self.post_attention_layernorm(x))
         return x + r

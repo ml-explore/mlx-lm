@@ -1,11 +1,19 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchMLP
@@ -102,8 +110,9 @@ class NemotronHMamba2Mixer(nn.Module):
     def __call__(
         self,
         hidden_states: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[legacy_cache.ArraysCache] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: StateCacheHandle,
     ) -> mx.array:
 
         projected = self.in_proj(hidden_states)
@@ -144,27 +153,22 @@ class NemotronHMamba2Mixer(nn.Module):
         if mask is not None:
             conv_input = mx.where(mask[..., None], conv_input, 0)
 
-        if cache is not None:
-            if cache[0] is None:
-                conv_state = mx.zeros(
-                    (conv_input.shape[0], self.conv_kernel_size - 1, self.conv_dim),
-                    dtype=conv_input.dtype,
-                )
-            else:
-                conv_state = cache[0]
-            padded_input = mx.concatenate([conv_state, conv_input], axis=1)
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                t = padded_input.shape[1]
-                ends = mx.clip(cache.lengths, 0, t - n_keep)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
-            else:
-                cache[0] = padded_input[:, -n_keep:, :]
-        else:
-            padded_input = mx.pad(
-                conv_input, [(0, 0), (self.conv_kernel_size - 1, 0), (0, 0)]
+        if cache[0] is None:
+            conv_state = mx.zeros(
+                (conv_input.shape[0], self.conv_kernel_size - 1, self.conv_dim),
+                dtype=conv_input.dtype,
             )
+        else:
+            conv_state = cache[0]
+        padded_input = mx.concatenate([conv_state, conv_input], axis=1)
+        n_keep = self.conv_kernel_size - 1
+        if cache.lengths is not None:
+            t = padded_input.shape[1]
+            ends = mx.clip(cache.lengths, 0, t - n_keep)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
+        else:
+            cache[0] = padded_input[:, -n_keep:, :]
 
         conv_output = self.conv1d(padded_input)
         return nn.silu(conv_output)
@@ -239,10 +243,7 @@ class NemotronHAttention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[legacy_cache.KVCache] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -258,8 +259,7 @@ class NemotronHAttention(nn.Module):
             .transpose(0, 2, 1, 3)
         )
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -409,10 +409,11 @@ class NemotronHBlock(nn.Module):
 
     def __call__(
         self,
-        x,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-    ):
+        x: mx.array,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | StateCacheHandle | None = None,
+    ) -> mx.array:
         hidden_states = self.norm(x)
         if self.block_type == "M" or self.block_type == "*":
             hidden_states = self.mixer(hidden_states, mask=mask, cache=cache)

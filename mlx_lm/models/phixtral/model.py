@@ -2,6 +2,7 @@
 
 import mlx.core as mx
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.phixtral import checkpoint
@@ -23,18 +24,14 @@ class Model(BaseModel):
 
     def __call__(
         self,
-        x: mx.array,
-        mask: mx.array = None,
-        cache=None,
+        inputs: mx.array,
+        *,
+        cache: ModelCacheHandle | None = None,
     ) -> mx.array:
-
         if cache is None:
-            cache = [None] * len(self.transformer.h)
-
-        if mask is None:
-            mask = create_attention_mask(x, cache[0])
-
-        y = self.transformer(x, mask, cache)
+            cache = self.transient_cache(inputs)
+        mask = create_attention_mask(inputs, cache[0])
+        y = self.transformer(inputs, mask=mask, cache=cache)
         return self.lm_head(y)
 
     def sanitize(self, weights):

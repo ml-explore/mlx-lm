@@ -1,17 +1,23 @@
 # Copyright © 2026 Apple Inc.
 
 from functools import partial
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
-from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.kimi_k3.config import TextArgs
 from mlx_lm.models.kimi_k3.kernels import attn_res_combine
 from mlx_lm.models.kimi_linear.layers import ShortConv1d
@@ -112,29 +118,20 @@ class KimiK3DeltaAttention(nn.Module):
         self._step = None
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         B, T, _ = x.shape
         dtype = x.dtype
         P = self.projection_dim
 
-        if cache is not None:
-            conv_state, ssm_state = cache
-            lengths = cache.lengths
-        else:
-            conv_state = None
-            ssm_state = None
-            lengths = None
+        conv_state, ssm_state = cache
+        lengths = cache.lengths
 
         if (
             T == 1
             and not self.training
             and mask is None
             and lengths is None
-            and cache is not None
             and mx.metal.is_available()
         ):
             if conv_state is None:
@@ -157,8 +154,7 @@ class KimiK3DeltaAttention(nn.Module):
 
         qkv, conv_state = self.qkv_conv(self.qkv_proj(x), conv_state, mask, lengths)
 
-        if cache is not None:
-            cache[0] = conv_state
+        cache[0] = conv_state
 
         q = qkv[..., :P].reshape(B, T, self.num_heads, self.head_dim)
         k = qkv[..., P : 2 * P].reshape(B, T, self.num_heads, self.head_dim)
@@ -185,9 +181,8 @@ class KimiK3DeltaAttention(nn.Module):
             lower_bound=self.lower_bound,
         )
 
-        if cache is not None:
-            cache[1] = ssm_state
-            cache.advance(T)
+        cache[1] = ssm_state
+        cache.advance(T)
 
         if self.use_full_rank_gate:
             gate = self.g_proj(x)
@@ -293,10 +288,7 @@ class KimiK3MLAAttention(nn.Module):
             )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[legacy_cache.KVCache] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -314,8 +306,7 @@ class KimiK3MLAAttention(nn.Module):
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+        kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -538,12 +529,13 @@ class KimiK3DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        blocks: Optional[ResidualBlocks] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
+        blocks: ResidualBlocks | None = None,
     ) -> Tuple[mx.array, Optional[ResidualBlocks]]:
         if not self.use_attn_res:
-            h = x + self.self_attn(self.input_layernorm(x), mask, cache)
+            h = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
             return h + self.mlp(self.post_attention_layernorm(h)), blocks
 
         if self.training or self._attn_res_w_eff is None:
@@ -562,7 +554,7 @@ class KimiK3DecoderLayer(nn.Module):
             blocks.append(partial_sum)
             partial_sum = None
 
-        y = self.self_attn(self.input_layernorm(h), mask, cache)
+        y = self.self_attn(self.input_layernorm(h), mask=mask, cache=cache)
         partial_sum = y if partial_sum is None else partial_sum + y
 
         h = attn_res_mix(

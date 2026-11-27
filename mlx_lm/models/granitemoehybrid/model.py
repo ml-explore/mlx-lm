@@ -1,10 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models import cache as legacy_cache
@@ -40,15 +39,8 @@ class GraniteMoeHybridModel(nn.Module):
             args.layer_types.index("mamba") if "mamba" in args.layer_types else None
         )
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         hidden_states = self.embed_tokens(inputs) * self.embedding_multiplier
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         # Create masks based on what layer types exist
         attn_mask = None
@@ -77,10 +69,10 @@ class Model(BaseModel):
         self.logits_scaling = args.logits_scaling
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         out = self.model(inputs, cache=cache)
 
         if self.args.tie_word_embeddings:

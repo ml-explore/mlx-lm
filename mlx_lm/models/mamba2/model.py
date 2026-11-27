@@ -1,10 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.mamba2 import checkpoint
@@ -27,9 +26,11 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[legacy_cache.ArraysCache]] = None
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        hidden = self.backbone(inputs, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        hidden = self.backbone(inputs, cache=cache)
 
         if self.args.tie_word_embeddings:
             logits = self.backbone.embeddings.as_linear(hidden)

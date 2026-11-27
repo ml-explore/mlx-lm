@@ -1,11 +1,17 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
+from mlx_lm.cache import (
+    Allocator,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    StateCache,
+    StateCacheHandle,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -43,10 +49,7 @@ class JambaAttention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -60,8 +63,7 @@ class JambaAttention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -122,19 +124,15 @@ class JambaMambaMixer(nn.Module):
         self.b_layernorm = nn.RMSNorm(self.ssm_state_size, eps=args.rms_norm_eps)
         self.c_layernorm = nn.RMSNorm(self.ssm_state_size, eps=args.rms_norm_eps)
 
-    def __call__(self, x, cache):
-        if cache is None:
-            conv_state, ssm_state = None, None
-        else:
-            conv_state, ssm_state = cache[0], cache[1]
+    def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
+        conv_state, ssm_state = cache[0], cache[1]
 
         output, (conv_state, ssm_state) = self._process_sequence(
             x, conv_state, ssm_state
         )
 
-        if cache is not None:
-            cache[0] = conv_state
-            cache[1] = ssm_state
+        cache[0] = conv_state
+        cache[1] = ssm_state
 
         return output
 
@@ -232,13 +230,14 @@ class JambaDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         if self.is_attn:
-            h = self.self_attn(self.input_layernorm(x), mask, cache)
+            h = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         else:
-            h = self.mamba(self.input_layernorm(x), cache)
+            h = self.mamba(self.input_layernorm(x), cache=cache)
         r = x + h
         out = r + self.feed_forward(self.pre_ff_layernorm(r))
         return out

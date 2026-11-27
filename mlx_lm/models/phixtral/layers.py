@@ -5,7 +5,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask, ModelCacheHandle
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchMLP
 from mlx_lm.models.phixtral.config import ModelArgs
@@ -40,7 +40,9 @@ class RoPEAttention(nn.Module):
         self.Wqkv = nn.Linear(dims, 3 * dims)
         self.out_proj = nn.Linear(dims, dims)
 
-    def __call__(self, x, mask=None, cache=None):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         qkv = self.Wqkv(x)
         queries, keys, values = mx.split(qkv, 3, axis=-1)
 
@@ -54,13 +56,9 @@ class RoPEAttention(nn.Module):
         values = values.reshape(B, L, num_heads, -1).transpose(0, 2, 1, 3)
 
         # Add RoPE to the queries and keys and combine them with the cache
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         queries = queries.astype(mx.float32)
 
@@ -115,9 +113,11 @@ class ParallelBlock(nn.Module):
         self.ln = nn.LayerNorm(dims)
         self.moe = MOE(config, dims, mlp_dims)
 
-    def __call__(self, x, mask, cache):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         h = self.ln(x)
-        attn_h = self.mixer(h, mask, cache)
+        attn_h = self.mixer(h, mask=mask, cache=cache)
         ff_h = self.moe(h)
         return attn_h + ff_h + x
 
@@ -136,13 +136,13 @@ class TransformerDecoder(nn.Module):
         self.embd = Embd(config)
         self.h = [ParallelBlock(config) for i in range(config.num_layers)]
 
-    def __call__(self, x, mask, cache):
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: ModelCacheHandle
+    ) -> mx.array:
         x = self.embd(x)
-        if cache is None:
-            cache = [None] * len(self.h)
 
         for layer, c in zip(self.h, cache):
-            x = layer(x, mask, c)
+            x = layer(x, mask=mask, cache=c)
         return x
 
 

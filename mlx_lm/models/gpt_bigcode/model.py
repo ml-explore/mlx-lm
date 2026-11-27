@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gpt_bigcode.config import ModelArgs
@@ -25,17 +26,10 @@ class GPTBigCodeModel(nn.Module):
         self.h = [TransformerBlock(args=args) for _ in range(args.n_layer)]
         self.ln_f = nn.LayerNorm(args.n_embd, eps=args.layer_norm_epsilon)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         B, L = inputs.shape
 
         hidden_states = self.wte(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.h)
 
         offset = 0
         if cache[0] is not None:
@@ -49,7 +43,7 @@ class GPTBigCodeModel(nn.Module):
         hidden_states += self.wpe(position_ids)
 
         for layer, c in zip(self.h, cache):
-            hidden_states = layer(hidden_states, mask, cache=c)
+            hidden_states = layer(hidden_states, mask=mask, cache=c)
 
         return self.ln_f(hidden_states)
 
@@ -64,11 +58,11 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.n_embd, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.transformer(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.transformer(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.transformer.wte.as_linear(out)
         else:

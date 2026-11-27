@@ -1,11 +1,12 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models.base import BaseModel
@@ -36,14 +37,16 @@ class Mistral4Model(DeepseekV3Model, PipelineMixin, nn.Module):
 
     def __call__(
         self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-        input_embeddings: Optional[mx.array] = None,
+        inputs: mx.array,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        h = input_embeddings if input_embeddings is not None else self.embed_tokens(x)
-
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
+        h = (
+            input_embeddings
+            if input_embeddings is not None
+            else self.embed_tokens(inputs)
+        )
 
         offset = cache[0].offset if cache[0] is not None else 0
         # "causal" suits prefill; at L == 1 it is None, which decode wants.
@@ -59,7 +62,7 @@ class Mistral4Model(DeepseekV3Model, PipelineMixin, nn.Module):
         h = self.pipeline_receive(h)
 
         for l, c in zip(self.pipeline_layers, cache):
-            h = l(h, attn_scale, mask, cache=c)
+            h = l(h, attn_scale=attn_scale, mask=mask, cache=c)
 
         h = self.pipeline_send(h, cache=cache[-1])
 
@@ -140,9 +143,13 @@ class Model(BaseModel):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Optional[Any] = None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.transient_cache(batch)
         out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)

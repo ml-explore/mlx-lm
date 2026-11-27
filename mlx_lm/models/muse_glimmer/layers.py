@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.models.muse_glimmer.config import ModelArgs
@@ -42,7 +42,9 @@ class Attention(nn.Module):
         if self.use_rope:
             self.rope = nn.RoPE(self.head_dim, traditional=False, base=args.rope_theta)
 
-    def __call__(self, x: mx.array, mask=None, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, L, _ = x.shape
 
         q = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim)
@@ -58,12 +60,11 @@ class Attention(nn.Module):
         v = v.transpose(0, 2, 1, 3)
 
         if self.use_rope:
-            offset = cache.offset if cache is not None else 0
+            offset = cache.offset
             q = self.rope(q, offset=offset)
             k = self.rope(k, offset=offset)
 
-        if cache is not None:
-            k, v = cache.update_and_fetch(k, v)
+        k, v = cache.update_and_fetch(k, v)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=cache, scale=self.scale, mask=mask
@@ -104,10 +105,12 @@ class DecoderLayer(nn.Module):
             args.hidden_size, eps=args.post_norm_eps
         )
 
-    def __call__(self, x: mx.array, mask=None, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         residual = x
         h = self.input_layernorm(x)
-        h = self.self_attn(h, mask, cache)
+        h = self.self_attn(h, mask=mask, cache=cache)
         h = self.post_attention_layernorm(h)
         h = residual + h
 

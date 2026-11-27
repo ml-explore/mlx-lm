@@ -1,11 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, List, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -35,15 +33,8 @@ class NemotronNASModel(nn.Module):
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.num_attn_layers = sum(1 for layer in self.layers if layer.has_attention)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * self.num_attn_layers
 
         mask = create_attention_mask(h, cache[0])
 
@@ -54,7 +45,7 @@ class NemotronNASModel(nn.Module):
                 cache_idx += 1
             else:
                 c = None
-            h = layer(h, mask, cache=c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
@@ -72,10 +63,10 @@ class Model(BaseModel):
             self.lm_head = None
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         out = self.model(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)

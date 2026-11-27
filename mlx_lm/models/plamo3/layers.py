@@ -1,12 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
 import math
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -113,15 +112,12 @@ class Attention(nn.Module):
         self._norm_eps = mx.array(config.rms_norm_eps)
 
     def __call__(
-        self,
-        hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, hidden_states: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = hidden_states.shape
 
         qkv = self.qkv_proj(hidden_states)
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         if (
             not self.training
             and B == L == 1
@@ -174,8 +170,7 @@ class Attention(nn.Module):
         values = values.reshape(B, L, self.v_num_heads, self.v_dim).transpose(
             0, 2, 1, 3
         )
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries,
@@ -229,10 +224,7 @@ class Plamo3DecoderLayer(nn.Module):
         )
 
     def __call__(
-        self,
-        hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, hidden_states: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         residual = hidden_states
         hidden_states = self.pre_mixer_norm(hidden_states)
@@ -295,9 +287,7 @@ class Plamo3Decoder(nn.Module):
             (i for i, layer in enumerate(self.layers) if not layer.full_attn), None
         )
 
-    def __call__(self, x: mx.array, cache: Optional[Any] = None) -> mx.array:
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, x: mx.array, *, cache: ModelCacheHandle) -> mx.array:
 
         full_mask = create_attention_mask(x, cache[self.full_idx])
         sliding_window_mask = None

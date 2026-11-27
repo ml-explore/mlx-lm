@@ -1,11 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, List, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -31,16 +29,10 @@ class NanbeigeModel(nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
 
         n_layers = len(self.layers)
-        if cache is None:
-            cache = [None] * (self.num_loops * n_layers)
 
         mask = create_attention_mask(h, cache[0])
 
@@ -50,7 +42,7 @@ class NanbeigeModel(nn.Module):
         for loop_idx in range(self.num_loops):
             loop_cache = cache[loop_idx * n_layers : (loop_idx + 1) * n_layers]
             for layer, c in zip(self.layers, loop_cache):
-                h = layer(h, mask, c)
+                h = layer(h, mask=mask, cache=c)
             if not self.skip_loop_final_norm:
                 h = self.norm(h)
 
@@ -69,11 +61,11 @@ class Model(BaseModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        out = self.model(inputs, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

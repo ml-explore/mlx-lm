@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gpt_neox import checkpoint
@@ -28,22 +29,15 @@ class GPTNeoXModel(nn.Module):
         self.h = [TransformerBlock(args=args) for _ in range(self.num_hidden_layers)]
         self.final_layer_norm = nn.LayerNorm(self.hidden_size, eps=self.layer_norm_eps)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         _, L = inputs.shape
 
         hidden_states = self.embed_in(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.h)
-
         mask = create_attention_mask(hidden_states, cache[0])
 
         for layer, c in zip(self.h, cache):
-            hidden_states = layer(hidden_states, mask, cache=c)
+            hidden_states = layer(hidden_states, mask=mask, cache=c)
 
         out = self.final_layer_norm(hidden_states)
         out = self.embed_out(out)
@@ -59,11 +53,11 @@ class Model(BaseModel):
         self.model = GPTNeoXModel(args)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         return out
 
     def sanitize(self, weights):
