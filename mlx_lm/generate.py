@@ -28,7 +28,7 @@ import numpy as np
 from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
-from .cache import ModelCache
+from .cache import ForwardBatch, ModelCache
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
     QuantizedKVCache,
@@ -335,7 +335,7 @@ def _continue_one_sequence(prompt_cache: ModelCache) -> None:
 
 def _cache_for_forward(
     prompt_cache: ModelCache | list[Any], num_tokens: int
-) -> list[Any]:
+) -> ForwardBatch | list[Any]:
     """What the model gets as ``cache=`` for a forward of ``num_tokens`` tokens:
     the handles of a ModelCache, or the legacy caches themselves."""
     if isinstance(prompt_cache, ModelCache):

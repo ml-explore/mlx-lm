@@ -7,9 +7,50 @@ from mlx.utils import tree_flatten, tree_map
 
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, TokenSpan
 
-__all__ = ["LayerEntry", "ModelCache"]
+__all__ = ["LayerEntry", "HandleEntry", "ForwardBatch", "ModelCache"]
 
 LayerEntry = LayerCache | tuple[LayerCache, ...]
+HandleEntry = LayerCacheHandle | tuple[LayerCacheHandle, ...]
+
+
+class ForwardBatch(collections.abc.Sequence):
+    """One forward over every sequence: the handles to pass to the model, one per
+    layer entry (a tuple of handles for a tuple entry), and what they share. It
+    is read-only; a slice is a tuple of entries."""
+
+    def __init__(
+        self,
+        span: TokenSpan,
+        handles: collections.abc.Iterable[HandleEntry],
+    ):
+        # The handles keep the span, not the forward, so no cycle keeps them alive.
+        self._span = span
+        self._handles = tuple(handles)
+
+    def __getitem__(self, index: int | slice) -> HandleEntry | tuple[HandleEntry, ...]:
+        return self._handles[index]
+
+    def __len__(self) -> int:
+        return len(self._handles)
+
+    @property
+    def starts(self) -> tuple[int, ...]:
+        """Each sequence's length before the forward."""
+        return self._span.starts
+
+    @property
+    def num_tokens(self) -> int:
+        return self._span.num_tokens
+
+    @property
+    def offset(self) -> mx.array:
+        """The starts as an array, as RoPE takes them."""
+        return self._span.offset
+
+    def depends_on(self, array: mx.array) -> None:
+        """Evaluating any of the forward's caches evaluates ``array`` too."""
+        for _, handle in tree_flatten(self._handles):
+            handle.depends_on(array)
 
 
 class ModelCache:
@@ -67,11 +108,9 @@ class ModelCache:
         mx.eval(self.state)
         return target
 
-    def allocate_tokens(
-        self, *, num_tokens: int
-    ) -> list[LayerCacheHandle | tuple[LayerCacheHandle, ...]]:
+    def allocate_tokens(self, *, num_tokens: int) -> ForwardBatch:
         """Give every sequence ``num_tokens`` more tokens, which the next forward
-        writes. Returns the handles to pass to the model as ``cache=``."""
+        writes. Returns the forward to pass to the model as ``cache=``."""
         if num_tokens < 1:
             raise ValueError(f"A forward adds at least 1 token, not {num_tokens}.")
         if self.num_sequences == 0:
@@ -86,8 +125,7 @@ class ModelCache:
             max(most, length)
             for most, length in zip(self._longest, self._lengths, strict=True)
         )
-        # Some models extend the list of caches they get.
-        return list(handles)
+        return ForwardBatch(span, handles)
 
     def rollback(self, num_tokens: collections.abc.Sequence[int]) -> None:
         """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every

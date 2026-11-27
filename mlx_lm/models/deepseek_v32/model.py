@@ -49,7 +49,7 @@ class DeepseekV32Model(PipelineMixin, nn.Module):
         for layer, c in zip(self.pipeline_layers, cache):
             h = layer(h, mask, c)
 
-        # The send waits on the first of the last layer's caches.
+        # The send is tied to the last layer's first cache.
         send_cache = None
         if cache[-1] is not None:
             send_cache = cache[-1][0]
