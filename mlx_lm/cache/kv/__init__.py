@@ -1,7 +1,17 @@
 # Copyright © 2026 Apple Inc.
 
 from mlx_lm.cache.kv.cache import KVCache, KVCacheHandle
-from mlx_lm.cache.kv.encodings import Encoding, FullPrecisionEncoding, QuantizedEncoding
+from mlx_lm.cache.kv.encoding_policies import (
+    EncodeFrom,
+    EncodingPolicy,
+    StaticEncodingPolicy,
+    StorageUsage,
+)
+from mlx_lm.cache.kv.encodings import (
+    Encoding,
+    IdentityEncoding,
+    QuantizedEncoding,
+)
 from mlx_lm.cache.kv.storage import (
     DenseTokenStorage,
     PagedTokenStorage,
@@ -11,8 +21,12 @@ from mlx_lm.cache.kv.storage import (
 
 __all__ = [
     "Encoding",
-    "FullPrecisionEncoding",
+    "IdentityEncoding",
     "QuantizedEncoding",
+    "StorageUsage",
+    "EncodingPolicy",
+    "StaticEncodingPolicy",
+    "EncodeFrom",
     "TokenStorage",
     "DenseTokenStorage",
     "PagedTokenStorage",

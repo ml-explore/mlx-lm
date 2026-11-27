@@ -14,8 +14,9 @@ import mlx.nn as nn
 from mlx_lm.cache import (
     Allocator,
     DenseAllocator,
+    EncodeFrom,
     Encoding,
-    FullPrecisionEncoding,
+    IdentityEncoding,
     KVCache,
     KVCacheHandle,
     LayerCache,
@@ -28,6 +29,7 @@ from mlx_lm.cache import (
     QuantizedEncoding,
     StateCache,
     StateCacheHandle,
+    StaticEncodingPolicy,
     TransientAllocator,
 )
 from mlx_lm.models import cache as legacy_cache
@@ -41,13 +43,19 @@ def allocator_for(
     *,
     max_rollback: int = 0,
     block_size: int | None = None,
-    encoding: Encoding | None = None,
+    encoding: Encoding = IdentityEncoding(),
 ) -> Allocator:
-    """Dense storage, or paged storage when given a block size."""
+    """Dense storage, or paged storage when given a block size, with keys and
+    values in ``encoding``."""
+    encoding_policy = StaticEncodingPolicy(encoding=encoding)
     if block_size is None:
-        return DenseAllocator(max_rollback=max_rollback, encoding=encoding)
+        return DenseAllocator(
+            max_rollback=max_rollback, encoding_policy=encoding_policy
+        )
     return PagedAllocator(
-        block_size=block_size, max_rollback=max_rollback, encoding=encoding
+        block_size=block_size,
+        max_rollback=max_rollback,
+        encoding_policy=encoding_policy,
     )
 
 
@@ -77,7 +85,7 @@ def llama_layers(
     *,
     max_rollback: int = 0,
     block_size: int | None = None,
-    encoding: Encoding | None = None,
+    encoding: Encoding = IdentityEncoding(),
 ) -> list[LayerEntry]:
     """The caches of tiny_llama, with the storage and encoding a test asks for."""
     allocator = allocator_for(
@@ -337,6 +345,28 @@ def held_arrays(value: object) -> list[mx.array]:
     else:
         return []
     return [array for child in children for array in held_arrays(child)]
+
+
+def reference_attention(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    *,
+    start: int,
+    window: int | None,
+    num_sinks: int,
+) -> mx.array:
+    """One sequence's attention from ``start`` over all its keys and values so
+    far, [tokens, width]: a query sees each key before it that is in its window
+    or a sink."""
+    query_positions = (start + mx.arange(queries.shape[0]))[:, None]
+    key_positions = mx.arange(keys.shape[0])[None]
+    seen = key_positions <= query_positions
+    if window is not None:
+        in_window = key_positions > query_positions - window
+        seen = seen & (in_window | (key_positions < num_sinks))
+    scores = mx.where(seen, queries @ keys.T, -mx.inf)
+    return mx.softmax(scores, axis=-1) @ values
 
 
 def graph_size(arrays: Sequence[mx.array]) -> int:
@@ -727,7 +757,9 @@ class TestCache(unittest.TestCase):
             TransientAllocator().token_storage(
                 shapes={"keys": (1, 32)},
                 dtypes={"keys": mx.float32},
-                encoding=QuantizedEncoding(bits=8, group_size=32),
+                encoding_policy=StaticEncodingPolicy(
+                    encoding=QuantizedEncoding(bits=8, group_size=32)
+                ),
             )
 
     def test_state_refuses_rollback(self):
@@ -874,63 +906,33 @@ class TestCache(unittest.TestCase):
         self.assertEqual(cache.lengths, (2, 2))
 
     def test_copy_refusals(self):
-        cache = ModelCache(
-            [
-                KVCache(
-                    num_heads=1,
-                    key_dim=4,
-                    dtype=mx.float32,
-                    window=4,
-                    allocator=DenseAllocator(),
-                )
-            ]
-        )
-        cache.allocate_sequence()
+        def windowed(*, num_heads: int = 1, max_rollback: int = 0) -> ModelCache:
+            layer = KVCache(
+                num_heads=num_heads,
+                key_dim=4,
+                dtype=mx.float32,
+                window=4,
+                allocator=DenseAllocator(max_rollback=max_rollback),
+            )
+            cache = ModelCache([layer])
+            cache.allocate_sequence()
+            return cache
 
-        others = (
-            ModelCache(
-                [StateCache([(4,)], [mx.float32], allocator=DenseAllocator())]
-            ),  # another kind
-            ModelCache(
-                [
-                    KVCache(
-                        num_heads=1,
-                        key_dim=4,
-                        dtype=mx.float32,
-                        window=4,
-                        allocator=allocator_for(max_rollback=2),
-                    )
-                ]
-            ),
-            ModelCache(
-                [
-                    KVCache(
-                        num_heads=2,
-                        key_dim=4,
-                        dtype=mx.float32,
-                        window=4,
-                        allocator=DenseAllocator(),
-                    )
-                ]
-            ),  # other heads
-            ModelCache(
-                [
-                    KVCache(
-                        num_heads=1,
-                        key_dim=4,
-                        dtype=mx.float32,
-                        window=4,
-                        allocator=DenseAllocator(),
-                    )
-                ]
-            ),
+        states = ModelCache(
+            [StateCache([(4,)], [mx.float32], allocator=DenseAllocator())]
         )
-        for other in others:
-            other.allocate_sequence()
+        states.allocate_sequence()
 
-        for other, sequence in zip(others, (0, 0, 0, 1), strict=True):
-            with self.assertRaises(ValueError):
-                cache.copy_sequence_from(other, sequence=sequence)
+        cache = windowed()
+        refused = {
+            "another kind": (states, 0),
+            "other rollback room": (windowed(max_rollback=2), 0),
+            "other heads": (windowed(num_heads=2), 0),
+            "no such sequence": (windowed(), 1),
+        }
+        for reason, (source, sequence) in refused.items():
+            with self.subTest(reason), self.assertRaises(ValueError):
+                cache.copy_sequence_from(source, sequence=sequence)
         self.assertEqual(cache.num_sequences, 1)  # the refused copies changed nothing
 
     def test_deep_copy(self):
@@ -1021,11 +1023,11 @@ class TestCache(unittest.TestCase):
         (handle,) = prefill.allocate_tokens(num_tokens=5)
         handle.update_and_fetch(prompt, prompt)
 
-        # From 8 bits into full precision and into 4 bits; the next forward
+        # From 8 bits into the identity and into 4 bits; the next forward
         # reads the copied keys back.
         expected = mx.concatenate([prompt, token], axis=2)
         targets = (
-            (FullPrecisionEncoding(), 0.05),
+            (IdentityEncoding(), 0.05),
             (QuantizedEncoding(bits=4, group_size=32), 0.5),
         )
         for encoding, atol in targets:
@@ -1034,6 +1036,187 @@ class TestCache(unittest.TestCase):
             (handle,) = cache.allocate_tokens(num_tokens=1)
             keys, _ = handle.update_and_fetch(token, token)
             self.assertTrue(mx.allclose(encoding.decode(keys), expected, atol=atol))
+
+    def check_attention(
+        self,
+        allocator: Allocator,
+        *,
+        window: int | None,
+        num_sinks: int,
+        atol: float = 1e-5,
+    ) -> None:
+        """Forwards, rollbacks and a copy on two sequences of one layer, checking
+        each forward's attention against ``reference_attention``."""
+
+        def one_layer() -> ModelCache:
+            layer = KVCache(
+                num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator
+            )
+            return ModelCache([layer])
+
+        cache = one_layer()
+        cache.allocate_sequences(num_sequences=2)
+        history = [(mx.zeros((0, 32)), mx.zeros((0, 32))) for _ in range(2)]
+        # A rollback makes the starts differ, and 11 tokens overflow the ring.
+        schedule = [3, 2, (0, 1), 1, 1, 1, 1, 1, 1, 11, 1, (2, 1), 3, "copy", 1, 4]
+        for step in schedule:
+            if step == "copy":
+                # Sequence 1 becomes a copy of sequence 0, through another cache.
+                other = one_layer()
+                other.copy_sequence_from(cache, sequence=0)
+                cache.free_sequences((1,))
+                cache.copy_sequence_from(other, sequence=0)
+                history[1] = history[0]
+                continue
+            if isinstance(step, tuple):
+                cache.rollback(step)
+                history = [
+                    (keys[: len(keys) - count], values[: len(values) - count])
+                    for (keys, values), count in zip(history, step, strict=True)
+                ]
+                continue
+
+            starts = cache.lengths
+            (handle,) = cache.allocate_tokens(num_tokens=step)
+            queries = mx.random.normal((2, 1, step, 32))
+            keys = mx.random.normal((2, 1, step, 32))
+            values = mx.random.normal((2, 1, step, 32))
+            stored = handle.update_and_fetch(keys, values)
+            mask = handle.make_mask(step)
+            output = handle.attention(queries, *stored, scale=1.0, mask=mask)
+            for i in range(2):
+                history[i] = (
+                    mx.concatenate([history[i][0], keys[i, 0]]),
+                    mx.concatenate([history[i][1], values[i, 0]]),
+                )
+                expected = reference_attention(
+                    queries[i, 0],
+                    *history[i],
+                    start=starts[i],
+                    window=window,
+                    num_sinks=num_sinks,
+                )
+                self.assertTrue(mx.allclose(output[i, 0], expected, atol=atol))
+
+    def test_capped_caches_keep_sinks(self):
+        # Under max_kv_size a layer keeps its first num_sinks positions and the
+        # last max_kv_size - num_sinks; the sinks may outnumber the window.
+        for max_kv_size, num_sinks in ((8, 2), (6, 4), (12, 0)):
+            allocator = DenseAllocator(
+                max_rollback=2, max_kv_size=max_kv_size, num_sinks=num_sinks
+            )
+            with self.subTest(max_kv_size=max_kv_size, num_sinks=num_sinks):
+                self.check_attention(
+                    allocator, window=max_kv_size - num_sinks, num_sinks=num_sinks
+                )
+        # Paged storage caps without sinks.
+        paged = PagedAllocator(
+            block_size=BLOCK_SIZE, max_rollback=2, max_kv_size=7, num_sinks=0
+        )
+        self.check_attention(paged, window=7, num_sinks=0)
+
+    def test_encode_from(self):
+        # As written until a sequence holds 6 tokens, then 8 bits.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        policy = EncodeFrom(length=6, encoding=q8)
+        allocators = (
+            DenseAllocator(max_rollback=2, encoding_policy=policy),
+            PagedAllocator(
+                block_size=BLOCK_SIZE, max_rollback=2, encoding_policy=policy
+            ),
+        )
+        identity = IdentityEncoding()
+        for allocator in allocators:
+            layer = KVCache(
+                num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator
+            )
+            (storage,) = layer.storages
+            cache = ModelCache([layer])
+            cache.allocate_sequence()
+            encodings = []
+            for _ in range(4):
+                (handle,) = cache.allocate_tokens(num_tokens=2)
+                x = mx.random.normal((1, 1, 2, 32))
+                handle.update_and_fetch(x, x)
+                encodings.append(storage.encoding)
+            self.assertEqual(encodings, [identity, identity, q8, q8])
+
+        # Attention stays within 8-bit error, before and after the switch.
+        allocator = allocators[0]
+        self.check_attention(allocator, window=None, num_sinks=0, atol=0.1)
+
+        # A copy of a sequence that long converts on its way in.
+        layer = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator)
+        ModelCache([layer]).copy_sequence_from(cache, sequence=0)
+        self.assertEqual(layer.storages[0].encoding, q8)
+
+        # It stays encoded when a rollback takes the sequence below the length.
+        layer = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator)
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        (handle,) = cache.allocate_tokens(num_tokens=6)
+        x = mx.random.normal((1, 1, 6, 32))
+        handle.update_and_fetch(x, x)
+        cache.rollback((2,))
+        (handle,) = cache.allocate_tokens(num_tokens=1)
+        handle.update_and_fetch(x[:, :, :1], x[:, :, :1])
+        self.assertEqual(layer.storages[0].encoding, q8)
+
+    def test_convert(self):
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        layer = KVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, allocator=DenseAllocator()
+        )
+        (storage,) = layer.storages
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        (handle,) = cache.allocate_tokens(num_tokens=5)
+        keys = mx.random.normal((1, 1, 5, 32))
+        handle.update_and_fetch(keys, keys)
+
+        storage.convert(q8)
+        self.assertEqual(storage.encoding, q8)
+        self.assertEqual(layer.state[0].dtype, mx.uint32)
+        storage.convert(IdentityEncoding())
+        restored = layer.state[0][:, :, :5]
+        self.assertTrue(mx.allclose(restored, keys, atol=0.05))
+
+        # Transient storage keeps rows as given.
+        transient = TransientAllocator().token_storage(
+            shapes={"keys": (1, 32)},
+            dtypes={"keys": mx.float32},
+            encoding_policy=StaticEncodingPolicy(encoding=IdentityEncoding()),
+        )
+        with self.assertRaises(ValueError):
+            transient.convert(q8)
+
+    def test_allocator_arguments_are_checked(self):
+        refused = (
+            {"max_rollback": -1},
+            {"num_sinks": -1},
+            {"max_kv_size": 4, "num_sinks": 4},
+        )
+        for arguments in refused:
+            with self.subTest(**arguments), self.assertRaises(ValueError):
+                DenseAllocator(**arguments)
+        for arguments in ({"block_size": 0}, {"block_size": 4, "max_kv_size": 8}):
+            with self.subTest(**arguments), self.assertRaises(ValueError):
+                PagedAllocator(**arguments)
+        with self.assertRaises(ValueError):
+            EncodeFrom(length=-1, encoding=QuantizedEncoding())
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            DenseAllocator().max_rollback = 2
+
+        # A cap leaves smaller windows alone.
+        layer = KVCache(
+            num_heads=1,
+            key_dim=4,
+            dtype=mx.float32,
+            window=3,
+            allocator=DenseAllocator(max_kv_size=8),
+        )
+        (storage,) = layer.storages
+        self.assertEqual((storage.window, storage.num_sinks), (3, 0))
 
     def test_storage_grows_and_shrinks(self):
         layer = KVCache(

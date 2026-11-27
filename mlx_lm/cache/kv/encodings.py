@@ -6,14 +6,14 @@ from typing import Generic, TypeVar
 
 import mlx.core as mx
 
-__all__ = ["Encoded", "Encoding", "FullPrecisionEncoding", "QuantizedEncoding"]
+__all__ = ["Encoded", "Encoding", "IdentityEncoding", "QuantizedEncoding"]
 
 Encoded = TypeVar("Encoded", mx.array, tuple[mx.array, ...])
 
 
 class Encoding(abc.ABC, Generic[Encoded]):
-    """How keys or values are stored: encoded from full precision, and decoded
-    back."""
+    """How keys or values are stored: encoded from the arrays a layer writes,
+    and decoded back."""
 
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
@@ -26,8 +26,8 @@ class Encoding(abc.ABC, Generic[Encoded]):
 
 
 @dataclasses.dataclass(frozen=True)
-class FullPrecisionEncoding(Encoding[mx.array]):
-    """Keys and values as they are."""
+class IdentityEncoding(Encoding[mx.array]):
+    """Keys and values as written, in the layer's dtype."""
 
     def encode(self, array: mx.array) -> mx.array:
         return array

@@ -28,7 +28,13 @@ import numpy as np
 from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
-from .cache import DenseAllocator, ModelCache, ModelCacheHandle
+from .cache import (
+    DenseAllocator,
+    EncodeFrom,
+    ModelCache,
+    ModelCacheHandle,
+    QuantizedEncoding,
+)
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
     QuantizedKVCache,
@@ -315,7 +321,8 @@ class GenerationResponse:
 
 
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
-    if kv_bits is None:
+    # A ModelCache converts itself, as its allocator says.
+    if kv_bits is None or isinstance(prompt_cache, ModelCache):
         return
     for e, c in enumerate(prompt_cache):
         if hasattr(c, "to_quantized") and c.offset >= quantized_kv_start:
@@ -350,6 +357,26 @@ def _cache_state(
     if isinstance(prompt_cache, ModelCache):
         return prompt_cache.state
     return [c.state for c in prompt_cache]
+
+
+def _allocator(
+    *,
+    max_rollback: int = 0,
+    max_kv_size: int | None,
+    kv_bits: int | None,
+    kv_group_size: int,
+    quantized_kv_start: int,
+) -> DenseAllocator:
+    """The allocator for generate's options: a size cap, and keys and values
+    quantized once a sequence holds ``quantized_kv_start`` tokens."""
+    if kv_bits is None:
+        return DenseAllocator(max_rollback=max_rollback, max_kv_size=max_kv_size)
+    quantized = QuantizedEncoding(bits=kv_bits, group_size=kv_group_size)
+    return DenseAllocator(
+        max_rollback=max_rollback,
+        max_kv_size=max_kv_size,
+        encoding_policy=EncodeFrom(length=quantized_kv_start, encoding=quantized),
+    )
 
 
 def _rollback(prompt_cache: ModelCache | list[Any], num_tokens: int) -> None:
@@ -394,9 +421,9 @@ def generate_step(
           entries (except the first 4 tokens) will be overwritten.
         prompt_cache (ModelCache or List[Any], optional): A pre-computed prompt
           cache, updated in place: a ``ModelCache`` holding no sequence or the
-          one to continue, or a list of legacy caches. Default: a new
-          ``model.create_cache()``, or the legacy caches with ``kv_bits`` or
-          ``max_kv_size``.
+          one to continue, or a list of legacy caches. Default: a new cache
+          with ``max_kv_size`` and ``kv_bits``; a given ``ModelCache`` has them
+          from its allocator.
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
@@ -427,19 +454,21 @@ def generate_step(
 
     tokens = None
 
-    # Create the KV cache for generation. Quantized and size-capped caches are
-    # still the legacy ones.
     if prompt_cache is None:
-        if kv_bits is None and max_kv_size is None:
-            prompt_cache = model.create_cache()
-        else:
-            prompt_cache = make_prompt_cache(model, max_kv_size=max_kv_size)
-    if isinstance(prompt_cache, ModelCache):
+        allocator = _allocator(
+            max_kv_size=max_kv_size,
+            kv_bits=kv_bits,
+            kv_group_size=kv_group_size,
+            quantized_kv_start=quantized_kv_start,
+        )
+        prompt_cache = model.create_cache(allocator=allocator)
+    elif isinstance(prompt_cache, ModelCache):
         if kv_bits is not None or max_kv_size is not None:
             raise ValueError(
-                "kv_bits and max_kv_size are for the legacy caches: a "
-                "ModelCache keeps the layout it was created with."
+                "A given ModelCache has its size cap and encoding from its "
+                "allocator: give max_kv_size and kv_bits to that instead."
             )
+    if isinstance(prompt_cache, ModelCache):
         _continue_one_sequence(prompt_cache)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
@@ -581,7 +610,7 @@ def speculative_generate_step(
         prompt_cache (ModelCache or List[Any], optional): The model's cache, as for
           :func:`generate_step`, able to roll back ``num_draft_tokens``; or a
           list of trimmable legacy caches for both models. Default: a new
-          ``ModelCache``, or the legacy caches with ``kv_bits``.
+          ``ModelCache`` with ``kv_bits``.
         drafter_cache (ModelCache, optional): The draft model's cache, able to
           roll back ``num_draft_tokens - 1``. Default: a new one, when
           ``prompt_cache`` is a ``ModelCache``.
@@ -600,24 +629,25 @@ def speculative_generate_step(
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
 
-    # Create the KV caches for generation. Quantized caches are still the legacy
-    # ones.
-    if prompt_cache is None and kv_bits is None:
-        prompt_cache = model.create_cache(
-            allocator=DenseAllocator(max_rollback=num_draft_tokens)
+    allocator = _allocator(
+        max_rollback=num_draft_tokens,
+        max_kv_size=None,
+        kv_bits=kv_bits,
+        kv_group_size=kv_group_size,
+        quantized_kv_start=quantized_kv_start,
+    )
+    if prompt_cache is None:
+        prompt_cache = model.create_cache(allocator=allocator)
+    elif isinstance(prompt_cache, ModelCache) and kv_bits is not None:
+        raise ValueError(
+            "A given ModelCache has its encoding from its allocator: give "
+            "kv_bits to that instead."
         )
     if isinstance(prompt_cache, ModelCache):
-        if kv_bits is not None:
-            raise ValueError(
-                "kv_bits is for the legacy caches: a ModelCache keeps the "
-                "layout it was created with."
-            )
         model_cache = prompt_cache
         draft_cache = drafter_cache
         if draft_cache is None:
-            draft_cache = draft_model.create_cache(
-                allocator=DenseAllocator(max_rollback=num_draft_tokens)
-            )
+            draft_cache = draft_model.create_cache(allocator=allocator)
 
         # The model drops up to every draft token, the drafter one fewer.
         needs = ((model_cache, num_draft_tokens), (draft_cache, num_draft_tokens - 1))
@@ -635,12 +665,8 @@ def speculative_generate_step(
             "legacy caches holds both models' caches."
         )
     else:
-        if prompt_cache is None:
-            model_cache = make_prompt_cache(model)
-            draft_cache = make_prompt_cache(draft_model)
-        else:
-            model_cache = prompt_cache[: len(model.layers)]
-            draft_cache = prompt_cache[len(model.layers) :]
+        model_cache = prompt_cache[: len(model.layers)]
+        draft_cache = prompt_cache[len(model.layers) :]
 
         if not can_trim_prompt_cache(model_cache):
             types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
