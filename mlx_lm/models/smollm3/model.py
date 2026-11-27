@@ -38,6 +38,11 @@ class Model(BaseModel):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
     ):
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.forward_without_cache(
+                num_sequences=batch.shape[0], num_tokens=batch.shape[1]
+            )
         out = self.model(inputs, cache, input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)

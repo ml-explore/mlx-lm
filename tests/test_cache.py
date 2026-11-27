@@ -28,6 +28,7 @@ from mlx_lm.cache import (
     QuantizedEncoding,
     StateCache,
     StateCacheHandle,
+    TransientAllocator,
 )
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
@@ -687,6 +688,47 @@ class TestCache(unittest.TestCase):
         self.assertGreater(graph_size([sent]), 0)
         mx.eval(cache.state)
         self.assertEqual(graph_size([sent]), 0)
+
+    def test_forward_without_cache(self):
+        # Transient storage gives what an empty cache gives, past llama's
+        # window and with states too, and a forward given no cache runs on it.
+        inputs = mx.array(tokens(2, 7))
+
+        def logits(model: nn.Module, allocator: Allocator) -> mx.array:
+            cache = model.create_cache(allocator=allocator)
+            cache.allocate_sequences(num_sequences=2)
+            return model(inputs, cache=cache.allocate_tokens(num_tokens=7))
+
+        for model in (self.llama, self.qwen3_next):
+            dense = logits(model, DenseAllocator())
+            self.assertTrue(mx.array_equal(logits(model, TransientAllocator()), dense))
+
+        expected = logits(self.llama, DenseAllocator())
+        self.assertTrue(mx.array_equal(self.llama(inputs), expected))
+
+    def test_transient_refusals(self):
+        # Transient storage keeps nothing, holds one forward from position 0
+        # and takes no copies.
+        inputs = mx.array(tokens(2, 7))
+        cache = self.llama.create_cache(allocator=TransientAllocator())
+        cache.allocate_sequences(num_sequences=2)
+        self.llama(inputs, cache=cache.allocate_tokens(num_tokens=7))
+        self.assertEqual(cache.nbytes, 0)
+        with self.assertRaises(ValueError):
+            self.llama(inputs[:, :1], cache=cache.allocate_tokens(num_tokens=1))
+
+        dense = self.llama.create_cache()
+        dense.allocate_sequence()
+        for target, source in ((cache, dense), (dense, cache)):
+            with self.assertRaises(ValueError):
+                target.copy_sequence_from(source, sequence=0)
+
+        with self.assertRaises(ValueError):
+            TransientAllocator().token_storage(
+                shapes={"keys": (1, 32)},
+                dtypes={"keys": mx.float32},
+                encoding=QuantizedEncoding(bits=8, group_size=32),
+            )
 
     def test_state_refuses_rollback(self):
         sequences = Sequences(

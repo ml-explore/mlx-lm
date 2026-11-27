@@ -66,6 +66,11 @@ class Model(BaseModel):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
     ):
+        if cache is None:
+            batch = input_embeddings if input_embeddings is not None else inputs
+            cache = self.forward_without_cache(
+                num_sequences=batch.shape[0], num_tokens=batch.shape[1]
+            )
         language_model = self.model.language_model
         out = language_model(inputs, cache, input_embeddings)
         if self.args.text.tie_word_embeddings:

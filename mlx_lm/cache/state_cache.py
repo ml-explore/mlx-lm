@@ -36,10 +36,15 @@ class StateStorage(Storage):
         ]
 
     def allocate_sequences(self, num_sequences: int) -> None:
-        self._states = [
-            mx.concatenate([state, mx.zeros((num_sequences, *shape), state.dtype)])
-            for state, shape in zip(self._states, self._shapes, strict=True)
-        ]
+        states = []
+        for state, shape in zip(self._states, self._shapes, strict=True):
+            added = mx.zeros((num_sequences, *shape), state.dtype)
+            # Concatenating onto no sequences would copy the zeros once more.
+            if state.shape[0] == 0:
+                states.append(added)
+            else:
+                states.append(mx.concatenate([state, added]))
+        self._states = states
 
     def copy_sequences(
         self,

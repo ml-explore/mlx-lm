@@ -6,10 +6,15 @@ from typing import Mapping, Sequence
 import mlx.core as mx
 
 from mlx_lm.cache.kv.encodings import Encoding, FullPrecisionEncoding
-from mlx_lm.cache.kv.storage import DenseTokenStorage, PagedTokenStorage, TokenStorage
+from mlx_lm.cache.kv.storage import (
+    DenseTokenStorage,
+    PagedTokenStorage,
+    TokenStorage,
+    TransientTokenStorage,
+)
 from mlx_lm.cache.state_cache import StateStorage
 
-__all__ = ["Allocator", "DenseAllocator", "PagedAllocator"]
+__all__ = ["Allocator", "DenseAllocator", "PagedAllocator", "TransientAllocator"]
 
 
 class Allocator(abc.ABC):
@@ -113,4 +118,31 @@ class PagedAllocator(Allocator):
             max_rollback=self._max_rollback,
             encoding=encoding,
             block_size=self._block_size,
+        )
+
+
+class TransientAllocator(Allocator):
+    """Storage for one forward from position 0 that keeps nothing: what a model
+    runs on without a cache."""
+
+    def __init__(self):
+        super().__init__()
+
+    def token_storage(
+        self,
+        *,
+        shapes: Mapping[str, tuple[int, int]],
+        dtypes: Mapping[str, mx.Dtype],
+        window: int | None = None,
+        encoding: Encoding | None = None,
+    ) -> TokenStorage:
+        if encoding is not None and not isinstance(encoding, FullPrecisionEncoding):
+            raise ValueError(
+                f"A transient storage keeps rows as given, not in {encoding}."
+            )
+        return TransientTokenStorage(
+            shapes=shapes,
+            dtypes=dtypes,
+            window=window,
+            encoding=FullPrecisionEncoding(),
         )
