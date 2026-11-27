@@ -53,6 +53,10 @@ class TokenSpan:
         default_factory=dict, init=False, repr=False
     )
 
+    @property
+    def num_sequences(self) -> int:
+        return len(self.starts)
+
     @functools.cached_property
     def offset(self) -> mx.array:
         """``starts`` as an array, as models use it."""

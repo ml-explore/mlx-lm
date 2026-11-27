@@ -11,7 +11,12 @@ from mlx.utils import tree_map
 from mlx_lm.cache.kv.encodings import Encoded, Encoding
 from mlx_lm.cache.layer_cache import Storage, TokenSpan, check_array, leaves
 
-__all__ = ["TokenStorage", "DenseTokenStorage", "PagedTokenStorage"]
+__all__ = [
+    "TokenStorage",
+    "DenseTokenStorage",
+    "PagedTokenStorage",
+    "TransientTokenStorage",
+]
 
 # Rows, and the dense buffers that hold them, are [sequences, heads, tokens,
 # width].
@@ -112,7 +117,7 @@ class TokenStorage(Storage, Generic[Encoded]):
         as ``key_positions`` says."""
         encoded = {name: self._encoding.encode(array) for name, array in rows.items()}
         self._check_rows(
-            encoded, num_sequences=len(span.starts), num_tokens=span.num_tokens
+            encoded, num_sequences=span.num_sequences, num_tokens=span.num_tokens
         )
         return self._write(span, encoded)
 
@@ -302,8 +307,7 @@ class DenseTokenStorage(TokenStorage[Encoded]):
 
         end = max(span.starts) + span.num_tokens
         if self._ring_size is None or end <= self._ring_size:
-            num_sequences = len(span.starts)
-            return mx.broadcast_to(mx.arange(end), (num_sequences, end))
+            return mx.broadcast_to(mx.arange(end), (span.num_sequences, end))
 
         # Each slot's latest position up to the last query; negative if unwritten.
         slots = mx.arange(self._ring_size)
@@ -694,3 +698,82 @@ class PagedTokenStorage(TokenStorage[Encoded]):
             for table in self._tables
         ]
         self._free = []
+
+
+class TransientTokenStorage(TokenStorage[Encoded]):
+    """The rows of one forward from position 0, as a model runs without a
+    cache: ``write`` returns them as given and keeps nothing. It refuses
+    copies, and forwards that start anywhere else."""
+
+    def __init__(
+        self,
+        *,
+        shapes: Mapping[str, tuple[int, int]],
+        dtypes: Mapping[str, mx.Dtype],
+        window: int | None,
+        encoding: Encoding[Encoded],
+    ):
+        super().__init__(
+            shapes=shapes,
+            dtypes=dtypes,
+            window=window,
+            max_rollback=0,
+            encoding=encoding,
+        )
+        self._count = 0
+
+    def allocate_sequences(self, num_sequences: int) -> None:
+        self._count += num_sequences
+
+    def copy_sequences(
+        self,
+        *,
+        source: Storage,
+        sequences: tuple[int, ...],
+        lengths: tuple[int, ...],
+    ) -> None:
+        del source, sequences, lengths
+        raise ValueError("A transient storage holds one forward; it takes no copies.")
+
+    def aligned_key_range(self, span: TokenSpan) -> tuple[int, int] | None:
+        self._check_from_start(span)
+        return 0, span.num_tokens
+
+    def depends_on(self, array: mx.array) -> None:
+        # Nothing is kept for later.
+        del array
+
+    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
+        self._count = len(sequences)
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return ()
+
+    def _key_positions(self, span: TokenSpan) -> mx.array:
+        self._check_from_start(span)
+        shape = (span.num_sequences, span.num_tokens)
+        return mx.broadcast_to(mx.arange(span.num_tokens), shape)
+
+    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+        del sequence, start, stop
+        raise ValueError("A transient storage keeps no rows to copy.")
+
+    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
+        del sequence, start, rows
+        raise ValueError("A transient storage holds one forward; it takes no copies.")
+
+    @property
+    def _num_sequences(self) -> int:
+        return self._count
+
+    def _write(self, span: TokenSpan, rows: dict[str, Encoded]) -> dict[str, Encoded]:
+        self._check_from_start(span)
+        return rows
+
+    def _check_from_start(self, span: TokenSpan) -> None:
+        if any(span.starts):
+            raise ValueError(
+                "A transient storage holds one forward from position 0, not "
+                f"one from {span.starts}."
+            )

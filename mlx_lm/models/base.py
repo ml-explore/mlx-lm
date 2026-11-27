@@ -8,7 +8,14 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from mlx_lm.cache import Allocator, DenseAllocator, LayerEntry, ModelCache
+from mlx_lm.cache import (
+    Allocator,
+    DenseAllocator,
+    ForwardBatch,
+    LayerEntry,
+    ModelCache,
+    TransientAllocator,
+)
 
 __all__ = [
     "BaseModel",
@@ -43,6 +50,15 @@ class BaseModel(nn.Module):
         return ModelCache(
             self.layer_caches(dtype=self.compute_dtype, allocator=allocator)
         )
+
+    def forward_without_cache(
+        self, *, num_sequences: int, num_tokens: int
+    ) -> ForwardBatch:
+        """What a forward given no cache runs on: storage for that one forward,
+        which keeps nothing, so that it runs the same code as with a cache."""
+        cache = self.create_cache(allocator=TransientAllocator())
+        cache.allocate_sequences(num_sequences=num_sequences)
+        return cache.allocate_tokens(num_tokens=num_tokens)
 
     def layer_caches(
         self, *, dtype: mx.Dtype, allocator: Allocator

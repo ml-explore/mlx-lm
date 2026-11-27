@@ -1,6 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from mlx_lm.cache.allocators import Allocator, DenseAllocator, PagedAllocator
+from mlx_lm.cache.allocators import (
+    Allocator,
+    DenseAllocator,
+    PagedAllocator,
+    TransientAllocator,
+)
 from mlx_lm.cache.kv import (
     DenseTokenStorage,
     Encoding,
@@ -10,6 +15,7 @@ from mlx_lm.cache.kv import (
     PagedTokenStorage,
     QuantizedEncoding,
     TokenStorage,
+    TransientTokenStorage,
 )
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage, TokenSpan
 from mlx_lm.cache.model_cache import ForwardBatch, HandleEntry, LayerEntry, ModelCache
@@ -26,6 +32,7 @@ __all__ = [
     "TokenStorage",
     "DenseTokenStorage",
     "PagedTokenStorage",
+    "TransientTokenStorage",
     "KVCacheHandle",
     "KVCache",
     "StateStorage",
@@ -34,6 +41,7 @@ __all__ = [
     "Allocator",
     "DenseAllocator",
     "PagedAllocator",
+    "TransientAllocator",
     "LayerEntry",
     "HandleEntry",
     "ForwardBatch",
