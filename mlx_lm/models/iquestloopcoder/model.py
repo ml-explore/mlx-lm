@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_linear
 
-from mlx_lm.cache import LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -176,7 +176,7 @@ class Model(BaseModel):
         ]
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, max_rollback: int = 0
+        self, *, dtype: mx.Dtype, allocator: Allocator
     ) -> list[LayerEntry]:
         """The layers run twice; the second loop keeps a window."""
         window = self.model.loop_window_size
@@ -184,8 +184,8 @@ class Model(BaseModel):
         first_loop: list[LayerEntry] = []
         second_loop: list[LayerEntry] = []
         for layer in self.layers:
-            first_loop.append(layer.layer_cache(dtype=dtype, max_rollback=max_rollback))
+            first_loop.append(layer.layer_cache(dtype=dtype, allocator=allocator))
             second_loop.append(
-                layer.layer_cache(dtype=dtype, max_rollback=max_rollback, window=window)
+                layer.layer_cache(dtype=dtype, allocator=allocator, window=window)
             )
         return first_loop + second_loop

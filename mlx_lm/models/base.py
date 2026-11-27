@@ -8,7 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from mlx_lm.cache import LayerEntry, ModelCache
+from mlx_lm.cache import Allocator, DenseAllocator, LayerEntry, ModelCache
 
 __all__ = [
     "BaseModel",
@@ -35,23 +35,24 @@ class BaseModel(nn.Module):
 
     model_args: type[BaseModelArgs]
 
-    def create_cache(self, *, max_rollback: int = 0) -> ModelCache:
-        """An empty cache for this model's layers, each able to roll back
-        ``max_rollback`` tokens."""
+    def create_cache(self, *, allocator: Allocator | None = None) -> ModelCache:
+        """An empty cache for this model's layers, with storages from
+        ``allocator``: dense, with no rollback room, when None."""
+        if allocator is None:
+            allocator = DenseAllocator()
         return ModelCache(
-            self.layer_caches(dtype=self.compute_dtype, max_rollback=max_rollback)
+            self.layer_caches(dtype=self.compute_dtype, allocator=allocator)
         )
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, max_rollback: int = 0
+        self, *, dtype: mx.Dtype, allocator: Allocator
     ) -> list[LayerEntry]:
         """A cache for each of ``self.layers``, the one its ``layer_cache``
         gives, for a model computing in ``dtype``, usually ``compute_dtype``.
         Models whose forward pairs caches with layers differently override
         this."""
         return [
-            layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
-            for layer in self.layers
+            layer.layer_cache(dtype=dtype, allocator=allocator) for layer in self.layers
         ]
 
     @property

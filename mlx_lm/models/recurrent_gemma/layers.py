@@ -6,7 +6,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 
@@ -196,10 +196,11 @@ class RecurrentBlock(nn.Module):
 
         return x
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> StateCache:
-        del max_rollback
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         conv_window = (self.conv1d_temporal_width - 1, self.lru_width)
-        return StateCache((conv_window, (self.lru_width,)), (dtype, dtype))
+        return StateCache(
+            (conv_window, (self.lru_width,)), (dtype, dtype), allocator=allocator
+        )
 
 
 class LocalAttentionBlock(nn.Module):
@@ -253,13 +254,13 @@ class LocalAttentionBlock(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         return KVCache(
             num_heads=1,
             key_dim=self.head_dim,
             dtype=dtype,
             window=self.window_size,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -356,8 +357,8 @@ class ResidualBlock(nn.Module):
 
         return x
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
-        return self.temporal_block.layer_cache(dtype=dtype, max_rollback=max_rollback)
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+        return self.temporal_block.layer_cache(dtype=dtype, allocator=allocator)
 
 
 class Griffin(nn.Module):

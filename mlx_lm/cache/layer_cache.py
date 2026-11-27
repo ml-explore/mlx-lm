@@ -14,6 +14,7 @@ __all__ = [
     "check_array",
     "TokenSpan",
     "LayerCacheHandle",
+    "Storage",
     "LayerCache",
 ]
 
@@ -65,30 +66,25 @@ class LayerCacheHandle(abc.ABC):
         """Evaluating the cache evaluates ``array`` too."""
 
 
-class LayerCache(abc.ABC):
-    """One layer's storage. A rollback only shortens the lengths, so a layer
-    that must undo something does it when it makes the next handle."""
+class Storage(abc.ABC):
+    """A layer's arrays for every sequence: what ``ModelCache`` allocates,
+    copies, keeps and rolls back. A rollback only shortens the lengths, so
+    storage that must undo something does it at the next forward."""
 
     @abc.abstractmethod
-    def allocate_sequence(self) -> None:
-        """Allocate a sequence after the others."""
+    def allocate_sequences(self, num_sequences: int) -> None:
+        """Allocate ``num_sequences`` sequences after the others."""
 
     @abc.abstractmethod
-    def copy_sequence(
-        self, *, source: "LayerCache", source_sequence: int, length: int
+    def copy_sequences(
+        self,
+        *,
+        source: "Storage",
+        sequences: tuple[int, ...],
+        lengths: tuple[int, ...],
     ) -> None:
-        """Copy ``source``'s ``source_sequence``, which holds ``length`` tokens,
-        into the last sequence."""
-
-    @abc.abstractmethod
-    def handle(self, span: TokenSpan) -> LayerCacheHandle:
-        """Return the handle the model uses during the forward."""
-
-    @property
-    @abc.abstractmethod
-    def max_rollback(self) -> int | None:
-        """How far below the longest it has been a sequence can roll back; None
-        for no limit."""
+        """Copy ``source``'s ``sequences``, which hold ``lengths`` tokens, into
+        the last ``len(sequences)`` sequences, in order."""
 
     @abc.abstractmethod
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
@@ -96,9 +92,36 @@ class LayerCache(abc.ABC):
 
     @property
     @abc.abstractmethod
+    def max_rollback(self) -> int | None:
+        """How far below the longest it has been a sequence can roll back; None
+        for no limit."""
+
+    @property
+    @abc.abstractmethod
     def state(self) -> tuple[mx.array, ...]:
-        """The arrays the cache holds, to evaluate or measure."""
+        """The arrays held, to evaluate or measure."""
 
     @property
     def nbytes(self) -> int:
         return sum(array.nbytes for array in self.state)
+
+
+class LayerCache(abc.ABC):
+    """A layer's cache: its storages, and the handle its layer uses during a
+    forward."""
+
+    @property
+    @abc.abstractmethod
+    def storages(self) -> tuple[Storage, ...]: ...
+
+    @abc.abstractmethod
+    def handle(self, span: TokenSpan) -> LayerCacheHandle:
+        """Return the handle the model uses during the forward."""
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return tuple(array for storage in self.storages for array in storage.state)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(storage.nbytes for storage in self.storages)

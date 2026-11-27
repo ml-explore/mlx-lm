@@ -1,18 +1,19 @@
 # Copyright © 2026 Apple Inc.
 
-import collections.abc
 import copy
 import dataclasses
 import functools
 import io
 import math
 import unittest
-from typing import Callable
+from typing import Callable, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
+    Allocator,
+    DenseAllocator,
     Encoding,
     ForwardBatch,
     KVCache,
@@ -21,16 +22,31 @@ from mlx_lm.cache import (
     LayerCacheHandle,
     LayerEntry,
     ModelCache,
+    PagedAllocator,
+    PagedTokenStorage,
     QuantizedEncoding,
     StateCache,
     StateCacheHandle,
 )
-from mlx_lm.cache.kv.storage import PagedKVStorage
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
 
 # Small blocks, so that tiny sequences cross block edges.
 BLOCK_SIZE = 4
+
+
+def allocator_for(
+    *,
+    max_rollback: int = 0,
+    block_size: int | None = None,
+    encoding: Encoding | None = None,
+) -> Allocator:
+    """Dense storage, or paged storage when given a block size."""
+    if block_size is None:
+        return DenseAllocator(max_rollback=max_rollback, encoding=encoding)
+    return PagedAllocator(
+        block_size=block_size, max_rollback=max_rollback, encoding=encoding
+    )
 
 
 def tiny_llama(sliding_window=4, hidden_size=64):
@@ -62,6 +78,9 @@ def llama_layers(
     encoding: Encoding | None = None,
 ) -> list[LayerEntry]:
     """The caches of tiny_llama, with the storage and encoding a test asks for."""
+    allocator = allocator_for(
+        max_rollback=max_rollback, block_size=block_size, encoding=encoding
+    )
     layers: list[LayerEntry] = []
     for layer in model.layers:
         window = None
@@ -75,9 +94,7 @@ def llama_layers(
                 key_dim=attention.head_dim,
                 dtype=mx.float32,
                 window=window,
-                max_rollback=max_rollback,
-                encoding=encoding,
-                block_size=block_size,
+                allocator=allocator,
             )
         )
     return layers
@@ -116,6 +133,7 @@ def qwen3_next_layers(
     model: nn.Module, *, max_rollback: int = 0, block_size: int | None = None
 ) -> list[LayerEntry]:
     """The caches of tiny_qwen3_next, with the storage a test asks for."""
+    allocator = allocator_for(max_rollback=max_rollback, block_size=block_size)
     args = model.args
     key_dim = args.linear_num_key_heads * args.linear_key_head_dim
     value_dim = args.linear_num_value_heads * args.linear_value_head_dim
@@ -128,7 +146,9 @@ def qwen3_next_layers(
     layers = []
     for layer in model.layers:
         if layer.is_linear:
-            layers.append(StateCache((conv, state), (mx.float32, mx.float32)))
+            layers.append(
+                StateCache((conv, state), (mx.float32, mx.float32), allocator=allocator)
+            )
         else:
             heads, dim = args.num_key_value_heads, args.head_dim
             layers.append(
@@ -136,8 +156,7 @@ def qwen3_next_layers(
                     num_heads=heads,
                     key_dim=dim,
                     dtype=mx.float32,
-                    max_rollback=max_rollback,
-                    block_size=block_size,
+                    allocator=allocator,
                 )
             )
     return layers
@@ -184,11 +203,12 @@ def tiny_gemma3n():
 
 def gemma3n_layers(*, block_size: int | None = None) -> list[LayerEntry]:
     """The caches of tiny_gemma3n, with the storage a test asks for."""
+    allocator = allocator_for(block_size=block_size)
     return [
         KVCache(
-            num_heads=1, key_dim=16, dtype=mx.float32, window=4, block_size=block_size
+            num_heads=1, key_dim=16, dtype=mx.float32, window=4, allocator=allocator
         ),
-        KVCache(num_heads=1, key_dim=16, dtype=mx.float32, block_size=block_size),
+        KVCache(num_heads=1, key_dim=16, dtype=mx.float32, allocator=allocator),
     ]
 
 
@@ -260,9 +280,9 @@ def check_blocks(test, layers, lengths):
     """Every block of a paged storage is free or in exactly one table, each
     table holds exactly the blocks its sequence needs, and a window's no more
     than it can reach."""
-    for layer in layers:
-        storage = getattr(layer, "_storage", None)
-        if not isinstance(storage, PagedKVStorage):
+    storages = [storage for layer in layers for storage in layer.storages]
+    for storage in storages:
+        if not isinstance(storage, PagedTokenStorage):
             continue
 
         used = [block for table in storage._tables for block in table.blocks]
@@ -288,7 +308,7 @@ class CountCache(StateCache):
     """A plug-in's cache kind: a counter per sequence."""
 
     def __init__(self):
-        super().__init__([()], [mx.int32])
+        super().__init__([()], [mx.int32], allocator=DenseAllocator())
 
     def handle(self, span):
         handle = super().handle(span)
@@ -317,7 +337,7 @@ def held_arrays(value: object) -> list[mx.array]:
     return [array for child in children for array in held_arrays(child)]
 
 
-def graph_size(arrays: collections.abc.Sequence[mx.array]) -> int:
+def graph_size(arrays: Sequence[mx.array]) -> int:
     """The unevaluated operations the arrays depend on."""
     output = io.StringIO()
     mx.export_to_dot(output, *arrays)
@@ -343,7 +363,7 @@ class Request:
 
 
 def own_layers(model: nn.Module) -> list[LayerEntry]:
-    return model.layer_caches(dtype=mx.float32)
+    return model.layer_caches(dtype=mx.float32, allocator=DenseAllocator())
 
 
 def log_probabilities(logits: mx.array) -> mx.array:
@@ -377,7 +397,7 @@ def prefilled(
 
 def decode_batch(
     model: nn.Module,
-    requests: collections.abc.Sequence[Request],
+    requests: Sequence[Request],
     *,
     make_layers: Callable[[], list[LayerEntry]],
 ) -> tuple[list[mx.array], list[int]]:
@@ -457,7 +477,9 @@ class TestCache(unittest.TestCase):
         ]
 
     def test_default_layer_caches(self):
-        layers = self.llama.layer_caches(dtype=mx.float32, max_rollback=2)
+        layers = self.llama.layer_caches(
+            dtype=mx.float32, allocator=DenseAllocator(max_rollback=2)
+        )
         self.assertEqual([type(c) for c in layers], [KVCache] * 4)
 
         cache = ModelCache(layers)
@@ -502,7 +524,9 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(
             self,
             self.llama,
-            lambda: self.llama.layer_caches(dtype=mx.float32, max_rollback=3),
+            lambda: self.llama.layer_caches(
+                dtype=mx.float32, allocator=DenseAllocator(max_rollback=3)
+            ),
         )
         for n in (6, 2, 4):
             sequences.add(tokens(n))
@@ -518,7 +542,9 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(
             self,
             self.llama,
-            lambda: self.llama.layer_caches(dtype=mx.float32, max_rollback=1),
+            lambda: self.llama.layer_caches(
+                dtype=mx.float32, allocator=DenseAllocator(max_rollback=1)
+            ),
         )
         for n in (5, 2, 9):
             sequences.add(tokens(n))
@@ -529,7 +555,7 @@ class TestCache(unittest.TestCase):
         self.assertGreater(min(sequences.cache.lengths), 5)
 
     def test_rollback_limits(self):
-        cache = self.llama.create_cache(max_rollback=2)
+        cache = self.llama.create_cache(allocator=DenseAllocator(max_rollback=2))
         cache.allocate_sequence()
         cache.allocate_tokens(num_tokens=4)
         with self.assertRaises(ValueError):
@@ -544,7 +570,13 @@ class TestCache(unittest.TestCase):
                 cache.rollback(counts)
 
     def test_full_attention_rolls_back_freely(self):
-        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
+        cache = ModelCache(
+            [
+                KVCache(
+                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                )
+            ]
+        )
         cache.allocate_sequence()
         cache.allocate_tokens(num_tokens=10)
         cache.rollback([9])
@@ -553,8 +585,18 @@ class TestCache(unittest.TestCase):
     def test_max_rollback(self):
         # The least of the layers' limits: a window's max_rollback, none for full
         # attention, and 0 for a state.
-        self.assertEqual(self.llama.create_cache(max_rollback=2).max_rollback, 2)
-        full = KVCache(num_heads=1, key_dim=4, dtype=mx.float32, max_rollback=2)
+        self.assertEqual(
+            self.llama.create_cache(
+                allocator=DenseAllocator(max_rollback=2)
+            ).max_rollback,
+            2,
+        )
+        full = KVCache(
+            num_heads=1,
+            key_dim=4,
+            dtype=mx.float32,
+            allocator=allocator_for(max_rollback=2),
+        )
         self.assertIsNone(ModelCache([full]).max_rollback)
         layers = qwen3_next_layers(self.qwen3_next, max_rollback=2)
         self.assertEqual(ModelCache(layers).max_rollback, 0)
@@ -562,7 +604,13 @@ class TestCache(unittest.TestCase):
     def test_qk_positions(self):
         # Two sequences at different starts; full attention keeps every key at
         # its own position.
-        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
+        cache = ModelCache(
+            [
+                KVCache(
+                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                )
+            ]
+        )
         cache.allocate_sequence()
         cache.allocate_tokens(num_tokens=3)
         cache.allocate_sequence()
@@ -573,8 +621,15 @@ class TestCache(unittest.TestCase):
 
     def test_forward_batch(self):
         # The handles, which models index, iterate and slice, with what they share.
-        state = StateCache(((2,),), (mx.float32,))
-        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32), state])
+        state = StateCache(((2,),), (mx.float32,), allocator=DenseAllocator())
+        cache = ModelCache(
+            [
+                KVCache(
+                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                ),
+                state,
+            ]
+        )
         cache.allocate_sequence()
         cache.allocate_tokens(num_tokens=3)
         cache.allocate_sequence()
@@ -633,8 +688,10 @@ class TestCache(unittest.TestCase):
             sequences.decode(tokens(2, 1))
 
     def test_layer_with_two_caches(self):
-        attention = KVCache(num_heads=1, key_dim=8, dtype=mx.float32)
-        recurrent = StateCache(((4,),), (mx.float32,))
+        attention = KVCache(
+            num_heads=1, key_dim=8, dtype=mx.float32, allocator=DenseAllocator()
+        )
+        recurrent = StateCache(((4,),), (mx.float32,), allocator=DenseAllocator())
         cache = ModelCache([(attention, recurrent)])
         for _ in range(3):
             cache.allocate_sequence()
@@ -654,8 +711,17 @@ class TestCache(unittest.TestCase):
         self.assertEqual(cache.lengths, (2, 2))
 
     def test_writes_are_checked(self):
-        state = StateCache(((2, 96), (2, 16, 16)), (mx.float32, mx.float32))
-        cache = ModelCache([KVCache(num_heads=2, key_dim=8, dtype=mx.float32), state])
+        state = StateCache(
+            ((2, 96), (2, 16, 16)), (mx.float32, mx.float32), allocator=DenseAllocator()
+        )
+        cache = ModelCache(
+            [
+                KVCache(
+                    num_heads=2, key_dim=8, dtype=mx.float32, allocator=DenseAllocator()
+                ),
+                state,
+            ]
+        )
         cache.allocate_sequence()
         handles = cache.allocate_tokens(num_tokens=1)
 
@@ -701,7 +767,7 @@ class TestCache(unittest.TestCase):
                 pass
 
         with self.assertRaises(TypeError):
-            Incomplete()  # handle, max_rollback, copy_sequence, ... are missing
+            Incomplete()  # storages and handle are missing
 
     def test_refusals(self):
         cache = self.llama.create_cache()
@@ -732,12 +798,22 @@ class TestCache(unittest.TestCase):
 
     def test_copy_refusals(self):
         cache = ModelCache(
-            [KVCache(num_heads=1, key_dim=4, dtype=mx.float32, window=4)]
+            [
+                KVCache(
+                    num_heads=1,
+                    key_dim=4,
+                    dtype=mx.float32,
+                    window=4,
+                    allocator=DenseAllocator(),
+                )
+            ]
         )
         cache.allocate_sequence()
 
         others = (
-            ModelCache([StateCache([(4,)], [mx.float32])]),  # another kind
+            ModelCache(
+                [StateCache([(4,)], [mx.float32], allocator=DenseAllocator())]
+            ),  # another kind
             ModelCache(
                 [
                     KVCache(
@@ -745,14 +821,32 @@ class TestCache(unittest.TestCase):
                         key_dim=4,
                         dtype=mx.float32,
                         window=4,
-                        max_rollback=2,
+                        allocator=allocator_for(max_rollback=2),
                     )
                 ]
             ),
             ModelCache(
-                [KVCache(num_heads=2, key_dim=4, dtype=mx.float32, window=4)]
+                [
+                    KVCache(
+                        num_heads=2,
+                        key_dim=4,
+                        dtype=mx.float32,
+                        window=4,
+                        allocator=DenseAllocator(),
+                    )
+                ]
             ),  # other heads
-            ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32, window=4)]),
+            ModelCache(
+                [
+                    KVCache(
+                        num_heads=1,
+                        key_dim=4,
+                        dtype=mx.float32,
+                        window=4,
+                        allocator=DenseAllocator(),
+                    )
+                ]
+            ),
         )
         for other in others:
             other.allocate_sequence()
@@ -786,9 +880,14 @@ class TestCache(unittest.TestCase):
         for _ in range(6):  # the rings wrap
             sequences.decode(tokens(3, 1))
 
-        full = KVCache(num_heads=2, key_dim=32, dtype=mx.float32)
+        full = KVCache(
+            num_heads=2, key_dim=32, dtype=mx.float32, allocator=DenseAllocator()
+        )
         quantized = KVCache(
-            num_heads=2, key_dim=32, dtype=mx.float32, encoding=encoding
+            num_heads=2,
+            key_dim=32,
+            dtype=mx.float32,
+            allocator=allocator_for(encoding=encoding),
         )
         for layer in (full, quantized):
             cache = ModelCache([layer])
@@ -798,13 +897,27 @@ class TestCache(unittest.TestCase):
         self.assertLess(3 * quantized.nbytes, full.nbytes)
 
     def test_copies_encode(self):
-        prefill = ModelCache([KVCache(num_heads=1, key_dim=32, dtype=mx.float32)])
+        prefill = ModelCache(
+            [
+                KVCache(
+                    num_heads=1,
+                    key_dim=32,
+                    dtype=mx.float32,
+                    allocator=DenseAllocator(),
+                )
+            ]
+        )
         prefill.allocate_sequence()
         keys = mx.random.normal((1, 1, 5, 32))
         prefill.allocate_tokens(num_tokens=5)[0].update_and_fetch(keys, keys)
 
         encoding = QuantizedEncoding(bits=8, group_size=32)
-        target = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, encoding=encoding)
+        target = KVCache(
+            num_heads=1,
+            key_dim=32,
+            dtype=mx.float32,
+            allocator=allocator_for(encoding=encoding),
+        )
         batch = ModelCache([target])
         batch.copy_sequence_from(prefill, sequence=0)
 
@@ -815,7 +928,9 @@ class TestCache(unittest.TestCase):
         self.assertTrue(mx.allclose(restored, keys, atol=0.05))
 
     def test_storage_grows_and_shrinks(self):
-        layer = KVCache(num_heads=1, key_dim=4, dtype=mx.float32)
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+        )
         cache = ModelCache([layer])
         for _ in range(8):
             cache.allocate_sequence()
@@ -836,7 +951,10 @@ class TestCache(unittest.TestCase):
     def test_rings_grow_and_shrink(self):
         model = self.wide_llama  # windows of 600
         sequences = Sequences(
-            self, model, lambda: model.layer_caches(dtype=mx.float32), chunk=256
+            self,
+            model,
+            lambda: model.layer_caches(dtype=mx.float32, allocator=DenseAllocator()),
+            chunk=256,
         )
         for n in (1000, 5, 7):
             sequences.add(tokens(n))
@@ -852,7 +970,9 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(
             self,
             self.llama,
-            lambda: self.llama.layer_caches(dtype=mx.float32),
+            lambda: self.llama.layer_caches(
+                dtype=mx.float32, allocator=DenseAllocator()
+            ),
             chunk=128,
         )
         for n in (600, 5, 7):
@@ -894,7 +1014,7 @@ class TestCache(unittest.TestCase):
             model,
             lambda: llama_layers(model, max_rollback=3, block_size=BLOCK_SIZE),
             make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, max_rollback=3
+                dtype=mx.float32, allocator=DenseAllocator(max_rollback=3)
             ),
         )
         for n in (6, 2, 4):
@@ -926,20 +1046,31 @@ class TestCache(unittest.TestCase):
             self,
             model,
             lambda: llama_layers(model, block_size=BLOCK_SIZE),
-            make_prefill_layers=lambda: model.layer_caches(dtype=mx.float32),
+            make_prefill_layers=lambda: model.layer_caches(
+                dtype=mx.float32, allocator=DenseAllocator()
+            ),
         )
         for n in (9, 4):
             batch.add(tokens(n))
         batch.decode(tokens(2, 3))
 
         # A sequence copied out of the paged batch carries on in a dense cache.
-        alone = Sequences(self, model, lambda: model.layer_caches(dtype=mx.float32))
+        alone = Sequences(
+            self,
+            model,
+            lambda: model.layer_caches(dtype=mx.float32, allocator=DenseAllocator()),
+        )
         alone.cache.copy_sequence_from(batch.cache, sequence=1)
         alone.history.append(batch.history[1])
         alone.decode(tokens(1, 2))
 
     def test_paged_holds_only_what_is_needed(self):
-        layer = KVCache(num_heads=1, key_dim=4, dtype=mx.float32, block_size=16)
+        layer = KVCache(
+            num_heads=1,
+            key_dim=4,
+            dtype=mx.float32,
+            allocator=allocator_for(block_size=16),
+        )
         cache = ModelCache([layer])
         for _ in range(8):
             cache.allocate_sequence()
@@ -959,7 +1090,9 @@ class TestCache(unittest.TestCase):
             self,
             model,
             lambda: llama_layers(model, block_size=BLOCK_SIZE, encoding=encoding),
-            make_prefill_layers=lambda: model.layer_caches(dtype=mx.float32),
+            make_prefill_layers=lambda: model.layer_caches(
+                dtype=mx.float32, allocator=DenseAllocator()
+            ),
             atol=0.05,
         )
         for n in (5, 3, 7):
@@ -1038,21 +1171,34 @@ class TestCache(unittest.TestCase):
                     self.assertTrue(mx.allclose(given, expected, atol=1e-4).item())
 
     def test_one_cache_in_two_entries_is_refused(self):
-        layer = KVCache(num_heads=1, key_dim=4, dtype=mx.float32)
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+        )
         with self.assertRaises(ValueError):
             ModelCache([layer, layer])
         with self.assertRaises(ValueError):
             ModelCache([(layer, layer)])
 
-    def test_kv_cache_arguments_are_checked(self):
+    def test_arguments_are_checked(self):
         sizes = {"num_heads": 1, "key_dim": 4, "dtype": mx.float32}
-        for arguments in ({"window": 0}, {"max_rollback": -1}, {"block_size": 0}):
-            with self.subTest(**arguments):
-                with self.assertRaises(ValueError):
-                    KVCache(**sizes, **arguments)
+        with self.assertRaises(ValueError):
+            KVCache(**sizes, window=0, allocator=DenseAllocator())
+        with self.assertRaises(ValueError):
+            # More rollback room than the window keeps.
+            KVCache(**sizes, window=2, allocator=DenseAllocator(max_rollback=3))
+        with self.assertRaises(ValueError):
+            DenseAllocator(max_rollback=-1)
+        with self.assertRaises(ValueError):
+            PagedAllocator(block_size=0)
 
     def test_lengths_are_read_only(self):
-        cache = ModelCache([KVCache(num_heads=1, key_dim=4, dtype=mx.float32)])
+        cache = ModelCache(
+            [
+                KVCache(
+                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                )
+            ]
+        )
         cache.allocate_sequence()
         with self.assertRaises(AttributeError):
             cache.lengths = (5,)

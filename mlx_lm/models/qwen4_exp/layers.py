@@ -6,7 +6,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, LayerEntry, StateCache
+from mlx_lm.cache import Allocator, KVCache, LayerEntry, StateCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -599,7 +599,7 @@ class DecoderLayer(nn.Module):
         x, inject = self.mlp_hyper_connection(h)
         return _inject(h, self.mlp(x), inject)
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> LayerEntry:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
         """A linear layer's deltanet states, then its PLE's conv window and
         n-gram history; an attention layer's keys and values, then its
         indexer's keys."""
@@ -614,20 +614,20 @@ class DecoderLayer(nn.Module):
                 shapes.append((ple.short_conv_state_len, ple.hc * ple.d))
                 shapes.append((ple.ple_embedding.ngram_size - 1,))
                 dtypes += [dtype, mx.int64]
-            return StateCache(shapes, dtypes)
+            return StateCache(shapes, dtypes, allocator=allocator)
 
         attention = self.self_attn
         keys_and_values = KVCache(
             num_heads=attention.n_kv_heads,
             key_dim=attention.head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
         index_keys = KVCache(
             num_heads=1,
             key_dim=attention.indexer.head_dim,
             value_dim=0,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
         return keys_and_values, index_keys

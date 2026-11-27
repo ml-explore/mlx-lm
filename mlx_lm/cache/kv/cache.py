@@ -1,19 +1,21 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Generic
+from typing import TYPE_CHECKING, Generic
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encodings import Encoded, Encoding, FullPrecisionEncoding
-from mlx_lm.cache.kv.storage import DenseKVStorage, KVStorage, PagedKVStorage
+from mlx_lm.cache.kv.encodings import Encoded
+from mlx_lm.cache.kv.storage import TokenStorage
 from mlx_lm.cache.layer_cache import (
     LayerCache,
     LayerCacheHandle,
     Mask,
+    Storage,
     TokenSpan,
-    check_array,
-    leaves,
 )
+
+if TYPE_CHECKING:
+    from mlx_lm.cache.allocators import Allocator
 
 __all__ = ["KVCacheHandle", "KVCache"]
 
@@ -74,20 +76,18 @@ class KVCacheHandle(LayerCacheHandle, Generic[Encoded]):
         mask: Mask,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        return self._cache._attention(
+        return self._cache._storage.encoding.attention(
             queries, keys, values, scale=scale, mask=mask, sinks=sinks
         )
 
     def depends_on(self, array: mx.array) -> None:
-        self._cache._depends_on(array)
+        self._cache._storage.depends_on(array)
 
 
 class KVCache(LayerCache, Generic[Encoded]):
     """The keys and values of an attention layer: all of them, or the last
-    ``window`` plus ``max_rollback``. The encoding decides how they are stored
-    and read. With a ``block_size`` they live in blocks from a pool, each
-    sequence holding only the blocks it needs; otherwise in one buffer per
-    sequence, which suits a single sequence best."""
+    ``window`` plus the allocator's ``max_rollback``. They live in one token
+    storage the allocator makes, in its encoding."""
 
     def __init__(
         self,
@@ -97,79 +97,22 @@ class KVCache(LayerCache, Generic[Encoded]):
         dtype: mx.Dtype,
         value_dim: int | None = None,
         window: int | None = None,
-        max_rollback: int = 0,
-        encoding: Encoding[Encoded] | None = None,
-        block_size: int | None = None,
+        allocator: "Allocator",
     ):
         super().__init__()
-        if window is not None and window < 1:
-            raise ValueError(f"A window holds at least 1 position, not {window}.")
-        if max_rollback < 0:
-            raise ValueError(f"max_rollback can't be negative, but is {max_rollback}.")
-        if block_size is not None and block_size < 1:
-            raise ValueError(f"A block holds at least 1 position, not {block_size}.")
-
-        # Storage that drops old keys relies on a sequence never going back
-        # further than its window.
-        if window is not None and max_rollback > window:
-            raise ValueError(
-                f"A window of {window} can't roll back {max_rollback} tokens."
-            )
         if value_dim is None:
             value_dim = key_dim
-        if encoding is None:
-            encoding = FullPrecisionEncoding()
 
-        self._num_heads = num_heads
-        self._window = window
-        self._max_rollback = max_rollback
-        self._encoding = encoding
-
-        # Encoding nothing gives arrays of the widths and dtypes to store.
-        self._empty_keys = encoding.encode(mx.zeros((0, num_heads, 0, key_dim), dtype))
-        self._empty_values = encoding.encode(
-            mx.zeros((0, num_heads, 0, value_dim), dtype)
+        self._storage: TokenStorage[Encoded] = allocator.token_storage(
+            shapes={"keys": (num_heads, key_dim), "values": (num_heads, value_dim)},
+            dtypes={"keys": dtype, "values": dtype},
+            window=window,
+            encoding=allocator.encoding,
         )
-        self._storage: KVStorage[Encoded]
-        if block_size is None:
-            self._storage = DenseKVStorage(
-                empty_keys=self._empty_keys,
-                empty_values=self._empty_values,
-                window=window,
-                max_rollback=max_rollback,
-            )
-        else:
-            self._storage = PagedKVStorage(
-                empty_keys=self._empty_keys,
-                empty_values=self._empty_values,
-                window=window,
-                max_rollback=max_rollback,
-                block_size=block_size,
-            )
 
-    def allocate_sequence(self) -> None:
-        self._storage.allocate_sequence()
-
-    def copy_sequence(
-        self, *, source: LayerCache, source_sequence: int, length: int
-    ) -> None:
-        self._check_source(source)
-
-        # The positions this cache keeps, in order.
-        start = self._live_start(length)
-        keys, values = source._storage.read(source_sequence, start=start, stop=length)
-        if source._encoding != self._encoding:
-            if not isinstance(source._encoding, FullPrecisionEncoding):
-                raise ValueError(
-                    f"Cannot copy keys in {source._encoding} into {self._encoding}."
-                )
-            keys = self._encoding.encode(keys)
-            values = self._encoding.encode(values)
-
-        self._check_encoded(
-            keys=keys, values=values, num_sequences=1, num_tokens=length - start
-        )
-        self._storage.place(start=start, keys=keys, values=values)
+    @property
+    def storages(self) -> tuple[Storage, ...]:
+        return (self._storage,)
 
     def handle(self, span: TokenSpan) -> KVCacheHandle[Encoded]:
         return KVCacheHandle(self, span)
@@ -183,12 +126,20 @@ class KVCache(LayerCache, Generic[Encoded]):
         window_size: int | None = None,
     ) -> Mask:
         """The mask of the span's queries over the keys ``_write`` returns."""
-        self._check_mask(span, num_queries=num_queries, window_size=window_size)
+        window = self._storage.window
+        if num_queries != span.num_tokens:
+            raise ValueError(
+                f"The forward adds {span.num_tokens} tokens, not {num_queries}."
+            )
+        if window_size is not None and window_size != window:
+            raise ValueError(
+                f"The model's window is {window_size}, the cache's {window}."
+            )
 
         key_range = self._storage.aligned_key_range(span)
         if key_range is not None:
             low, end = key_range
-            if self._window is None or end - low <= self._window:
+            if window is None or end - low <= window:
                 if num_queries == 1:
                     return None
                 if not return_array:
@@ -198,8 +149,8 @@ class KVCache(LayerCache, Generic[Encoded]):
         queries = query_positions[:, :, None]
         keys = key_positions[:, None, :]
         mask = (keys >= 0) & (keys <= queries)
-        if self._window is not None:
-            mask = mask & (keys > queries - self._window)
+        if window is not None:
+            mask = mask & (keys > queries - window)
         return mask[:, None]
 
     def _qk_positions(self, span: TokenSpan) -> tuple[mx.array, mx.array]:
@@ -211,90 +162,5 @@ class KVCache(LayerCache, Generic[Encoded]):
     ) -> tuple[Encoded, Encoded]:
         """Store the span's keys and values; return those its queries attend
         to."""
-        encoded_keys = self._encoding.encode(keys)
-        encoded_values = self._encoding.encode(values)
-        self._check_encoded(
-            keys=encoded_keys,
-            values=encoded_values,
-            num_sequences=len(span.starts),
-            num_tokens=span.num_tokens,
-        )
-
-        return self._storage.write(span, keys=encoded_keys, values=encoded_values)
-
-    def _attention(
-        self,
-        queries: mx.array,
-        keys: Encoded,
-        values: Encoded,
-        *,
-        scale: float,
-        mask: Mask,
-        sinks: mx.array | None = None,
-    ) -> mx.array:
-        return self._encoding.attention(
-            queries, keys, values, scale=scale, mask=mask, sinks=sinks
-        )
-
-    def _depends_on(self, array: mx.array) -> None:
-        """Evaluating the stored keys evaluates ``array`` too."""
-        self._storage.depends_on(array)
-
-    @property
-    def max_rollback(self) -> int | None:
-        # Full attention keeps every key.
-        if self._window is None:
-            return None
-        return self._max_rollback
-
-    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
-        self._storage.keep_sequences(sequences)
-
-    @property
-    def state(self) -> tuple[mx.array, ...]:
-        return self._storage.state
-
-    def _check_source(self, source: LayerCache) -> None:
-        if not isinstance(source, KVCache):
-            raise ValueError(f"Cannot copy a {type(source).__name__} into a KVCache.")
-        if (source._window, source._max_rollback) != (self._window, self._max_rollback):
-            raise ValueError(
-                f"Cannot copy keys kept for a window of {source._window} and a "
-                f"rollback of {source._max_rollback} into one of {self._window} "
-                f"and {self._max_rollback}."
-            )
-
-    def _live_start(self, length: int) -> int:
-        """The first position a sequence of ``length`` tokens may still need:
-        all of them, or for a window the ones a rollback can bring back."""
-        if self._window is None:
-            return 0
-        return max(0, length - self._window - self._max_rollback)
-
-    def _check_encoded(
-        self, *, keys: Encoded, values: Encoded, num_sequences: int, num_tokens: int
-    ) -> None:
-        """Raise unless the keys and values hold ``num_sequences`` x
-        ``num_tokens`` tokens, encoded like the ones stored."""
-        for name, given, empty in (
-            ("keys", keys, self._empty_keys),
-            ("values", values, self._empty_values),
-        ):
-            for given_array, empty_array in zip(
-                leaves(given), leaves(empty), strict=True
-            ):
-                width = empty_array.shape[-1]
-                shape = (num_sequences, self._num_heads, num_tokens, width)
-                check_array(name, given_array, shape=shape, dtype=empty_array.dtype)
-
-    def _check_mask(
-        self, span: TokenSpan, *, num_queries: int, window_size: int | None
-    ) -> None:
-        if num_queries != span.num_tokens:
-            raise ValueError(
-                f"The forward adds {span.num_tokens} tokens, not {num_queries}."
-            )
-        if window_size is not None and window_size != self._window:
-            raise ValueError(
-                f"The model's window is {window_size}, the cache's {self._window}."
-            )
+        rows = self._storage.write(span, {"keys": keys, "values": values})
+        return rows["keys"], rows["values"]

@@ -1,76 +1,194 @@
 # Copyright © 2026 Apple Inc.
 
 import abc
-import collections.abc
 import dataclasses
 import math
-from typing import Generic
+from typing import Generic, Mapping, Sequence
 
 import mlx.core as mx
 from mlx.utils import tree_map
 
-from mlx_lm.cache.kv.encodings import Encoded
-from mlx_lm.cache.layer_cache import TokenSpan, leaves
+from mlx_lm.cache.kv.encodings import Encoded, Encoding, FullPrecisionEncoding
+from mlx_lm.cache.layer_cache import Storage, TokenSpan, check_array, leaves
 
-__all__ = ["KVStorage", "DenseKVStorage", "PagedKVStorage"]
+__all__ = ["TokenStorage", "DenseTokenStorage", "PagedTokenStorage"]
 
-# Keys and values, and the dense buffers that hold them, are [sequences,
-# heads, tokens, width].
+# Rows, and the dense buffers that hold them, are [sequences, heads, tokens,
+# width].
 _TOKEN_AXIS = 2
 
 _LENGTH_CHUNK = 256
 
 
-def _num_tokens(encoded: Encoded) -> int:
-    return leaves(encoded)[0].shape[_TOKEN_AXIS]
+def _num_tokens(rows: dict[str, Encoded]) -> int:
+    return leaves(rows)[0].shape[_TOKEN_AXIS]
 
 
-class KVStorage(abc.ABC, Generic[Encoded]):
-    """Where an attention layer's encoded keys and values live. It knows which
-    position each token is at, not what attention does with them; ``KVCache``
-    uses it and checks what goes in."""
+class TokenStorage(Storage, Generic[Encoded]):
+    """Rows per sequence along a position axis: named arrays of [heads, width]
+    per token, for every position or the last ``window`` plus ``max_rollback``,
+    stored in an encoding. It knows which position each row is at, not what
+    attention does with them."""
 
-    @abc.abstractmethod
-    def allocate_sequence(self) -> None:
-        """Allocate a sequence after the others."""
+    def __init__(
+        self,
+        *,
+        shapes: Mapping[str, tuple[int, int]],
+        dtypes: Mapping[str, mx.Dtype],
+        window: int | None,
+        max_rollback: int,
+        encoding: Encoding[Encoded],
+    ):
+        super().__init__()
+        if window is not None and window < 1:
+            raise ValueError(f"A window holds at least 1 position, not {window}.")
+        if max_rollback < 0:
+            raise ValueError(f"max_rollback can't be negative, but is {max_rollback}.")
 
-    @abc.abstractmethod
-    def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
-        """Positions ``[start, stop)`` of ``sequence``, in order."""
+        # Storage that drops old rows relies on a sequence never going back
+        # further than its window.
+        if window is not None and max_rollback > window:
+            raise ValueError(
+                f"A window of {window} can't roll back {max_rollback} tokens."
+            )
+        if shapes.keys() != dtypes.keys():
+            raise ValueError(
+                f"Shapes for {sorted(shapes)} but dtypes for {sorted(dtypes)}."
+            )
 
-    @abc.abstractmethod
-    def place(self, *, start: int, keys: Encoded, values: Encoded) -> None:
-        """Make ``keys`` and ``values`` the positions of the last sequence from
-        ``start``."""
+        self._window = window
+        self._max_rollback = max_rollback
+        self._encoding = encoding
+
+        # Encoding nothing gives arrays of the widths and dtypes to store.
+        self._empty = {
+            name: encoding.encode(mx.zeros((0, heads, 0, width), dtypes[name]))
+            for name, (heads, width) in shapes.items()
+        }
+
+    @property
+    def encoding(self) -> Encoding[Encoded]:
+        return self._encoding
+
+    @property
+    def window(self) -> int | None:
+        return self._window
+
+    def copy_sequences(
+        self,
+        *,
+        source: Storage,
+        sequences: tuple[int, ...],
+        lengths: tuple[int, ...],
+    ) -> None:
+        self._check_source(source)
+        reencode = source.encoding != self._encoding
+        if reencode and not isinstance(source.encoding, FullPrecisionEncoding):
+            raise ValueError(
+                f"Cannot copy rows in {source.encoding} into {self._encoding}."
+            )
+
+        first = self._num_sequences - len(sequences)
+        for target, (sequence, length) in enumerate(
+            zip(sequences, lengths, strict=True), start=first
+        ):
+            # The positions this storage keeps, in order.
+            start = self._live_start(length)
+            rows = source._read(sequence, start=start, stop=length)
+            if reencode:
+                rows = {
+                    name: self._encoding.encode(array) for name, array in rows.items()
+                }
+            self._check_rows(rows, num_sequences=1, num_tokens=length - start)
+            self._place(target, start=start, rows=rows)
+
+    def write(
+        self, span: TokenSpan, rows: Mapping[str, mx.array]
+    ) -> dict[str, Encoded]:
+        """Store the span's rows; return those its queries attend to, laid out
+        as ``key_positions`` says."""
+        encoded = {name: self._encoding.encode(array) for name, array in rows.items()}
+        self._check_rows(
+            encoded, num_sequences=len(span.starts), num_tokens=span.num_tokens
+        )
+        return self._write(span, encoded)
+
+    @property
+    def max_rollback(self) -> int | None:
+        # Without a window every row is kept.
+        if self._window is None:
+            return None
+        return self._max_rollback
 
     @abc.abstractmethod
     def aligned_key_range(self, span: TokenSpan) -> tuple[int, int] | None:
-        """``(low, end)`` when every sequence's keys are positions ``low`` to
+        """``(low, end)`` when every sequence's rows are positions ``low`` to
         ``end - 1``, in order; otherwise None."""
 
     @abc.abstractmethod
     def key_positions(self, span: TokenSpan) -> mx.array:
-        """The position of each key ``write`` returns, [sequences, keys];
+        """The position of each row ``write`` returns, [sequences, rows];
         negative where there is none."""
 
     @abc.abstractmethod
-    def write(
-        self, span: TokenSpan, *, keys: Encoded, values: Encoded
-    ) -> tuple[Encoded, Encoded]:
-        """Store the span's keys and values; return those its queries attend
-        to, laid out as ``key_positions`` says."""
-
-    @abc.abstractmethod
     def depends_on(self, array: mx.array) -> None:
-        """Evaluating the stored keys evaluates ``array`` too."""
+        """Evaluating the stored rows evaluates ``array`` too."""
 
     @abc.abstractmethod
-    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
-        """Keep ``sequences``, in that order."""
+    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+        """Positions ``[start, stop)`` of ``sequence``, in order."""
+
+    @abc.abstractmethod
+    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
+        """Make ``rows`` the positions of ``sequence`` from ``start``."""
 
     @property
     @abc.abstractmethod
-    def state(self) -> tuple[mx.array, ...]: ...
+    def _num_sequences(self) -> int: ...
+
+    @abc.abstractmethod
+    def _write(self, span: TokenSpan, rows: dict[str, Encoded]) -> dict[str, Encoded]:
+        """``write``, after the rows are encoded and checked."""
+
+    def _check_source(self, source: Storage) -> None:
+        if not isinstance(source, TokenStorage):
+            raise ValueError(
+                f"Cannot copy a {type(source).__name__} into a TokenStorage."
+            )
+        if source._empty.keys() != self._empty.keys():
+            raise ValueError(
+                f"Cannot copy rows {sorted(source._empty)} into {sorted(self._empty)}."
+            )
+        if (source._window, source._max_rollback) != (self._window, self._max_rollback):
+            raise ValueError(
+                f"Cannot copy rows kept for a window of {source._window} and a "
+                f"rollback of {source._max_rollback} into one of {self._window} "
+                f"and {self._max_rollback}."
+            )
+
+    def _live_start(self, length: int) -> int:
+        """The first position a sequence of ``length`` tokens may still need:
+        all of them, or for a window the ones a rollback can bring back."""
+        if self._window is None:
+            return 0
+        return max(0, length - self._window - self._max_rollback)
+
+    def _check_rows(
+        self, rows: dict[str, Encoded], *, num_sequences: int, num_tokens: int
+    ) -> None:
+        """Raise unless ``rows`` holds ``num_sequences`` x ``num_tokens`` rows of
+        each array, encoded like the ones stored."""
+        if rows.keys() != self._empty.keys():
+            raise ValueError(
+                f"Expected rows {sorted(self._empty)}, not {sorted(rows)}."
+            )
+        for name, given in rows.items():
+            for given_array, empty_array in zip(
+                leaves(given), leaves(self._empty[name]), strict=True
+            ):
+                _, num_heads, _, width = empty_array.shape
+                shape = (num_sequences, num_heads, num_tokens, width)
+                check_array(name, given_array, shape=shape, dtype=empty_array.dtype)
 
 
 def _resized(stored: mx.array, *, num_sequences: int, num_slots: int) -> mx.array:
@@ -88,22 +206,24 @@ def _resized(stored: mx.array, *, num_sequences: int, num_slots: int) -> mx.arra
     return mx.pad(kept, padding)
 
 
-def _last_tokens(encoded: Encoded, num_tokens: int) -> Encoded:
-    return tree_map(lambda array: array[:, :, -num_tokens:], encoded)
+def _last_tokens(rows: dict[str, Encoded], num_tokens: int) -> dict[str, Encoded]:
+    return tree_map(lambda array: array[:, :, -num_tokens:], rows)
 
 
-def _first_tokens(encoded: Encoded, num_tokens: int) -> Encoded:
-    return tree_map(lambda array: array[:, :, :num_tokens], encoded)
+def _first_tokens(rows: dict[str, Encoded], num_tokens: int) -> dict[str, Encoded]:
+    return tree_map(lambda array: array[:, :, :num_tokens], rows)
 
 
-def _concatenated_tokens(*, earlier: Encoded, later: Encoded) -> Encoded:
+def _concatenated_tokens(
+    *, earlier: dict[str, Encoded], later: dict[str, Encoded]
+) -> dict[str, Encoded]:
     def concatenated(earlier_array: mx.array, later_array: mx.array) -> mx.array:
         return mx.concatenate([earlier_array, later_array], axis=_TOKEN_AXIS)
 
     return tree_map(concatenated, earlier, later)
 
 
-class DenseKVStorage(KVStorage[Encoded]):
+class DenseTokenStorage(TokenStorage[Encoded]):
     """Buffers of [sequences, heads, slots, width], one per encoded array: all
     positions, or a ring of the last ``window`` plus ``max_rollback``. They hold
     exactly one entry per sequence, and their slots grow in chunks as the
@@ -112,51 +232,30 @@ class DenseKVStorage(KVStorage[Encoded]):
     def __init__(
         self,
         *,
-        empty_keys: Encoded,
-        empty_values: Encoded,
+        shapes: Mapping[str, tuple[int, int]],
+        dtypes: Mapping[str, mx.Dtype],
         window: int | None,
         max_rollback: int,
+        encoding: Encoding[Encoded],
     ):
-        super().__init__()
-        self._keys = empty_keys
-        self._values = empty_values
-        self._window = window
-        self._max_rollback = max_rollback
+        super().__init__(
+            shapes=shapes,
+            dtypes=dtypes,
+            window=window,
+            max_rollback=max_rollback,
+            encoding=encoding,
+        )
+        self._rows = dict(self._empty)
 
         self._ring_size: int | None = None
         if window is not None:
             self._ring_size = window + max_rollback
 
-    def allocate_sequence(self) -> None:
-        self._resize(num_sequences=self._num_sequences + 1, num_slots=self._num_slots)
-
-    def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
-        slots = mx.arange(start, stop)
-        if self._ring_size is not None:
-            slots = slots % self._ring_size
-
-        def entry(array: mx.array) -> mx.array:
-            return mx.take(array[sequence : sequence + 1], slots, axis=_TOKEN_AXIS)
-
-        return tree_map(entry, self._keys), tree_map(entry, self._values)
-
-    def place(self, *, start: int, keys: Encoded, values: Encoded) -> None:
-        sequence = self._num_sequences - 1
-        num_tokens = _num_tokens(keys)
-        # Only grow: the other sequences may need more slots than this one.
-        needed, target = self._slots_for(start + num_tokens)
-        if self._num_slots < needed:
-            self._resize(num_sequences=self._num_sequences, num_slots=target)
-
-        def write(stored: mx.array, new: mx.array) -> mx.array:
-            entry = stored[sequence : sequence + 1]
-            stored[sequence : sequence + 1] = self._write_into(
-                entry, starts=(start,), new=new
-            )
-            return stored
-
-        self._keys = tree_map(write, self._keys, keys)
-        self._values = tree_map(write, self._values, values)
+    def allocate_sequences(self, num_sequences: int) -> None:
+        self._resize(
+            num_sequences=self._num_sequences + num_sequences,
+            num_slots=self._num_slots,
+        )
 
     def aligned_key_range(self, span: TokenSpan) -> tuple[int, int] | None:
         if len(set(span.starts)) > 1:
@@ -185,51 +284,69 @@ class DenseKVStorage(KVStorage[Encoded]):
         last = span.offset[:, None] + span.num_tokens - 1
         return slots + self._ring_size * ((last - slots) // self._ring_size)
 
-    def write(
-        self, span: TokenSpan, *, keys: Encoded, values: Encoded
-    ) -> tuple[Encoded, Encoded]:
-        # Room for every position the forward reads or writes.
-        self._fit_length(max(span.starts) + span.num_tokens)
-
-        if not self._is_ordered(span):
-            self._store(span, keys=keys, values=values)
-            num_slots = self._slots_in_use(span)
-            return (
-                _first_tokens(self._keys, num_slots),
-                _first_tokens(self._values, num_slots),
-            )
-
-        # Read the history before storing, which overwrites part of it.
-        history_keys, history_values = self._history(span)
-        self._store(span, keys=keys, values=values)
-        return (
-            _concatenated_tokens(earlier=history_keys, later=keys),
-            _concatenated_tokens(earlier=history_values, later=values),
-        )
-
     def depends_on(self, array: mx.array) -> None:
-        self._keys = tree_map(lambda keys: mx.depends(keys, array), self._keys)
+        # One array is enough: evaluating the storage evaluates them all.
+        first = next(iter(self._rows))
+        tied = tree_map(lambda stored: mx.depends(stored, array), self._rows[first])
+        self._rows = {**self._rows, first: tied}
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         # One gather into buffers of exactly the sequences kept.
         indices = mx.array(sequences, dtype=mx.int32)
-        self._keys = tree_map(lambda array: array[indices], self._keys)
-        self._values = tree_map(lambda array: array[indices], self._values)
+        self._rows = tree_map(lambda array: array[indices], self._rows)
 
     @property
     def state(self) -> tuple[mx.array, ...]:
-        return leaves((self._keys, self._values))
+        return leaves(self._rows)
+
+    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+        slots = mx.arange(start, stop)
+        if self._ring_size is not None:
+            slots = slots % self._ring_size
+
+        def entry(array: mx.array) -> mx.array:
+            return mx.take(array[sequence : sequence + 1], slots, axis=_TOKEN_AXIS)
+
+        return tree_map(entry, self._rows)
+
+    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
+        num_tokens = _num_tokens(rows)
+        # Only grow: the other sequences may need more slots than this one.
+        needed, target = self._slots_for(start + num_tokens)
+        if self._num_slots < needed:
+            self._resize(num_sequences=self._num_sequences, num_slots=target)
+
+        def write(stored: mx.array, new: mx.array) -> mx.array:
+            entry = stored[sequence : sequence + 1]
+            stored[sequence : sequence + 1] = self._write_into(
+                entry, starts=(start,), new=new
+            )
+            return stored
+
+        self._rows = tree_map(write, self._rows, rows)
+
+    def _write(self, span: TokenSpan, rows: dict[str, Encoded]) -> dict[str, Encoded]:
+        # Room for every position the forward reads or writes.
+        self._fit_length(max(span.starts) + span.num_tokens)
+
+        if not self._is_ordered(span):
+            self._store(span, rows)
+            return _first_tokens(self._rows, self._slots_in_use(span))
+
+        # Read the history before storing, which overwrites part of it.
+        history = self._history(span)
+        self._store(span, rows)
+        return _concatenated_tokens(earlier=history, later=rows)
 
     def _resize(self, *, num_sequences: int, num_slots: int) -> None:
         def resized(array: mx.array) -> mx.array:
             return _resized(array, num_sequences=num_sequences, num_slots=num_slots)
 
-        self._keys = tree_map(resized, self._keys)
-        self._values = tree_map(resized, self._values)
+        self._rows = tree_map(resized, self._rows)
 
     @property
     def _num_slots(self) -> int:
-        return leaves(self._keys)[0].shape[_TOKEN_AXIS]
+        return leaves(self._rows)[0].shape[_TOKEN_AXIS]
 
     def _slots_for(self, length: int) -> tuple[int, int]:
         """The slots ``length`` positions need, and the chunked size to give
@@ -243,7 +360,7 @@ class DenseKVStorage(KVStorage[Encoded]):
 
     @property
     def _num_sequences(self) -> int:
-        return leaves(self._keys)[0].shape[0]
+        return leaves(self._rows)[0].shape[0]
 
     def _write_into(
         self, stored: mx.array, *, starts: tuple[int, ...], new: mx.array
@@ -274,7 +391,7 @@ class DenseKVStorage(KVStorage[Encoded]):
         return mx.put_along_axis(stored, indices, new, axis=_TOKEN_AXIS)
 
     def _is_ordered(self, span: TokenSpan) -> bool:
-        # Storing more than max_rollback + 1 tokens in the ring overwrites keys
+        # Storing more than max_rollback + 1 tokens in the ring overwrites rows
         # that their own first queries need.
         return self._window is not None and span.num_tokens > self._max_rollback + 1
 
@@ -289,20 +406,18 @@ class DenseKVStorage(KVStorage[Encoded]):
         if num_slots < needed or 2 * target < num_slots:
             self._resize(num_sequences=self._num_sequences, num_slots=target)
 
-    def _store(self, span: TokenSpan, *, keys: Encoded, values: Encoded) -> None:
+    def _store(self, span: TokenSpan, rows: dict[str, Encoded]) -> None:
         starts = span.starts
         if self._ring_size is not None and span.num_tokens > self._ring_size:
             # Only the newest tokens fit in the ring.
             newest = self._ring_size
-            keys = _last_tokens(keys, newest)
-            values = _last_tokens(values, newest)
+            rows = _last_tokens(rows, newest)
             starts = tuple(start + span.num_tokens - newest for start in starts)
 
         def write(stored: mx.array, new: mx.array) -> mx.array:
             return self._write_into(stored, starts=starts, new=new)
 
-        self._keys = tree_map(write, self._keys, keys)
-        self._values = tree_map(write, self._values, values)
+        self._rows = tree_map(write, self._rows, rows)
 
     def _slots_in_use(self, span: TokenSpan) -> int:
         end = max(span.starts) + span.num_tokens
@@ -310,7 +425,7 @@ class DenseKVStorage(KVStorage[Encoded]):
             return end
         return min(end, self._ring_size)
 
-    def _history(self, span: TokenSpan) -> tuple[Encoded, Encoded]:
+    def _history(self, span: TokenSpan) -> dict[str, Encoded]:
         length = self._history_length(span)
         positions = span.offset[:, None] - length + mx.arange(length)
         # Sequences with a shorter history read slot 0 there, which the mask
@@ -321,7 +436,7 @@ class DenseKVStorage(KVStorage[Encoded]):
         def gathered(array: mx.array) -> mx.array:
             return mx.take_along_axis(array, slots, axis=_TOKEN_AXIS)
 
-        return tree_map(gathered, self._keys), tree_map(gathered, self._values)
+        return tree_map(gathered, self._rows)
 
 
 def _empty_pool(empty: mx.array) -> mx.array:
@@ -357,54 +472,41 @@ def _scattered(pool: mx.array, *, slots: mx.array, new: mx.array) -> mx.array:
     return pool
 
 
-class PagedKVStorage(KVStorage[Encoded]):
+class PagedTokenStorage(TokenStorage[Encoded]):
     """A pool per encoded array, of blocks of ``block_size`` tokens, and a table
     of block ids per sequence. Each pool is [blocks * block_size, heads, width],
     block b being its slots from ``b * block_size``. A sequence holds only the
-    blocks its tokens need, so adding or rolling back a sequence moves no keys.
+    blocks its tokens need, so adding or rolling back a sequence moves no rows.
     Removing one moves the blocks in use only once more than half of the pool is
     free, to give that memory back."""
 
     def __init__(
         self,
         *,
-        empty_keys: Encoded,
-        empty_values: Encoded,
+        shapes: Mapping[str, tuple[int, int]],
+        dtypes: Mapping[str, mx.Dtype],
         window: int | None,
         max_rollback: int,
+        encoding: Encoding[Encoded],
         block_size: int,
     ):
-        super().__init__()
-        self._keys = tree_map(_empty_pool, empty_keys)
-        self._values = tree_map(_empty_pool, empty_values)
-        self._window = window
-        self._max_rollback = max_rollback
+        super().__init__(
+            shapes=shapes,
+            dtypes=dtypes,
+            window=window,
+            max_rollback=max_rollback,
+            encoding=encoding,
+        )
+        if block_size < 1:
+            raise ValueError(f"A block holds at least 1 position, not {block_size}.")
+        self._rows = tree_map(_empty_pool, self._empty)
         self._block_size = block_size
 
         self._tables: list[_Table] = []
         self._free: list[int] = []
 
-    def allocate_sequence(self) -> None:
-        self._tables.append(_Table())
-
-    def read(self, sequence: int, *, start: int, stop: int) -> tuple[Encoded, Encoded]:
-        positions = mx.arange(start, stop)[None]
-        slots = self._slots((self._tables[sequence],), positions)
-
-        def gathered(pool: mx.array) -> mx.array:
-            return _gathered(pool, slots=slots)
-
-        return tree_map(gathered, self._keys), tree_map(gathered, self._values)
-
-    def place(self, *, start: int, keys: Encoded, values: Encoded) -> None:
-        num_tokens = _num_tokens(keys)
-        self._free.extend(self._tables[-1].blocks)
-
-        first = start // self._block_size
-        last = math.ceil((start + num_tokens) / self._block_size)
-        table = _Table(self._allocate(last - first), first)
-        self._tables[-1] = table
-        self._scatter((table,), starts=(start,), keys=keys, values=values)
+    def allocate_sequences(self, num_sequences: int) -> None:
+        self._tables.extend(_Table() for _ in range(num_sequences))
 
     def aligned_key_range(self, span: TokenSpan) -> tuple[int, int] | None:
         lows, ends = self._key_bounds(span)
@@ -417,25 +519,11 @@ class PagedKVStorage(KVStorage[Encoded]):
         num_keys = max(end - low for low, end in zip(lows, ends, strict=True))
         return mx.array(lows)[:, None] + mx.arange(num_keys)
 
-    def write(
-        self, span: TokenSpan, *, keys: Encoded, values: Encoded
-    ) -> tuple[Encoded, Encoded]:
-        for sequence, start in enumerate(span.starts):
-            self._fit(sequence, start=start, end=start + span.num_tokens)
-        self._scatter(self._tables, starts=span.starts, keys=keys, values=values)
-
-        # Past its end a sequence reads its last position; the mask hides it.
-        _, ends = self._key_bounds(span)
-        positions = mx.minimum(self.key_positions(span), mx.array(ends)[:, None] - 1)
-        slots = self._slots(self._tables, positions)
-
-        def gathered(pool: mx.array) -> mx.array:
-            return _gathered(pool, slots=slots)
-
-        return tree_map(gathered, self._keys), tree_map(gathered, self._values)
-
     def depends_on(self, array: mx.array) -> None:
-        self._keys = tree_map(lambda keys: mx.depends(keys, array), self._keys)
+        # One array is enough: evaluating the storage evaluates them all.
+        first = next(iter(self._rows))
+        tied = tree_map(lambda pool: mx.depends(pool, array), self._rows[first])
+        self._rows = {**self._rows, first: tied}
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         kept = set(sequences)
@@ -450,11 +538,43 @@ class PagedKVStorage(KVStorage[Encoded]):
 
     @property
     def state(self) -> tuple[mx.array, ...]:
-        return leaves((self._keys, self._values))
+        return leaves(self._rows)
 
-    def _slots(
-        self, tables: collections.abc.Sequence[_Table], positions: mx.array
-    ) -> mx.array:
+    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+        positions = mx.arange(start, stop)[None]
+        slots = self._slots((self._tables[sequence],), positions)
+
+        def gathered(pool: mx.array) -> mx.array:
+            return _gathered(pool, slots=slots)
+
+        return tree_map(gathered, self._rows)
+
+    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
+        num_tokens = _num_tokens(rows)
+        self._free.extend(self._tables[sequence].blocks)
+
+        first = start // self._block_size
+        last = math.ceil((start + num_tokens) / self._block_size)
+        table = _Table(self._allocate(last - first), first)
+        self._tables[sequence] = table
+        self._scatter((table,), starts=(start,), rows=rows)
+
+    def _write(self, span: TokenSpan, rows: dict[str, Encoded]) -> dict[str, Encoded]:
+        for sequence, start in enumerate(span.starts):
+            self._fit(sequence, start=start, end=start + span.num_tokens)
+        self._scatter(self._tables, starts=span.starts, rows=rows)
+
+        # Past its end a sequence reads its last position; the mask hides it.
+        _, ends = self._key_bounds(span)
+        positions = mx.minimum(self.key_positions(span), mx.array(ends)[:, None] - 1)
+        slots = self._slots(self._tables, positions)
+
+        def gathered(pool: mx.array) -> mx.array:
+            return _gathered(pool, slots=slots)
+
+        return tree_map(gathered, self._rows)
+
+    def _slots(self, tables: Sequence[_Table], positions: mx.array) -> mx.array:
         """The pool slots of ``positions`` [sequences, tokens] of ``tables``."""
         num_blocks = max(len(table.blocks) for table in tables)
         padded = [
@@ -485,23 +605,25 @@ class PagedKVStorage(KVStorage[Encoded]):
         added = max(missing, num_blocks // 8)
         padding = [(0, added * self._block_size), (0, 0), (0, 0)]
 
-        self._keys = tree_map(lambda pool: mx.pad(pool, padding), self._keys)
-        self._values = tree_map(lambda pool: mx.pad(pool, padding), self._values)
+        self._rows = tree_map(lambda pool: mx.pad(pool, padding), self._rows)
         self._free.extend(range(num_blocks, num_blocks + added))
 
     @property
+    def _num_sequences(self) -> int:
+        return len(self._tables)
+
+    @property
     def _num_blocks(self) -> int:
-        return leaves(self._keys)[0].shape[0] // self._block_size
+        return leaves(self._rows)[0].shape[0] // self._block_size
 
     def _scatter(
         self,
-        tables: collections.abc.Sequence[_Table],
+        tables: Sequence[_Table],
         *,
         starts: tuple[int, ...],
-        keys: Encoded,
-        values: Encoded,
+        rows: dict[str, Encoded],
     ) -> None:
-        num_tokens = _num_tokens(keys)
+        num_tokens = _num_tokens(rows)
         if num_tokens == 0:
             return
 
@@ -511,8 +633,7 @@ class PagedKVStorage(KVStorage[Encoded]):
         def scattered(pool: mx.array, new: mx.array) -> mx.array:
             return _scattered(pool, slots=slots, new=new)
 
-        self._keys = tree_map(scattered, self._keys, keys)
-        self._values = tree_map(scattered, self._values, values)
+        self._rows = tree_map(scattered, self._rows, rows)
 
     def _key_bounds(self, span: TokenSpan) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """The positions each sequence's queries may attend to: from its low to
@@ -556,8 +677,7 @@ class PagedKVStorage(KVStorage[Encoded]):
             blocks[:, None] * self._block_size + mx.arange(self._block_size)
         ).reshape(-1)
 
-        self._keys = tree_map(lambda pool: pool[slots], self._keys)
-        self._values = tree_map(lambda pool: pool[slots], self._values)
+        self._rows = tree_map(lambda pool: pool[slots], self._rows)
         self._tables = [
             _Table(tuple(numbers[block] for block in table.blocks), table.first)
             for table in self._tables

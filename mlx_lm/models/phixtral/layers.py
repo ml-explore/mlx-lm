@@ -5,7 +5,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache
+from mlx_lm.cache import Allocator, KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchMLP
 from mlx_lm.models.phixtral.config import ModelArgs
@@ -121,12 +121,12 @@ class ParallelBlock(nn.Module):
         ff_h = self.moe(h)
         return attn_h + ff_h + x
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         return KVCache(
             num_heads=self.mixer.num_heads,
             key_dim=self.mixer.head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 

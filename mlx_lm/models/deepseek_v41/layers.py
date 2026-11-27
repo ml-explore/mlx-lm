@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import LayerCache, LayerCacheHandle, TokenSpan
+from mlx_lm.cache import Allocator, LayerCache, LayerCacheHandle, Storage, TokenSpan
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
@@ -61,11 +61,12 @@ def append(cached: Optional[mx.array], new: mx.array) -> mx.array:
     return mx.concatenate([cached, new], axis=1)
 
 
-class CompressedCache(LayerCache, LayerCacheHandle):
+class CompressedCache(LayerCache, LayerCacheHandle, Storage):
     """One sequence's cache for one decoder layer: the sliding window, the closed
     compressed groups and their index keys, and the rows of the group that is
-    still open. The layer reads and writes it directly, so it is its own handle.
-    It can't roll back: evicted window rows and closed groups are gone."""
+    still open. The layer reads and writes it directly, so it is its own handle
+    and its own storage, until a storage kind for compressed groups exists. It
+    can't roll back: evicted window rows and closed groups are gone."""
 
     def __init__(self, *, window_size: int):
         super().__init__()
@@ -78,15 +79,25 @@ class CompressedCache(LayerCache, LayerCacheHandle):
         self.pending_kv: mx.array | None = None
         self.pending_gate: mx.array | None = None
 
-    def allocate_sequence(self) -> None:
-        if self._num_sequences == 1:
-            raise ValueError("DeepSeek-V4.1's cache holds one sequence.")
-        self._num_sequences = 1
+    @property
+    def storages(self) -> tuple[Storage, ...]:
+        return (self,)
 
-    def copy_sequence(
-        self, *, source: LayerCache, source_sequence: int, length: int
+    def allocate_sequences(self, num_sequences: int) -> None:
+        if self._num_sequences + num_sequences > 1:
+            raise ValueError("DeepSeek-V4.1's cache holds one sequence.")
+        self._num_sequences += num_sequences
+
+    def copy_sequences(
+        self,
+        *,
+        source: Storage,
+        sequences: tuple[int, ...],
+        lengths: tuple[int, ...],
     ) -> None:
-        del source_sequence, length
+        del lengths
+        if not sequences:
+            return
         if not isinstance(source, CompressedCache):
             raise ValueError(
                 f"Cannot copy a {type(source).__name__} into a CompressedCache."
@@ -129,6 +140,11 @@ class CompressedCache(LayerCache, LayerCacheHandle):
             self.pending_gate,
         )
         return tuple(array for array in arrays if array is not None)
+
+    @property
+    def nbytes(self) -> int:
+        # Its own storage: summing its storages would come back here.
+        return sum(array.nbytes for array in self.state)
 
     def make_mask(
         self,
@@ -689,6 +705,6 @@ class DecoderLayer(nn.Module):
         streams = _expand(h, streams, ffn_post, ffn_comb)
         return streams, ffn_pre
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> CompressedCache:
-        del dtype, max_rollback
+    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> CompressedCache:
+        del dtype, allocator
         return CompressedCache(window_size=self.self_attn.window)

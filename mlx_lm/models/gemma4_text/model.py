@@ -1,13 +1,12 @@
 # Copyright © 2025 Apple Inc.
 
-import collections.abc
 from functools import partial
-from typing import Optional
+from typing import Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -243,14 +242,14 @@ def make_cache(args: ModelArgs):
 
 
 def layer_caches(
-    layers: collections.abc.Sequence[DecoderLayer],
+    layers: Sequence[DecoderLayer],
     *,
     dtype: mx.Dtype,
-    max_rollback: int,
+    allocator: Allocator,
 ) -> list[LayerEntry]:
     """Only the layers before the KV-shared ones keep keys and values."""
     return [
-        layer.layer_cache(dtype=dtype, max_rollback=max_rollback)
+        layer.layer_cache(dtype=dtype, allocator=allocator)
         for layer in layers
         if layer.self_attn.has_kv
     ]
@@ -303,9 +302,9 @@ class Model(BaseModel):
         return make_cache(self.args)
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, max_rollback: int = 0
+        self, *, dtype: mx.Dtype, allocator: Allocator
     ) -> list[LayerEntry]:
-        return layer_caches(self.layers, dtype=dtype, max_rollback=max_rollback)
+        return layer_caches(self.layers, dtype=dtype, allocator=allocator)
 
     @property
     def head_dim(self):

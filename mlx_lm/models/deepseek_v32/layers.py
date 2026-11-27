@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import KVCache, KVCacheHandle
+from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
 from mlx_lm.layers.attention import (
     MultiLinear,
     blocked_topk,
@@ -119,14 +119,14 @@ class Indexer(nn.Module):
             ..., -self.index_topk :
         ]
 
-    def key_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def key_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         """The keys alone: the indexer reads no values."""
         return KVCache(
             num_heads=1,
             key_dim=self.head_dim,
             value_dim=0,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -310,14 +310,14 @@ class DeepseekV32Attention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
-    def latent_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> KVCache:
+    def latent_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
         """The latent as keys and the rope keys as values."""
         return KVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )
 
 
@@ -448,10 +448,12 @@ class DeepseekV32DecoderLayer(nn.Module):
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, allocator: Allocator
+    ) -> tuple[KVCache, ...]:
         """The attention's latent and rope keys, then the indexer's keys."""
         attention = self.self_attn
         return (
-            attention.latent_cache(dtype=dtype, max_rollback=max_rollback),
-            attention.indexer.key_cache(dtype=dtype, max_rollback=max_rollback),
+            attention.latent_cache(dtype=dtype, allocator=allocator),
+            attention.indexer.key_cache(dtype=dtype, allocator=allocator),
         )

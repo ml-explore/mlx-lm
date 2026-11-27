@@ -5,7 +5,7 @@ from typing import Any, List, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -94,11 +94,11 @@ class Model(BaseModel):
         ]
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, max_rollback: int = 0
+        self, *, dtype: mx.Dtype, allocator: Allocator
     ) -> list[LayerEntry]:
         """Each loop over the layers has its own caches."""
         caches: list[LayerEntry] = []
         for _ in range(self.model.num_loops):
             for layer in self.layers:
-                caches.append(layer.layer_cache(dtype=dtype, max_rollback=max_rollback))
+                caches.append(layer.layer_cache(dtype=dtype, allocator=allocator))
         return caches

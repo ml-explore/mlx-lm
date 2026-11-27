@@ -5,7 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import LayerEntry
+from mlx_lm.cache import Allocator, LayerEntry
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma4 import checkpoint
 from mlx_lm.models.gemma4.config import ModelArgs
@@ -80,6 +80,6 @@ class Model(BaseModel):
         return make_cache(self.args.text)
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, max_rollback: int = 0
+        self, *, dtype: mx.Dtype, allocator: Allocator
     ) -> list[LayerEntry]:
-        return layer_caches(self.layers, dtype=dtype, max_rollback=max_rollback)
+        return layer_caches(self.layers, dtype=dtype, allocator=allocator)

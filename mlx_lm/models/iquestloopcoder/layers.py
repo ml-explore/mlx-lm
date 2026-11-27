@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache
+from mlx_lm.cache import Allocator, KVCache
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.iquestloopcoder.config import ModelArgs
@@ -116,7 +116,7 @@ class TransformerBlock(nn.Module):
         )
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, max_rollback: int, window: int | None = None
+        self, *, dtype: mx.Dtype, allocator: Allocator, window: int | None = None
     ) -> KVCache:
         """One loop's keys and values; the loop decides the window."""
         return KVCache(
@@ -124,5 +124,5 @@ class TransformerBlock(nn.Module):
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
             window=window,
-            max_rollback=max_rollback,
+            allocator=allocator,
         )

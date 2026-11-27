@@ -28,7 +28,7 @@ import numpy as np
 from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
-from .cache import ForwardBatch, ModelCache
+from .cache import DenseAllocator, ForwardBatch, ModelCache
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
     QuantizedKVCache,
@@ -603,7 +603,9 @@ def speculative_generate_step(
     # Create the KV caches for generation. Quantized caches are still the legacy
     # ones.
     if prompt_cache is None and kv_bits is None:
-        prompt_cache = model.create_cache(max_rollback=num_draft_tokens)
+        prompt_cache = model.create_cache(
+            allocator=DenseAllocator(max_rollback=num_draft_tokens)
+        )
     if isinstance(prompt_cache, ModelCache):
         if kv_bits is not None:
             raise ValueError(
@@ -613,7 +615,9 @@ def speculative_generate_step(
         model_cache = prompt_cache
         draft_cache = drafter_cache
         if draft_cache is None:
-            draft_cache = draft_model.create_cache(max_rollback=num_draft_tokens)
+            draft_cache = draft_model.create_cache(
+                allocator=DenseAllocator(max_rollback=num_draft_tokens)
+            )
 
         # The model drops up to every draft token, the drafter one fewer.
         needs = ((model_cache, num_draft_tokens), (draft_cache, num_draft_tokens - 1))

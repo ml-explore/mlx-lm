@@ -4,7 +4,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
-from mlx_lm.cache import KVCache
+from mlx_lm.cache import Allocator, KVCache
 from mlx_lm.layers.attention import (
     blocked_topk,
     min_context,
@@ -164,10 +164,12 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r, topk_indices
 
-    def layer_cache(self, *, dtype: mx.Dtype, max_rollback: int) -> tuple[KVCache, ...]:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, allocator: Allocator
+    ) -> tuple[KVCache, ...]:
         """A shared layer runs no indexer: it keeps only the latent and rope
         keys."""
         attention = self.self_attn
         if attention.indexer is not None:
-            return super().layer_cache(dtype=dtype, max_rollback=max_rollback)
-        return (attention.latent_cache(dtype=dtype, max_rollback=max_rollback),)
+            return super().layer_cache(dtype=dtype, allocator=allocator)
+        return (attention.latent_cache(dtype=dtype, allocator=allocator),)

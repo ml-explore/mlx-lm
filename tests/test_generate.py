@@ -7,6 +7,7 @@ from typing import List
 
 import mlx.core as mx
 
+from mlx_lm.cache import DenseAllocator
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -152,8 +153,8 @@ class TestGenerate(unittest.TestCase):
         class RejectedDraft:
             layers = model.layers
 
-            def create_cache(self, *, max_rollback=0):
-                return model.create_cache(max_rollback=max_rollback)
+            def create_cache(self, *, allocator=None):
+                return model.create_cache(allocator=allocator)
 
             def __call__(self, inputs, cache=None):
                 return model(inputs, cache=cache).at[..., 0].add(1e4)
@@ -204,14 +205,15 @@ class TestGenerate(unittest.TestCase):
         expected = [t for t, _ in generate_step(prompt, model, max_tokens=16)]
         for draft in [model, RejectedDraft()]:
             for num_draft_tokens in [0, 2]:
+                allocator = DenseAllocator(max_rollback=num_draft_tokens)
                 gen = speculative_generate_step(
                     prompt,
                     model,
                     draft,
                     num_draft_tokens=num_draft_tokens,
                     max_tokens=16,
-                    prompt_cache=model.create_cache(max_rollback=num_draft_tokens),
-                    drafter_cache=model.create_cache(max_rollback=num_draft_tokens),
+                    prompt_cache=model.create_cache(allocator=allocator),
+                    drafter_cache=model.create_cache(allocator=allocator),
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
 
