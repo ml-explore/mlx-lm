@@ -231,7 +231,7 @@ class Sequences:
                 cache=prefill.allocate_tokens(num_tokens=len(chunk)),
             )
         self.history.append(list(prompt))
-        return self.cache.copy_sequence_from(prefill, 0)
+        return self.cache.copy_sequence_from(prefill, sequence=0)
 
     def decode(self, new):
         logits = self.model(
@@ -396,7 +396,7 @@ def decode_batch(
         for index, request in enumerate(requests):
             if step == request.join_step:
                 batch.copy_sequence_from(
-                    prefilled(model, request, make_layers=make_layers), 0
+                    prefilled(model, request, make_layers=make_layers), sequence=0
                 )
                 decoding.append(index)
 
@@ -687,7 +687,7 @@ class TestCache(unittest.TestCase):
         other = ModelCache([CountCache()])
         other.allocate_sequence()
         other.allocate_tokens(num_tokens=5)
-        cache.copy_sequence_from(other, 0)
+        cache.copy_sequence_from(other, sequence=0)
         self.assertEqual(counts.state[0].tolist(), [2, 2, 2, 5])
 
         self.assertEqual(cache.free_sequences([0]), (3, 1, 2))
@@ -759,7 +759,7 @@ class TestCache(unittest.TestCase):
 
         for other, sequence in zip(others, (0, 0, 0, 1), strict=True):
             with self.assertRaises(ValueError):
-                cache.copy_sequence_from(other, sequence)
+                cache.copy_sequence_from(other, sequence=sequence)
         self.assertEqual(cache.num_sequences, 1)  # the refused copies changed nothing
 
     def test_deep_copy(self):
@@ -806,7 +806,7 @@ class TestCache(unittest.TestCase):
         encoding = QuantizedEncoding(bits=8, group_size=32)
         target = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, encoding=encoding)
         batch = ModelCache([target])
-        batch.copy_sequence_from(prefill, 0)
+        batch.copy_sequence_from(prefill, sequence=0)
 
         packed, scales, biases = target.state[:3]
         self.assertEqual(packed.dtype, mx.uint32)
@@ -934,7 +934,7 @@ class TestCache(unittest.TestCase):
 
         # A sequence copied out of the paged batch carries on in a dense cache.
         alone = Sequences(self, model, lambda: model.layer_caches(dtype=mx.float32))
-        alone.cache.copy_sequence_from(batch.cache, 1)
+        alone.cache.copy_sequence_from(batch.cache, sequence=1)
         alone.history.append(batch.history[1])
         alone.decode(tokens(1, 2))
 

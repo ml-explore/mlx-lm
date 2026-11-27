@@ -152,6 +152,9 @@ class TestGenerate(unittest.TestCase):
         class RejectedDraft:
             layers = model.layers
 
+            def create_cache(self, *, max_rollback=0):
+                return model.create_cache(max_rollback=max_rollback)
+
             def __call__(self, inputs, cache=None):
                 return model(inputs, cache=cache).at[..., 0].add(1e4)
 
@@ -469,6 +472,7 @@ class TestGenerate(unittest.TestCase):
         self.model.make_cache = lambda: [
             RotatingKVCache(max_size=4) for _ in self.model.layers
         ]
+        self.addCleanup(delattr, self.model, "make_cache")
         batch_gen = BatchGenerator(
             self.model,
             stop_tokens=self.tokenizer.eos_token_ids,
@@ -490,6 +494,8 @@ class TestGenerate(unittest.TestCase):
                     self.tokenizer,
                     prompts[e],
                     max_tokens=10,
+                    # The legacy caches, with the window above, like the batch.
+                    prompt_cache=make_prompt_cache(self.model),
                 )
             ):
                 batch_logprobs = batch_responses[uid][i]
@@ -497,8 +503,6 @@ class TestGenerate(unittest.TestCase):
                 self.assertTrue(
                     mx.allclose(batch_logprobs, logprobs, rtol=1e-4, atol=1e-4)
                 )
-
-        del self.model.make_cache
 
     def test_batch_generate_with_logits_processors(self):
         """Test that batch_generate with logits_processors produces correct results."""
@@ -677,6 +681,7 @@ class TestGenerate(unittest.TestCase):
                 self.model.make_cache = lambda: [
                     RotatingKVCache(max_size=4) for _ in self.model.layers
                 ]
+                self.addCleanup(delattr, self.model, "make_cache")
 
             # Make the prompts
             prompts_a = [
@@ -747,9 +752,6 @@ class TestGenerate(unittest.TestCase):
                     self.assertTrue(
                         mx.allclose(batch_logprobs, logprobs, rtol=1e-4, atol=1e-4)
                     )
-
-            if rotating:
-                del self.model.make_cache
 
     def _continued_generation_test_helper(self, model):
         def rand_prompt(n):

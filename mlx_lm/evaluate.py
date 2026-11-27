@@ -6,13 +6,12 @@ Adapted from a PyTorch implementation by David Grangier
 
 import argparse
 import collections
-import copy
 import json
 import logging
 import os
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 import lm_eval
 import mlx.core as mx
@@ -22,8 +21,8 @@ from lm_eval.api.model import LM
 from lm_eval.api.registry import register_model
 from tqdm import tqdm
 
+from .cache import ModelCache
 from .generate import batch_generate
-from .models.cache import make_prompt_cache
 from .sample_utils import make_sampler
 from .utils import load
 
@@ -98,26 +97,33 @@ class MLXLM(LM):
 
     def _process_prompt(self, prompt, step_size: int = 2048):
         prompt = mx.array(prompt)[None]
-        cache = make_prompt_cache(self._model)
+        cache = self._model.create_cache()
+        cache.allocate_sequence()
         for i in range(0, prompt.shape[1], step_size):
-            logits = self._model(prompt[:, i : i + step_size], cache=cache)
-            mx.eval([c.state for c in cache])
+            chunk = prompt[:, i : i + step_size]
+            forward = cache.allocate_tokens(num_tokens=chunk.shape[1])
+            logits = self._model(chunk, cache=forward)
+            mx.eval(cache.state)
             mx.clear_cache()
         logprobs = nn.log_softmax(logits[:, -1, :].astype(mx.float32))
         return logprobs, cache
 
-    def _score_fn(self, inputs, cache: Optional[Any] = None, step_size: int = 2048):
+    def _score_fn(self, inputs, cache: ModelCache | None = None, step_size: int = 2048):
         inputs, lengths = _pad_inputs(inputs)
         inputs, targets = inputs[..., :-1], inputs[..., 1:]
 
-        cache = cache or make_prompt_cache(self._model)
+        # One sequence per row of the padded batch.
+        if cache is None:
+            cache = self._model.create_cache()
+            for _ in range(inputs.shape[0]):
+                cache.allocate_sequence()
         offset = 0
         scores, is_greedy = [], []
         for i in range(0, inputs.shape[1], step_size):
             inp = inputs[:, i : i + step_size]
             T = inp.shape[1]
 
-            logits = self._model(inp, cache=cache)
+            logits = self._model(inp, cache=cache.allocate_tokens(num_tokens=T))
             log_probs = nn.log_softmax(logits.astype(mx.float32))
 
             score = mx.take_along_axis(
@@ -225,8 +231,10 @@ class MLXLM(LM):
 
                 if len(inputs) == 1:
                     continue
+                continuation_cache = self._model.create_cache()
+                continuation_cache.copy_sequence_from(cache, sequence=0)
                 score, _, ig = self._score_fn(
-                    mx.array(inputs)[None, :], cache=copy.deepcopy(cache)
+                    mx.array(inputs)[None, :], cache=continuation_cache
                 )
                 scores[-1] += mx.sum(score).item()
                 is_greedy[-1] &= mx.all(ig).item()
