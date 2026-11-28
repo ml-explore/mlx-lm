@@ -109,6 +109,16 @@ class CompressedCache(LayerCache, LayerCacheHandle, Storage):
         self.pending_kv = source.pending_kv
         self.pending_gate = source.pending_gate
 
+    def read_sequence(self, sequence: int, *, length: int) -> NoReturn:
+        del sequence, length
+        raise ValueError("A CompressedCache can't be saved or restored yet.")
+
+    def write_sequence(
+        self, sequence: int, contents: object, *, length: int
+    ) -> NoReturn:
+        del sequence, contents, length
+        raise ValueError("A CompressedCache can't be saved or restored yet.")
+
     def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> "CompressedCache":
         del starts, num_tokens
         return self

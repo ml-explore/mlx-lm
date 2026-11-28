@@ -6,6 +6,7 @@ from mlx_lm.cache.allocators import (
     PagedAllocator,
     TransientAllocator,
 )
+from mlx_lm.cache.io import read_metadata
 from mlx_lm.cache.kv import (
     DenseTokenStorage,
     Encoding,
@@ -17,6 +18,7 @@ from mlx_lm.cache.kv import (
     KVCacheHandle,
     PagedTokenStorage,
     QuantizedEncoding,
+    StoredTokens,
     TokenCache,
     TokenCacheHandle,
     TokenStorage,
@@ -45,6 +47,7 @@ __all__ = [
     "IdentityEncoding",
     "QuantizedEncoding",
     "EncodingPolicy",
+    "StoredTokens",
     "TokenStorage",
     "DenseTokenStorage",
     "PagedTokenStorage",
@@ -66,4 +69,5 @@ __all__ = [
     "HandleEntry",
     "ModelCacheHandle",
     "ModelCache",
+    "read_metadata",
 ]

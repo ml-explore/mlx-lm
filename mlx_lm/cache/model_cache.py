@@ -1,10 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_map
 
+from mlx_lm.cache import io
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage
 
 __all__ = ["LayerEntry", "HandleEntry", "ModelCacheHandle", "ModelCache"]
@@ -126,6 +127,52 @@ class ModelCache:
     def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
         return self.copy_sequences_from(source, sequences=(sequence,))[0]
 
+    def read_sequence(self, sequence: int) -> tuple[Any, ...]:
+        """What each storage keeps of ``sequence``."""
+        length = self._lengths[sequence]
+        return tuple(
+            storage.read_sequence(sequence, length=length) for storage in self._storages
+        )
+
+    def add_sequence(self, contents: Sequence[Any], *, length: int) -> int:
+        """Add a sequence of ``length`` tokens whose storages hold ``contents``, one
+        each as ``read_sequence`` gives them; returns its index."""
+        if len(contents) != len(self._storages):
+            raise ValueError(
+                f"Contents for {len(contents)} storages, not {len(self._storages)}."
+            )
+        sequence = self.allocate_sequence()
+        try:
+            for storage, part in zip(self._storages, contents, strict=True):
+                storage.write_sequence(sequence, part, length=length)
+        except ValueError:
+            self.free_sequences((sequence,))
+            raise
+
+        self._lengths = (*self._lengths[:sequence], length)
+        self._longest = (*self._longest[:sequence], length)
+        return sequence
+
+    def save_sequence(
+        self,
+        file_name: str,
+        *,
+        sequence: int,
+        metadata: Mapping[str, str] | None = None,
+    ) -> None:
+        """Save what each storage keeps of ``sequence``, as stored."""
+        io.save(
+            file_name,
+            self.read_sequence(sequence),
+            length=self._lengths[sequence],
+            metadata=metadata,
+        )
+
+    def load_sequence(self, file_name: str) -> int:
+        """Add the sequence saved in ``file_name``; returns its index."""
+        saved = io.load(file_name)
+        return self.add_sequence(saved.contents, length=saved.length)
+
     def allocate_tokens(self, *, num_tokens: int) -> ModelCacheHandle:
         """Give every sequence ``num_tokens`` more tokens; returns the handle
         for the forward that writes them."""
@@ -215,6 +262,10 @@ class ModelCache:
         if not limits:
             return None
         return min(limits)
+
+    @property
+    def storages(self) -> tuple[Storage, ...]:
+        return self._storages
 
     @property
     def state(self) -> tuple[mx.array, ...]:

@@ -5,6 +5,8 @@ import dataclasses
 import functools
 import io
 import math
+import os
+import tempfile
 import unittest
 from typing import Callable, Sequence
 
@@ -31,6 +33,7 @@ from mlx_lm.cache import (
     StateCache,
     StateCacheHandle,
     TransientAllocator,
+    read_metadata,
 )
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
@@ -891,6 +894,93 @@ class TestCache(unittest.TestCase):
             with self.subTest(reason), self.assertRaises(ValueError):
                 cache.copy_sequence_from(source, sequence=sequence)
         self.assertEqual(cache.num_sequences, 1)  # the refused copies changed nothing
+
+        # Rollback room only changes what a window keeps.
+        def full(*, max_rollback: int) -> ModelCache:
+            allocator = DenseAllocator(max_rollback=max_rollback)
+            layer = KVCache(
+                num_heads=1, key_dim=4, dtype=mx.float32, allocator=allocator
+            )
+            full_cache = ModelCache([layer])
+            full_cache.allocate_sequence()
+            return full_cache
+
+        target = full(max_rollback=0)
+        target.copy_sequence_from(full(max_rollback=2), sequence=0)
+        self.assertEqual(target.num_sequences, 2)
+
+    def test_saved_sequences(self):
+        # A saved sequence loads into a new cache, which then continues as the
+        # one saved.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        llama_model, wide = self.llama, self.quantizable_llama
+        cases = {
+            "windows and full attention": (
+                llama_model,
+                lambda: llama_layers(llama_model),
+                lambda: llama_layers(llama_model),
+                1e-5,
+            ),
+            "states": (
+                self.qwen3_next,
+                lambda: qwen3_next_layers(self.qwen3_next),
+                lambda: qwen3_next_layers(self.qwen3_next),
+                1e-5,
+            ),
+            "paged into dense": (
+                llama_model,
+                lambda: llama_layers(llama_model, block_size=BLOCK_SIZE),
+                lambda: llama_layers(llama_model),
+                1e-5,
+            ),
+            "8 bits into rows as written": (
+                wide,
+                lambda: llama_layers(wide, encoding=q8),
+                lambda: llama_layers(wide),
+                0.05,
+            ),
+        }
+        for name, (model, saved_layers, loaded_layers, atol) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                file_name = os.path.join(directory, "sequence.safetensors")
+                saved = ModelCache(saved_layers())
+                saved.allocate_sequence()
+                prompt = mx.array(tokens(1, 9))
+                model(prompt, cache=saved.allocate_tokens(num_tokens=9))
+                saved.save_sequence(file_name, sequence=0, metadata={"model": name})
+
+                loaded = ModelCache(loaded_layers())
+                self.assertEqual(loaded.load_sequence(file_name), 0)
+                self.assertEqual(loaded.lengths, (9,))
+                self.assertEqual(read_metadata(file_name), {"model": name})
+
+                step = mx.array(tokens(1, 1))
+                want = model(step, cache=saved.allocate_tokens(num_tokens=1))
+                got = model(step, cache=loaded.allocate_tokens(num_tokens=1))
+                self.assertTrue(mx.allclose(want, got, atol=atol))
+
+    def test_saved_sequence_refusals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file_name = os.path.join(directory, "sequence.safetensors")
+            cache = ModelCache(llama_layers(self.llama))
+            cache.allocate_sequence()
+            prompt = mx.array(tokens(1, 6))
+            self.llama(prompt, cache=cache.allocate_tokens(num_tokens=6))
+            cache.save_sequence(file_name, sequence=0)
+
+            # Windows with rollback room keep other positions.
+            other = ModelCache(llama_layers(self.llama, max_rollback=2))
+            with self.assertRaises(ValueError):
+                other.load_sequence(file_name)
+            self.assertEqual(other.num_sequences, 0)
+
+            # Not a saved sequence, as a prompt cache of an older mlx-lm is not.
+            other_file = os.path.join(directory, "other.safetensors")
+            mx.save_safetensors(other_file, {"x": mx.zeros(1)}, {"model": "tiny"})
+            with self.assertRaises(ValueError):
+                read_metadata(other_file)
+            with self.assertRaises(ValueError):
+                ModelCache(llama_layers(self.llama)).load_sequence(other_file)
 
     def test_deep_copy(self):
         cache = ModelCache(qwen3_next_layers(self.qwen3_next))
