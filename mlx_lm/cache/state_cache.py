@@ -18,8 +18,7 @@ __all__ = ["StateStorage", "StateCacheHandle", "StateCache"]
 
 
 class StateStorage(Storage):
-    """Arrays of a fixed shape per sequence, replaced whole at every forward.
-    No rollback until replay."""
+    """Arrays of a fixed shape per sequence, replaced whole at every forward."""
 
     def __init__(
         self,
@@ -61,7 +60,6 @@ class StateStorage(Storage):
         if count == 0:
             return
 
-        # One gather per state, into the last sequences.
         indices = mx.array(sequences, dtype=mx.int32)
         for index, (state, source_state) in enumerate(
             zip(self._states, source._states, strict=True)
@@ -83,7 +81,6 @@ class StateStorage(Storage):
         self._states[index] = value
 
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        """Evaluating the first state evaluates ``array`` too."""
         self._states[0] = mx.depends(self._states[0], array)
 
     @property
@@ -141,8 +138,7 @@ class StateCacheHandle(LayerCacheHandle):
 
 
 class StateCache(LayerCache):
-    """Arrays a layer replaces at every forward, such as GDN states, given by
-    their shapes per sequence. No rollback until replay."""
+    """Arrays a layer replaces at every forward, such as GDN states."""
 
     def __init__(
         self,

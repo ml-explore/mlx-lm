@@ -21,15 +21,10 @@ __all__ = ["Allocator", "DenseAllocator", "PagedAllocator", "TransientAllocator"
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Allocator(abc.ABC):
-    """The caller's choices for a model cache's storages: where they live, how
-    much rollback room they keep, the most positions a layer keeps, and how keys
-    and values are encoded. A layer's cache kind calls it to make its storages.
-
-    ``max_rollback`` is how many tokens below the longest a sequence has been
-    every layer can roll back, at least. With ``max_kv_size``, a layer whose
-    window is missing or larger keeps its first ``num_sinks`` positions and the
-    last ``max_kv_size - num_sinks``. ``encoding_policy`` moves the rows of
-    every token storage from one encoding to the next."""
+    """The caller's choices for a model cache's storages. Every layer can roll a
+    sequence back ``max_rollback`` tokens below its longest. With
+    ``max_kv_size``, a layer whose window is missing or larger keeps its first
+    ``num_sinks`` positions and the last ``max_kv_size - num_sinks``."""
 
     max_rollback: int = 0
     max_kv_size: int | None = None
@@ -56,9 +51,9 @@ class Allocator(abc.ABC):
         dtypes: Mapping[str, mx.Dtype],
         window: int | None = None,
     ) -> TokenStorage:
-        """Rows of ``shapes`` [heads, width] per token for a layer with
-        ``window``, encoded as ``encoding_policy`` says. Where ``max_kv_size``
-        is smaller, the storage keeps the cap's window and sinks instead."""
+        """A token storage of ``shapes`` [heads, width] per token for a layer
+        with ``window``, or with the cap's window and sinks where
+        ``max_kv_size`` is smaller."""
         num_sinks = 0
         cap = self.max_kv_size
         if cap is not None and (window is None or window > cap):
@@ -88,14 +83,12 @@ class Allocator(abc.ABC):
         window: int | None,
         num_sinks: int,
     ) -> TokenStorage:
-        """A token storage keeping ``window`` and ``num_sinks``, the cap
-        applied."""
+        """The token storage, with the cap applied."""
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class DenseAllocator(Allocator):
-    """One buffer per array, with a row per sequence: what suits a single
-    sequence best."""
+    """One buffer per array, a row per sequence."""
 
     def _token_storage(
         self,
@@ -117,8 +110,7 @@ class DenseAllocator(Allocator):
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class PagedAllocator(Allocator):
-    """Blocks of ``block_size`` tokens from a pool per array, so that each
-    sequence holds only the blocks it needs."""
+    """Blocks of ``block_size`` tokens from a pool per array."""
 
     block_size: int
 
@@ -155,8 +147,7 @@ class PagedAllocator(Allocator):
 
 @dataclasses.dataclass(frozen=True, init=False)
 class TransientAllocator(Allocator):
-    """Storage for one forward from position 0 that keeps nothing: what a model
-    runs on without a cache. It takes no settings."""
+    """Storage that keeps nothing, for a forward without a cache."""
 
     def __init__(self):
         super().__init__()

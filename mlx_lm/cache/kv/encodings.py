@@ -12,22 +12,20 @@ Encoded = TypeVar("Encoded", mx.array, tuple[mx.array, ...])
 
 
 class Encoding(abc.ABC, Generic[Encoded]):
-    """How keys or values are stored: encoded from the arrays a layer writes,
-    and decoded back."""
+    """How rows are stored: encoded from what a layer writes, and decoded back."""
 
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
         """``array`` [sequences, heads, tokens, width] as stored: an array, or a
-        tuple of them, each with the tokens on the same axis."""
+        tuple of arrays with the tokens on the same axis."""
 
     @abc.abstractmethod
-    def decode(self, encoded: Encoded) -> mx.array:
-        """The array ``encode`` stored, as closely as the encoding keeps it."""
+    def decode(self, encoded: Encoded) -> mx.array: ...
 
 
 @dataclasses.dataclass(frozen=True)
 class IdentityEncoding(Encoding[mx.array]):
-    """Keys and values as written, in the layer's dtype."""
+    """Rows as written, in the layer's dtype."""
 
     def encode(self, array: mx.array) -> mx.array:
         return array
@@ -38,8 +36,8 @@ class IdentityEncoding(Encoding[mx.array]):
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class QuantizedEncoding(Encoding[tuple[mx.array, ...]]):
-    """``mx.quantize`` per token, in groups along the head dimension: the packed
-    values, then the scales and biases."""
+    """``mx.quantize`` in groups along the head dimension: packed values, scales
+    and biases."""
 
     bits: int = 8
     group_size: int = 64
