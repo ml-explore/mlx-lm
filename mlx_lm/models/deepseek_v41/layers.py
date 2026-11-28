@@ -6,7 +6,14 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, LayerCache, LayerCacheHandle, Storage
+from mlx_lm.cache import (
+    Allocator,
+    IdentityEncoding,
+    LayerCache,
+    LayerCacheHandle,
+    PagedAllocator,
+    Storage,
+)
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
@@ -716,5 +723,15 @@ class DecoderLayer(nn.Module):
         return streams, ffn_pre
 
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> CompressedCache:
-        del dtype, allocator
+        del dtype
+        # The stopgap keeps its own arrays: it can't cap, page or encode them.
+        if (
+            isinstance(allocator, PagedAllocator)
+            or allocator.max_kv_size is not None
+            or allocator.encoding_policy.encoding != IdentityEncoding()
+        ):
+            raise ValueError(
+                "DeepSeek-V4.1 keeps its own cache for now; it can't follow "
+                f"{allocator}."
+            )
         return CompressedCache(window_size=self.self_attn.window)

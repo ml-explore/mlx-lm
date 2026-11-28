@@ -83,11 +83,15 @@ class Attention(nn.Module):
         keys, values = cache.update_and_fetch(keys, values)
 
         if self.block_sparse:
-            query_positions = mx.array(offset).reshape(-1, 1) + mx.arange(L)
-            key_positions = mx.arange(keys.shape[-2])[None]
-            if isinstance(cache, legacy_cache.BatchKVCache):
-                # The legacy batch cache pads each sequence on the left.
-                key_positions = key_positions - cache.left_padding[:, None]
+            if isinstance(cache, KVCacheHandle):
+                query_positions, key_positions = cache.qk_positions()
+            else:
+                # Legacy caches return every row in order; the batch cache
+                # pads each sequence on the left.
+                query_positions = mx.array(offset).reshape(-1, 1) + mx.arange(L)
+                key_positions = mx.arange(keys.shape[-2])[None]
+                if isinstance(cache, legacy_cache.BatchKVCache):
+                    key_positions = key_positions - cache.left_padding[:, None]
             output = self._block_sparse_attention(
                 queries,
                 keys,

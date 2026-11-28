@@ -2,7 +2,6 @@
 
 import dataclasses
 import json
-import struct
 from typing import Any, Mapping, Sequence
 
 import mlx.core as mx
@@ -30,11 +29,9 @@ class SavedSequence:
 
 def read_metadata(file_name: str) -> dict[str, str]:
     """The caller's metadata of a saved sequence, without reading its arrays."""
-    with open(file_name, "rb") as file:
-        (header_size,) = struct.unpack("<Q", file.read(8))
-        header = json.loads(file.read(header_size))
-    metadata = header.get("__metadata__", {})
-    _check_saved(metadata, file_name=file_name)
+    # Loading is lazy: it reads only the header.
+    _, metadata = mx.load(file_name, return_metadata=True)
+    _layout(metadata, file_name=file_name)
     return {key: value for key, value in metadata.items() if key != _LAYOUT_KEY}
 
 
@@ -64,6 +61,8 @@ def save(
 
     layout = {"version": _VERSION, "length": length, "storages": storages}
     metadata = {} if metadata is None else metadata
+    if _LAYOUT_KEY in metadata:
+        raise ValueError(f"The metadata key {_LAYOUT_KEY} is the format's own.")
     mx.save_safetensors(
         file_name, arrays, {**metadata, _LAYOUT_KEY: json.dumps(layout)}
     )
@@ -72,30 +71,36 @@ def save(
 def load(file_name: str) -> SavedSequence:
     """The sequence saved in ``file_name``."""
     arrays, metadata = mx.load(file_name, return_metadata=True)
-    _check_saved(metadata, file_name=file_name)
-    layout = json.loads(metadata[_LAYOUT_KEY])
-    if layout["version"] != _VERSION:
+    layout = _layout(metadata, file_name=file_name)
+    try:
+        contents = []
+        for index, storage in enumerate(layout["storages"]):
+            if "states" in storage:
+                states = range(storage["states"])
+                contents.append(tuple(arrays[f"{index}.{state}"] for state in states))
+            else:
+                contents.append(_rows(storage, arrays, index=index))
+        return SavedSequence(contents=tuple(contents), length=layout["length"])
+    except KeyError as error:
         raise ValueError(
-            f"{file_name} has version {layout['version']} of the format, not "
-            f"{_VERSION}."
-        )
-
-    contents = []
-    for index, storage in enumerate(layout["storages"]):
-        if "states" in storage:
-            states = range(storage["states"])
-            contents.append(tuple(arrays[f"{index}.{state}"] for state in states))
-        else:
-            contents.append(_rows(storage, arrays, index=index))
-    return SavedSequence(contents=tuple(contents), length=layout["length"])
+            f"{file_name} has no {error}: it isn't a whole saved sequence."
+        ) from error
 
 
-def _check_saved(metadata: Mapping[str, str], *, file_name: str) -> None:
+def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:
+    """The layout of a saved sequence's arrays, in this version of the format."""
     if _LAYOUT_KEY not in metadata:
         raise ValueError(
             f"{file_name} holds no saved sequence. A prompt cache saved by an older "
             "mlx-lm must be saved again with mlx_lm.cache_prompt."
         )
+    layout = json.loads(metadata[_LAYOUT_KEY])
+    if layout.get("version") != _VERSION:
+        raise ValueError(
+            f"{file_name} has version {layout.get('version')!r} of the format, "
+            f"not {_VERSION}."
+        )
+    return layout
 
 
 def _rows_layout(part: StoredTokens) -> dict[str, Any]:

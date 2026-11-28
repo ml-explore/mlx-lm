@@ -453,22 +453,24 @@ def generate_step(
 
     tokens = None
 
-    if prompt_cache is None:
-        allocator = make_allocator(
-            max_kv_size=max_kv_size,
-            kv_bits=kv_bits,
-            kv_group_size=kv_group_size,
-            quantized_kv_start=quantized_kv_start,
-        )
-        prompt_cache = model.create_cache(allocator=allocator)
-    elif isinstance(prompt_cache, ModelCache):
-        if kv_bits is not None or max_kv_size is not None:
-            raise ValueError(
-                "A given ModelCache has its size cap and encoding from its "
-                "allocator: give max_kv_size and kv_bits to that instead."
+    # A first forward that reads arrays made on another stream is slower.
+    with mx.stream(stream):
+        if prompt_cache is None:
+            allocator = make_allocator(
+                max_kv_size=max_kv_size,
+                kv_bits=kv_bits,
+                kv_group_size=kv_group_size,
+                quantized_kv_start=quantized_kv_start,
             )
-    if isinstance(prompt_cache, ModelCache):
-        _continue_one_sequence(prompt_cache)
+            prompt_cache = model.create_cache(allocator=allocator)
+        elif isinstance(prompt_cache, ModelCache):
+            if kv_bits is not None or max_kv_size is not None:
+                raise ValueError(
+                    "A given ModelCache has its size cap and encoding from its "
+                    "allocator: give max_kv_size and kv_bits to that instead."
+                )
+        if isinstance(prompt_cache, ModelCache):
+            _continue_one_sequence(prompt_cache)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -635,44 +637,54 @@ def speculative_generate_step(
         kv_group_size=kv_group_size,
         quantized_kv_start=quantized_kv_start,
     )
-    if prompt_cache is None:
-        prompt_cache = model.create_cache(allocator=allocator)
-    elif isinstance(prompt_cache, ModelCache) and kv_bits is not None:
-        raise ValueError(
-            "A given ModelCache has its encoding from its allocator: give "
-            "kv_bits to that instead."
-        )
-    if isinstance(prompt_cache, ModelCache):
-        model_cache = prompt_cache
-        draft_cache = drafter_cache
-        if draft_cache is None:
-            draft_cache = draft_model.create_cache(allocator=allocator)
-
-        # The model drops up to every draft token, the drafter one fewer.
-        needs = ((model_cache, num_draft_tokens), (draft_cache, num_draft_tokens - 1))
-        for cache, needed in needs:
-            _continue_one_sequence(cache)
-            limit = cache.max_rollback
-            if limit is not None and limit < needed:
-                raise ValueError(
-                    f"Speculative decoding rolls back up to {needed} tokens, "
-                    f"but the cache rolls back at most {limit}."
-                )
-    elif drafter_cache is not None:
-        raise ValueError(
-            "A drafter_cache goes with a ModelCache for the model: a list of "
-            "legacy caches holds both models' caches."
-        )
-    else:
-        model_cache = prompt_cache[: len(model.layers)]
-        draft_cache = prompt_cache[len(model.layers) :]
-
-        if not can_trim_prompt_cache(model_cache):
-            types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+    # A first forward that reads arrays made on another stream is slower.
+    with mx.stream(stream):
+        if prompt_cache is None:
+            prompt_cache = model.create_cache(allocator=allocator)
+        elif isinstance(prompt_cache, ModelCache) and kv_bits is not None:
             raise ValueError(
-                f"Speculative decoding requires a trimmable prompt cache "
-                f"(got {types})."
+                "A given ModelCache has its encoding from its allocator: give "
+                "kv_bits to that instead."
             )
+        if isinstance(prompt_cache, ModelCache):
+            model_cache = prompt_cache
+            draft_cache = drafter_cache
+            if draft_cache is None:
+                if any(model_cache.lengths):
+                    raise ValueError(
+                        "A prompt_cache that holds tokens needs the drafter_cache "
+                        "that holds them too."
+                    )
+                draft_cache = draft_model.create_cache(allocator=allocator)
+
+            # The model drops up to every draft token, the drafter one fewer.
+            needs = (
+                (model_cache, num_draft_tokens),
+                (draft_cache, num_draft_tokens - 1),
+            )
+            for cache, needed in needs:
+                _continue_one_sequence(cache)
+                limit = cache.max_rollback
+                if limit is not None and limit < needed:
+                    raise ValueError(
+                        f"Speculative decoding rolls back up to {needed} tokens, "
+                        f"but the cache rolls back at most {limit}."
+                    )
+        elif drafter_cache is not None:
+            raise ValueError(
+                "A drafter_cache goes with a ModelCache for the model: a list of "
+                "legacy caches holds both models' caches."
+            )
+        else:
+            model_cache = prompt_cache[: len(model.layers)]
+            draft_cache = prompt_cache[len(model.layers) :]
+
+            if not can_trim_prompt_cache(model_cache):
+                types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+                raise ValueError(
+                    f"Speculative decoding requires a trimmable prompt cache "
+                    f"(got {types})."
+                )
 
     sampler = sampler or greedy_sampler
 
@@ -2350,8 +2362,9 @@ def main():
             kv_group_size=args.kv_group_size,
             quantized_kv_start=args.quantized_kv_start,
         )
-        prompt_cache = model.create_cache(allocator=allocator)
-        prompt_cache.load_sequence(args.prompt_cache_file)
+        with mx.stream(generation_stream):
+            prompt_cache = model.create_cache(allocator=allocator)
+            prompt_cache.load_sequence(args.prompt_cache_file)
 
     response = generate(
         model,

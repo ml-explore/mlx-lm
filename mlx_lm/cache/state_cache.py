@@ -74,6 +74,10 @@ class StateStorage(Storage):
         self, sequence: int, contents: tuple[mx.array, ...], *, length: int
     ) -> None:
         del length
+        if not isinstance(contents, tuple) or len(contents) != len(self._states):
+            raise ValueError(
+                f"A state storage takes a tuple of its {len(self._states)} states."
+            )
         for index, (state, part) in enumerate(zip(self._states, contents, strict=True)):
             shape = (1, *self._shapes[index])
             check_array(f"state {index}", part, shape=shape, dtype=state.dtype)

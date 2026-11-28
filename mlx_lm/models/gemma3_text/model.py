@@ -46,7 +46,7 @@ class Gemma3TextModel(nn.Module):
             h = input_embeddings
         else:
             h = self.embed_tokens(inputs)
-        h *= mx.array(self.args.hidden_size**0.5, mx.bfloat16).astype(h.dtype)
+        h = h * mx.array(self.args.hidden_size**0.5, mx.bfloat16).astype(h.dtype)
 
         global_mask = create_attention_mask(h, cache[self.sliding_window_pattern - 1])
 
