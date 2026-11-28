@@ -14,9 +14,7 @@ HandleEntry = LayerCacheHandle | tuple[LayerCacheHandle, ...]
 
 
 class ModelCacheHandle(Sequence):
-    """A model cache during one forward over every sequence, as the model uses
-    it: a handle per layer entry (a tuple of handles for a tuple entry), and
-    what they share. It is read-only; a slice is a tuple of entries."""
+    """A model cache during one forward: a handle per layer entry, read-only."""
 
     def __init__(
         self,
@@ -46,7 +44,6 @@ class ModelCacheHandle(Sequence):
 
     @property
     def offset(self) -> mx.array:
-        """The starts as an array, as RoPE takes them."""
         return mx.array(self._starts)
 
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
@@ -75,8 +72,8 @@ class ModelCache:
         self._longest: tuple[int, ...] = ()
 
     def allocate_sequences(self, *, num_sequences: int) -> range:
-        """Allocate ``num_sequences`` empty sequences after the others, each
-        storage growing once, and return their indices."""
+        """Add ``num_sequences`` empty sequences after the others; returns their
+        indices."""
         if num_sequences < 0:
             raise ValueError(f"Cannot allocate {num_sequences} sequences.")
         first = self.num_sequences
@@ -93,8 +90,8 @@ class ModelCache:
     def copy_sequences_from(
         self, source: "ModelCache", *, sequences: Sequence[int]
     ) -> range:
-        """Copy ``source``'s ``sequences`` into new sequences after the others, in
-        order, and return their indices. A sequence may repeat."""
+        """Copy ``source``'s ``sequences``, which may repeat, after the others;
+        returns their indices."""
         sequences = tuple(sequences)
         for sequence in sequences:
             if not 0 <= sequence < source.num_sequences:
@@ -118,7 +115,6 @@ class ModelCache:
             self.free_sequences(tuple(targets))
             raise
 
-        # The copies are the last sequences.
         longest = tuple(source._longest[sequence] for sequence in sequences)
         self._lengths = (*self._lengths[: targets.start], *lengths)
         self._longest = (*self._longest[: targets.start], *longest)
@@ -131,8 +127,8 @@ class ModelCache:
         return self.copy_sequences_from(source, sequences=(sequence,))[0]
 
     def allocate_tokens(self, *, num_tokens: int) -> ModelCacheHandle:
-        """Give every sequence ``num_tokens`` more tokens, which the next forward
-        writes. Returns the handle to pass to the model as ``cache=``."""
+        """Give every sequence ``num_tokens`` more tokens; returns the handle
+        for the forward that writes them."""
         if num_tokens < 1:
             raise ValueError(f"A forward adds at least 1 token, not {num_tokens}.")
         if self.num_sequences == 0:
@@ -182,8 +178,8 @@ class ModelCache:
         self._lengths = new_lengths
 
     def free_sequences(self, sequences: Sequence[int]) -> tuple[int, ...]:
-        """The last sequences move into the gaps. Returns the old index of each
-        remaining sequence."""
+        """Free ``sequences``; the last sequences move into the gaps. Returns
+        the old index of each remaining sequence."""
         for sequence in sequences:
             if not 0 <= sequence < self.num_sequences:
                 raise ValueError(f"The cache has no sequence {sequence}.")
@@ -202,7 +198,6 @@ class ModelCache:
 
     @property
     def lengths(self) -> tuple[int, ...]:
-        """The tokens each sequence holds."""
         return self._lengths
 
     @property
@@ -211,8 +206,7 @@ class ModelCache:
 
     @property
     def max_rollback(self) -> int | None:
-        """How far below the longest it has been a sequence can roll back: the
-        least of the layers' limits, None for no limit."""
+        """The least of the storages' limits; None for no limit."""
         limits = [
             storage.max_rollback
             for storage in self._storages

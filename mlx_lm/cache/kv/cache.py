@@ -28,15 +28,13 @@ __all__ = [
     "KeyCache",
 ]
 
-# Stored keys are [sequences, heads, tokens, key_dim], each array of them when
-# they are encoded as several.
+# Stored keys are [sequences, heads, tokens, key_dim].
 _TOKEN_AXIS = 2
 
 
 class TokenCacheHandle(LayerCacheHandle, Generic[Encoded]):
-    """A forward's view of a layer cache over one token storage: the
-    ``num_tokens`` tokens it adds to sequences of ``starts`` tokens, and the
-    masks and positions that follow."""
+    """A forward's view of a token cache: ``num_tokens`` tokens added to
+    sequences of ``starts`` tokens."""
 
     def __init__(
         self, cache: "TokenCache[Encoded]", *, starts: tuple[int, ...], num_tokens: int
@@ -45,7 +43,6 @@ class TokenCacheHandle(LayerCacheHandle, Generic[Encoded]):
         self._cache = cache
         self._starts = starts
         self._num_tokens = num_tokens
-        # What RoPE, masks and positions read: one array per forward.
         self._offset = mx.array(starts)
 
     @property
@@ -63,7 +60,6 @@ class TokenCacheHandle(LayerCacheHandle, Generic[Encoded]):
         return_array: bool = False,
         window_size: int | None = None,
     ) -> Mask | None:
-        """The mask of the forward's queries over the keys a write returns."""
         if num_queries != self._num_tokens:
             raise ValueError(
                 f"The forward adds {self._num_tokens} tokens, not {num_queries}."
@@ -82,8 +78,7 @@ class TokenCacheHandle(LayerCacheHandle, Generic[Encoded]):
         )
         if key_range is not None:
             low, end = key_range
-            # Every query sees every key before it while the sinks and the
-            # window hold them all.
+            # Every key before a query is in its sinks or window.
             if window is None or end - low <= window + sinks:
                 if self._num_tokens == 1:
                     return None
@@ -113,15 +108,13 @@ class TokenCacheHandle(LayerCacheHandle, Generic[Encoded]):
         self._cache._storage.depends_on(array)
 
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
-        """Store the forward's rows; return those its queries see, as stored."""
         return self._cache._storage.write(
             rows, starts=self._starts, num_tokens=self._num_tokens
         )
 
 
 class TokenCache(LayerCache, Generic[Encoded]):
-    """A layer cache over one token storage, made by the allocator for a layer
-    with ``window``."""
+    """A layer cache over one token storage."""
 
     def __init__(self, *, window: int | None, storage: TokenStorage[Encoded]):
         super().__init__()
@@ -170,9 +163,8 @@ class KVCacheHandle(TokenCacheHandle[Encoded]):
         mask: Mask | None,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        """Attention over the keys and values ``update_and_fetch`` returned:
-        by the quantized kernel for quantized rows, and by the full one for
-        any other encoding, decoded (free for the identity)."""
+        """Attention over what ``update_and_fetch`` returned: the quantized
+        kernel for quantized rows, the full one over decoded rows otherwise."""
         encoding = self._cache._storage.encoding
         if isinstance(encoding, QuantizedEncoding):
             if sinks is not None:
@@ -194,12 +186,9 @@ class KVCacheHandle(TokenCacheHandle[Encoded]):
 
 
 class KVCache(TokenCache[Encoded]):
-    """The keys and values of an attention layer: all of them, or the last
-    ``window`` plus the allocator's ``max_rollback``. They live in one token
-    storage the allocator makes, encoded as its encoding policy says. A layer
-    that reads them itself rather than through ``attention`` passes
-    ``read_by_model``: they stay as written, and an allocator that would
-    encode them is refused."""
+    """The keys and values of an attention layer, in one token storage. A layer
+    that reads them itself, not through ``attention``, passes ``read_by_model``:
+    they stay as written, and an allocator that would encode them is refused."""
 
     def __init__(
         self,
@@ -233,8 +222,7 @@ class KVCache(TokenCache[Encoded]):
 
 
 class KeyCacheHandle(TokenCacheHandle[Encoded]):
-    """A forward's view of a key cache: the keys it stores, and the scores of
-    queries against them, read in the keys' encoding."""
+    """A forward's view of a key cache."""
 
     _cache: "KeyCache[Encoded]"
 
@@ -249,8 +237,8 @@ class KeyCacheHandle(TokenCacheHandle[Encoded]):
         self._fetched: Encoded | None = None
 
     def update_and_fetch(self, keys: mx.array) -> Encoded:
-        """Store the forward's keys [sequences, heads, tokens, key_dim]; return
-        those its queries see, as stored."""
+        """Store keys [sequences, heads, tokens, key_dim]; return those the
+        queries see, as stored."""
         self._fetched = self._write({"keys": keys})["keys"]
         return self._fetched
 
@@ -275,16 +263,13 @@ class KeyCacheHandle(TokenCacheHandle[Encoded]):
         stop: int | None = None,
     ) -> mx.array:
         """``queries`` [sequences, query heads, tokens, key_dim] against the
-        keys ``update_and_fetch`` returned, from ``start`` to ``stop``:
-        [sequences, query heads, tokens, keys], in the queries' dtype: by
-        ``mx.quantized_matmul`` for quantized keys, and by a matmul for any other
-        encoding, decoded (free for the identity)."""
+        stored keys from ``start`` to ``stop``: [sequences, query heads, tokens,
+        keys]."""
         keys = tree_map(lambda array: _tokens(array, start=start, stop=stop), keys)
         num_sequences, num_query_heads, num_tokens, key_dim = queries.shape
         num_key_heads = self._cache.num_heads
-        # The query heads that share a key head, stacked into one matrix: one
-        # product per key head reads each key once. A product per query head
-        # reads every key once per head, and makes 8-bit keys slower than bf16.
+        # One product per key head reads each key once; one per query head would make
+        # 8-bit keys slower than bf16.
         grouped = queries.reshape(num_sequences, num_key_heads, -1, key_dim)
 
         encoding = self._cache._storage.encoding
@@ -299,19 +284,15 @@ class KeyCacheHandle(TokenCacheHandle[Encoded]):
         else:
             keys = encoding.decode(keys).astype(queries.dtype)
             scores = grouped @ keys.swapaxes(-1, -2)
-        # Back to the scores of each query head's tokens.
         return scores.reshape(num_sequences, num_query_heads, num_tokens, -1)
 
     def decode(self, keys: Encoded) -> mx.array:
-        """``keys`` as one array [sequences, heads, keys, key_dim], for reads
-        ``scores`` doesn't cover: a dequantize of them all when encoded."""
+        """``keys`` as one array, for reads ``scores`` doesn't cover."""
         return self._cache._storage.encoding.decode(keys)
 
 
 class KeyCache(TokenCache[Encoded]):
-    """The keys a layer reads itself, such as a sparse indexer's, with no
-    values: one token storage the allocator makes, encoded as its encoding
-    policy says. Its handle reads them in their encoding."""
+    """The keys a layer reads itself, such as a sparse indexer's, without values."""
 
     def __init__(
         self,
@@ -339,5 +320,4 @@ class KeyCache(TokenCache[Encoded]):
 
 
 def _tokens(array: mx.array, *, start: int, stop: int | None) -> mx.array:
-    """The tokens of a stored array from ``start`` to ``stop``."""
     return array[:, :, start:stop]

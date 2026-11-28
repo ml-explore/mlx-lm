@@ -20,7 +20,6 @@ Mask = mx.array | str
 
 
 def leaves(tree: Any) -> tuple[mx.array, ...]:
-    """The arrays of an array, or of a tuple of them."""
     return tuple(leaf for _, leaf in tree_flatten(tree))
 
 
@@ -48,18 +47,15 @@ class LayerCacheHandle(abc.ABC):
 
     @abc.abstractmethod
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        """Evaluating the cache evaluates ``array`` too, or each array of a
-        tuple, as encoded keys are."""
+        """Evaluating the cache evaluates ``array`` (or each array of a tuple) too."""
 
 
 class Storage(abc.ABC):
-    """A layer's arrays for every sequence: what ``ModelCache`` allocates,
-    copies, keeps and rolls back. A rollback only shortens the lengths, so
-    storage that must undo something does it at the next forward."""
+    """A layer's arrays for every sequence. A rollback only shortens the
+    lengths: storage that must undo something does it at the next forward."""
 
     @abc.abstractmethod
-    def allocate_sequences(self, num_sequences: int) -> None:
-        """Allocate ``num_sequences`` sequences after the others."""
+    def allocate_sequences(self, num_sequences: int) -> None: ...
 
     @abc.abstractmethod
     def copy_sequences(
@@ -69,8 +65,8 @@ class Storage(abc.ABC):
         sequences: tuple[int, ...],
         lengths: tuple[int, ...],
     ) -> None:
-        """Copy ``source``'s ``sequences``, which hold ``lengths`` tokens, into
-        the last ``len(sequences)`` sequences, in order."""
+        """Copy ``source``'s ``sequences`` of ``lengths`` tokens into the last
+        ``len(sequences)`` sequences."""
 
     @abc.abstractmethod
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
@@ -79,13 +75,11 @@ class Storage(abc.ABC):
     @property
     @abc.abstractmethod
     def max_rollback(self) -> int | None:
-        """How far below the longest it has been a sequence can roll back; None
-        for no limit."""
+        """How far below its longest a sequence can roll back; None for no limit."""
 
     @property
     @abc.abstractmethod
-    def state(self) -> tuple[mx.array, ...]:
-        """The arrays held, to evaluate or measure."""
+    def state(self) -> tuple[mx.array, ...]: ...
 
     @property
     def nbytes(self) -> int:
@@ -93,8 +87,7 @@ class Storage(abc.ABC):
 
 
 class LayerCache(abc.ABC):
-    """A layer's cache: its storages, and the handle its layer uses during a
-    forward."""
+    """A layer's cache: its storages, and a handle per forward."""
 
     @property
     @abc.abstractmethod
@@ -102,8 +95,8 @@ class LayerCache(abc.ABC):
 
     @abc.abstractmethod
     def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> LayerCacheHandle:
-        """The handle the model uses during a forward that adds ``num_tokens``
-        tokens to sequences of ``starts`` tokens."""
+        """The handle for a forward that adds ``num_tokens`` tokens to sequences
+        of ``starts`` tokens."""
 
     @property
     def state(self) -> tuple[mx.array, ...]:
