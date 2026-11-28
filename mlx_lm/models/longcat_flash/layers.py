@@ -308,6 +308,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                 key_dim=attention.kv_lora_rank,
                 value_dim=attention.qk_rope_head_dim,
                 dtype=dtype,
+                read_by_model=True,
                 allocator=allocator,
             )
             for attention in self.self_attn

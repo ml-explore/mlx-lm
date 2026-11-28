@@ -281,6 +281,8 @@ class KVReuseAttention(nn.Module):
         values: mx.array,
         offset: Union[int, mx.array],
         mask: Optional[mx.array] = None,
+        *,
+        cache: KVCacheHandle,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -288,8 +290,9 @@ class KVReuseAttention(nn.Module):
         queries = queries.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
         queries = self.q_norm(self.rope(queries, offset=offset))
 
+        # The cache that holds them reads keys and values in their encoding.
         output = scaled_dot_product_attention(
-            queries, keys, values, cache=None, scale=self.scale, mask=mask
+            queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
@@ -313,8 +316,12 @@ class KVReuseTransformerBlock(nn.Module):
         values: mx.array,
         offset: Union[int, mx.array],
         mask: Optional[mx.array] = None,
+        *,
+        cache: KVCacheHandle,
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), keys, values, offset, mask)
+        r = self.self_attn(
+            self.input_layernorm(x), keys, values, offset, mask, cache=cache
+        )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r

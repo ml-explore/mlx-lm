@@ -2,7 +2,8 @@
 
 """Every model's layer_caches give the logits of the model run over the whole
 sequence without a cache: for one sequence, a token at a time after the prompt,
-and for requests that join and leave a decoding batch."""
+and for requests that join and leave a decoding batch. Every model reads its
+cached keys and values through the handles, or refuses an encoding."""
 
 import functools
 import pkgutil
@@ -14,7 +15,12 @@ import mlx.core as mx
 import mlx.nn as nn
 
 import mlx_lm.models
-from mlx_lm.cache import DenseAllocator
+from mlx_lm.cache import (
+    Allocator,
+    DenseAllocator,
+    Encoding,
+    EncodingPolicy,
+)
 from tests.test_cache import Request, decode_batch, reference_log_probabilities
 from tests.tiny_models import (
     full_attention_a,
@@ -49,6 +55,32 @@ HISTORY_EFFECT = 100 * ATOL
 NUM_TOKEN_IDS = 32
 # Packages whose caches hold one sequence, so they can't decode in a batch.
 ONE_SEQUENCE = frozenset({"deepseek_v41"})
+# Packages whose layers read their cached keys or values themselves, not through
+# the handle (MLA's latents and rope keys; softcapping, block-sparse, float32
+# or tiled attention), so they keep them as written and refuse an encoding.
+READ_BY_MODEL = frozenset(
+    {
+        "bailing_hybrid",
+        "bailing_moe_v3",
+        "deepseek_v3",
+        "deepseek_v32",
+        "gemma2",
+        "glm4_moe_lite",
+        "glm_moe_dsa",
+        "kimi_k25",
+        "kimi_k3",
+        "kimi_linear",
+        "kimi_vl",
+        "longcat_flash",
+        "longcat_flash_ngram",
+        "mistral4",
+        "phi",
+        "phi3small",
+        "phixtral",
+        "plamo",
+        "stablelm",
+    }
+)
 
 
 def reference_logits(model: nn.Module, tokens: mx.array) -> list[mx.array]:
@@ -64,11 +96,11 @@ def layer_cache_logits(
     tokens: mx.array,
     *,
     prompt_chunks: tuple[int, ...],
-    max_rollback: int,
+    allocator: Allocator,
 ) -> list[mx.array]:
     """The same logits through a ModelCache: the prompt in chunks, then one token
     per forward."""
-    cache = model.create_cache(allocator=DenseAllocator(max_rollback=max_rollback))
+    cache = model.create_cache(allocator=allocator)
     cache.allocate_sequence()
 
     start = 0
@@ -84,6 +116,19 @@ def layer_cache_logits(
         step = tokens[:, position : position + 1]
         logits.append(model(step, cache=cache.allocate_tokens(num_tokens=1))[:, -1])
     return logits
+
+
+class OneTupleEncoding(Encoding[tuple[mx.array, ...]]):
+    """Each array as a tuple of one: lossless, and not an array, so that a model
+    that reads cached rows itself fails, while the handles, which decode an
+    encoding they have no kernel for, read it."""
+
+    def encode(self, array: mx.array) -> tuple[mx.array, ...]:
+        return (array,)
+
+    def decode(self, rows: tuple[mx.array, ...]) -> mx.array:
+        (array,) = rows
+        return array
 
 
 def scheduled_requests() -> tuple[Request, ...]:
@@ -130,7 +175,7 @@ class TestModelCaches(unittest.TestCase):
                         model,
                         tokens,
                         prompt_chunks=prompt_chunks,
-                        max_rollback=max_rollback,
+                        allocator=DenseAllocator(max_rollback=max_rollback),
                     )
                     for step, (want, got) in enumerate(
                         zip(expected, given, strict=True)
@@ -178,6 +223,38 @@ class TestModelCaches(unittest.TestCase):
                     sliding_windows.tiny_mistral3_with, text_config
                 )
                 self.check_model(build)
+
+    def test_cached_rows_are_read_through_the_handle(self) -> None:
+        # The handles decode rows stored as one-tuples, so the logits stay the
+        # same. A package that reads them itself refuses the encoding when its
+        # cache is made instead.
+        allocator = DenseAllocator(encoding_policy=EncodingPolicy(OneTupleEncoding()))
+        for group in GROUPS:
+            for package, build in group.TINY_MODELS.items():
+                with self.subTest(package=package):
+                    mx.random.seed(0)
+                    model = build()
+                    mx.eval(model.parameters())
+                    if package in READ_BY_MODEL:
+                        with self.assertRaises(ValueError):
+                            model.create_cache(allocator=allocator)
+                        continue
+
+                    tokens = mx.random.randint(
+                        0, NUM_TOKEN_IDS, (1, PROMPT_LENGTH + NUM_DECODE_STEPS)
+                    )
+                    expected = reference_logits(model, tokens)
+                    given = layer_cache_logits(
+                        model,
+                        tokens,
+                        prompt_chunks=(PROMPT_LENGTH,),
+                        allocator=allocator,
+                    )
+                    for step, (want, got) in enumerate(
+                        zip(expected, given, strict=True)
+                    ):
+                        close = mx.allclose(want, got, atol=ATOL).item()
+                        self.assertTrue(close, f"step {step} differs")
 
     def test_every_package_is_listed_once(self) -> None:
         listed = sorted(

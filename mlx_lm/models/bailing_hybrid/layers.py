@@ -161,6 +161,7 @@ class MultiLatentAttention(nn.Module):
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
+            read_by_model=True,
             allocator=allocator,
         )
 

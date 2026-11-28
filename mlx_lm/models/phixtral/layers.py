@@ -126,6 +126,7 @@ class ParallelBlock(nn.Module):
             num_heads=self.mixer.num_heads,
             key_dim=self.mixer.head_dim,
             dtype=dtype,
+            read_by_model=True,
             allocator=allocator,
         )
 
