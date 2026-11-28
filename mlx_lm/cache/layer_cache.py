@@ -72,6 +72,14 @@ class Storage(abc.ABC):
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         """Keep ``sequences``, in that order."""
 
+    @abc.abstractmethod
+    def read_sequence(self, sequence: int, *, length: int) -> Any:
+        """What the storage keeps of ``sequence``, which holds ``length`` tokens."""
+
+    @abc.abstractmethod
+    def write_sequence(self, sequence: int, contents: Any, *, length: int) -> None:
+        """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them."""
+
     @property
     @abc.abstractmethod
     def max_rollback(self) -> int | None:

@@ -13,6 +13,7 @@ from mlx_lm.cache.kv.encodings import Encoded, Encoding, IdentityEncoding
 from mlx_lm.cache.layer_cache import Storage, check_array, leaves
 
 __all__ = [
+    "StoredTokens",
     "TokenStorage",
     "DenseTokenStorage",
     "PagedTokenStorage",
@@ -23,6 +24,16 @@ __all__ = [
 _TOKEN_AXIS = 2
 
 _LENGTH_CHUNK = 256
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class StoredTokens:
+    """A sequence's tokens as a token storage keeps them: the rows of each live
+    range, encoded as ``encoding``."""
+
+    ranges: tuple[tuple[int, int], ...]
+    rows: tuple[dict[str, Encoded], ...]
+    encoding: Encoding
 
 
 def _num_tokens(rows: dict[str, Encoded]) -> int:
@@ -120,23 +131,41 @@ class TokenStorage(Storage, Generic[Encoded]):
         lengths: tuple[int, ...],
     ) -> None:
         self._check_source(source)
-        if lengths:
-            self._apply_policy(max(lengths))
-        reencode = source.encoding != self._encoding
-
         first = self._num_sequences - len(sequences)
         for target, (sequence, length) in enumerate(
             zip(sequences, lengths, strict=True), start=first
         ):
-            for start, stop in self._live_ranges(length):
-                rows = source._read(sequence, start=start, stop=stop)
-                if reencode:
-                    rows = {
-                        name: self._encoding.encode(source.encoding.decode(array))
-                        for name, array in rows.items()
-                    }
-                self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
-                self._place(target, start=start, rows=rows)
+            contents = source.read_sequence(sequence, length=length)
+            self.write_sequence(target, contents, length=length)
+
+    def read_sequence(self, sequence: int, *, length: int) -> StoredTokens:
+        ranges = tuple(self._live_ranges(length))
+        return StoredTokens(
+            ranges=ranges,
+            rows=tuple(
+                self.read_rows(sequence, start=start, stop=stop)
+                for start, stop in ranges
+            ),
+            encoding=self._encoding,
+        )
+
+    def write_sequence(
+        self, sequence: int, contents: StoredTokens, *, length: int
+    ) -> None:
+        if contents.ranges != tuple(self._live_ranges(length)):
+            raise ValueError(
+                f"Rows of positions {contents.ranges} are not what a sequence of "
+                f"{length} tokens keeps here."
+            )
+        self._apply_policy(length)
+        for (start, stop), rows in zip(contents.ranges, contents.rows, strict=True):
+            if contents.encoding != self._encoding:
+                rows = {
+                    name: self._encoding.encode(contents.encoding.decode(array))
+                    for name, array in rows.items()
+                }
+            self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
+            self._place(sequence, start=start, rows=rows)
 
     def write(
         self,
@@ -167,6 +196,10 @@ class TokenStorage(Storage, Generic[Encoded]):
         ``end - 1``, in order; otherwise None."""
 
     @abc.abstractmethod
+    def read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+        """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
+
+    @abc.abstractmethod
     def key_positions(self, *, starts: tuple[int, ...], num_tokens: int) -> mx.array:
         """The position of each row ``write`` returns, [sequences, rows];
         negative where there is none."""
@@ -177,10 +210,6 @@ class TokenStorage(Storage, Generic[Encoded]):
     @abc.abstractmethod
     def _convert_rows(self, converted: Callable[[Encoded], Encoded]) -> None:
         """Replace every stored array with what ``converted`` makes of it."""
-
-    @abc.abstractmethod
-    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
-        """Positions ``[start, stop)`` of ``sequence``, in order."""
 
     @abc.abstractmethod
     def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
@@ -206,8 +235,9 @@ class TokenStorage(Storage, Generic[Encoded]):
                 f"Cannot copy rows of {source._row_shapes()} into rows of "
                 f"{self._row_shapes()}."
             )
-        kept = (self._window, self._max_rollback, self._num_sinks)
-        source_kept = (source._window, source._max_rollback, source._num_sinks)
+        # Rollback room only changes what a window keeps.
+        kept = (self._window, self.max_rollback, self._num_sinks)
+        source_kept = (source._window, source.max_rollback, source._num_sinks)
         if source_kept != kept:
             raise ValueError(
                 "Cannot copy rows kept for a window, rollback and sinks of "
@@ -381,7 +411,7 @@ class DenseTokenStorage(TokenStorage[Encoded]):
         first = mx.where(first <= last, first, -1)
         return mx.concatenate([first, recent], axis=1)
 
-    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+    def read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         slots = self._slot_of(mx.arange(start, stop))
 
         def entry(array: mx.array) -> mx.array:
@@ -678,7 +708,7 @@ class PagedTokenStorage(TokenStorage[Encoded]):
         num_keys = max(end - low for low, end in zip(lows, ends, strict=True))
         return mx.array(lows)[:, None] + mx.arange(num_keys)
 
-    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+    def read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         positions = mx.arange(start, stop)[None]
         slots = self._slots((self._tables[sequence],), positions)
 
@@ -884,7 +914,7 @@ class TransientTokenStorage(TokenStorage[Encoded]):
         self._check_from_start(starts)
         return mx.broadcast_to(mx.arange(num_tokens), (len(starts), num_tokens))
 
-    def _read(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
+    def read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         del sequence, start, stop
         raise ValueError("A transient storage keeps no rows to copy.")
 

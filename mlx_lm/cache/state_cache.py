@@ -51,23 +51,41 @@ class StateStorage(Storage):
         sequences: tuple[int, ...],
         lengths: tuple[int, ...],
     ) -> None:
-        del lengths
         if not isinstance(source, StateStorage):
             raise ValueError(
                 f"Cannot copy a {type(source).__name__} into a StateStorage."
             )
-        count = len(sequences)
-        if count == 0:
-            return
-
-        indices = mx.array(sequences, dtype=mx.int32)
-        for index, (state, source_state) in enumerate(
-            zip(self._states, source._states, strict=True)
+        first = self._num_sequences - len(sequences)
+        for target, (sequence, length) in enumerate(
+            zip(sequences, lengths, strict=True), start=first
         ):
-            part = source_state[indices]
-            shape = (count, *self._shapes[index])
+            contents = source.read_sequence(sequence, length=length)
+            self.write_sequence(target, contents, length=length)
+
+    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
+        indices = mx.array(sequences, dtype=mx.int32)
+        self._states = [state[indices] for state in self._states]
+
+    def read_sequence(self, sequence: int, *, length: int) -> tuple[mx.array, ...]:
+        del length
+        return tuple(state[sequence : sequence + 1] for state in self._states)
+
+    def write_sequence(
+        self, sequence: int, contents: tuple[mx.array, ...], *, length: int
+    ) -> None:
+        del length
+        for index, (state, part) in enumerate(zip(self._states, contents, strict=True)):
+            shape = (1, *self._shapes[index])
             check_array(f"state {index}", part, shape=shape, dtype=state.dtype)
-            state[-count:] = part
+            state[sequence : sequence + 1] = part
+
+    @property
+    def max_rollback(self) -> int:
+        return 0
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return tuple(self._states)
 
     def read(self, index: int) -> mx.array:
         return self._states[index]
@@ -84,16 +102,8 @@ class StateStorage(Storage):
         self._states[0] = mx.depends(self._states[0], array)
 
     @property
-    def max_rollback(self) -> int:
-        return 0
-
-    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
-        indices = mx.array(sequences, dtype=mx.int32)
-        self._states = [state[indices] for state in self._states]
-
-    @property
-    def state(self) -> tuple[mx.array, ...]:
-        return tuple(self._states)
+    def _num_sequences(self) -> int:
+        return self._states[0].shape[0]
 
 
 class StateCacheHandle(LayerCacheHandle):

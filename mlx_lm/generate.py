@@ -34,13 +34,12 @@ from .cache import (
     ModelCache,
     ModelCacheHandle,
     QuantizedEncoding,
+    read_metadata,
 )
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
-    QuantizedKVCache,
     TokenBuffer,
     can_trim_prompt_cache,
-    load_prompt_cache,
     make_prompt_cache,
     trim_prompt_cache,
 )
@@ -359,7 +358,7 @@ def _cache_state(
     return [c.state for c in prompt_cache]
 
 
-def _allocator(
+def make_allocator(
     *,
     max_rollback: int = 0,
     max_kv_size: int | None,
@@ -455,7 +454,7 @@ def generate_step(
     tokens = None
 
     if prompt_cache is None:
-        allocator = _allocator(
+        allocator = make_allocator(
             max_kv_size=max_kv_size,
             kv_bits=kv_bits,
             kv_group_size=kv_group_size,
@@ -629,7 +628,7 @@ def speculative_generate_step(
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
 
-    allocator = _allocator(
+    allocator = make_allocator(
         max_rollback=num_draft_tokens,
         max_kv_size=None,
         kv_bits=kv_bits,
@@ -2231,22 +2230,15 @@ def main():
     if args.seed is not None:
         mx.random.seed(args.seed)
 
-    # Load the prompt cache and metadata if a cache file is provided
+    # The file names the model and tokenizer, which load next.
     using_cache = args.prompt_cache_file is not None
     if using_cache:
-        prompt_cache, metadata = load_prompt_cache(
-            args.prompt_cache_file,
-            return_metadata=True,
-        )
-        if isinstance(prompt_cache[0], QuantizedKVCache):
-            if args.kv_bits is not None and args.kv_bits != prompt_cache[0].bits:
-                raise ValueError(
-                    "--kv-bits does not match the kv cache loaded from --prompt-cache-file."
-                )
-            if args.kv_group_size != prompt_cache[0].group_size:
-                raise ValueError(
-                    "--kv-group-size does not match the kv cache loaded from --prompt-cache-file."
-                )
+        if args.draft_model is not None:
+            raise ValueError(
+                "--prompt-cache-file holds the model's cache only; it does not "
+                "go with --draft-model."
+            )
+        metadata = read_metadata(args.prompt_cache_file)
 
     # Building tokenizer_config
     tokenizer_config = (
@@ -2349,6 +2341,18 @@ def main():
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
     )
+    # A loaded cache takes the cap and the encoding from its allocator.
+    prompt_cache = None
+    if using_cache:
+        allocator = make_allocator(
+            max_kv_size=args.max_kv_size,
+            kv_bits=args.kv_bits,
+            kv_group_size=args.kv_group_size,
+            quantized_kv_start=args.quantized_kv_start,
+        )
+        prompt_cache = model.create_cache(allocator=allocator)
+        prompt_cache.load_sequence(args.prompt_cache_file)
+
     response = generate(
         model,
         tokenizer,
@@ -2356,10 +2360,10 @@ def main():
         max_tokens=args.max_tokens,
         verbose=args.verbose,
         sampler=sampler,
-        max_kv_size=args.max_kv_size,
+        max_kv_size=None if using_cache else args.max_kv_size,
         prefill_step_size=args.prefill_step_size,
-        prompt_cache=prompt_cache if using_cache else None,
-        kv_bits=args.kv_bits,
+        prompt_cache=prompt_cache,
+        kv_bits=None if using_cache else args.kv_bits,
         kv_group_size=args.kv_group_size,
         quantized_kv_start=args.quantized_kv_start,
         draft_model=draft_model,
