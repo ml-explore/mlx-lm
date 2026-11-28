@@ -170,13 +170,10 @@ class KVCacheHandle(TokenCacheHandle[Encoded]):
         mask: Mask | None,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        """Attention over the keys and values ``update_and_fetch`` returned,
-        with the kernel that reads their encoding."""
+        """Attention over the keys and values ``update_and_fetch`` returned:
+        by the quantized kernel for quantized rows, and by the full one for
+        any other encoding, decoded (free for the identity)."""
         encoding = self._cache._storage.encoding
-        if isinstance(encoding, IdentityEncoding):
-            return mx.fast.scaled_dot_product_attention(
-                queries, keys, values, scale=scale, mask=mask, sinks=sinks
-            )
         if isinstance(encoding, QuantizedEncoding):
             if sinks is not None:
                 raise ValueError("Quantized attention does not support sinks.")
@@ -189,13 +186,20 @@ class KVCacheHandle(TokenCacheHandle[Encoded]):
                 group_size=encoding.group_size,
                 bits=encoding.bits,
             )
-        raise ValueError(f"No attention reads keys and values in {encoding}.")
+        keys = encoding.decode(keys)
+        values = encoding.decode(values)
+        return mx.fast.scaled_dot_product_attention(
+            queries, keys, values, scale=scale, mask=mask, sinks=sinks
+        )
 
 
 class KVCache(TokenCache[Encoded]):
     """The keys and values of an attention layer: all of them, or the last
     ``window`` plus the allocator's ``max_rollback``. They live in one token
-    storage the allocator makes, encoded as its encoding policy says."""
+    storage the allocator makes, encoded as its encoding policy says. A layer
+    that reads them itself rather than through ``attention`` passes
+    ``read_by_model``: they stay as written, and an allocator that would
+    encode them is refused."""
 
     def __init__(
         self,
@@ -205,8 +209,14 @@ class KVCache(TokenCache[Encoded]):
         dtype: mx.Dtype,
         value_dim: int | None = None,
         window: int | None = None,
+        read_by_model: bool = False,
         allocator: "Allocator",
     ):
+        if read_by_model and allocator.encoding_policy.encoding != IdentityEncoding():
+            raise ValueError(
+                "A layer that reads its keys and values itself keeps them as "
+                f"written; it can't follow {allocator.encoding_policy}."
+            )
         if value_dim is None:
             value_dim = key_dim
         storage = allocator.token_storage(
@@ -266,8 +276,9 @@ class KeyCacheHandle(TokenCacheHandle[Encoded]):
     ) -> mx.array:
         """``queries`` [sequences, query heads, tokens, key_dim] against the
         keys ``update_and_fetch`` returned, from ``start`` to ``stop``:
-        [sequences, query heads, tokens, keys], in the queries' dtype, with the
-        kernel that reads the keys' encoding."""
+        [sequences, query heads, tokens, keys], in the queries' dtype: by
+        ``mx.quantized_matmul`` for quantized keys, and by a matmul for any other
+        encoding, decoded (free for the identity)."""
         keys = tree_map(lambda array: _tokens(array, start=start, stop=stop), keys)
         num_sequences, num_query_heads, num_tokens, key_dim = queries.shape
         num_key_heads = self._cache.num_heads
@@ -277,9 +288,7 @@ class KeyCacheHandle(TokenCacheHandle[Encoded]):
         grouped = queries.reshape(num_sequences, num_key_heads, -1, key_dim)
 
         encoding = self._cache._storage.encoding
-        if isinstance(encoding, IdentityEncoding):
-            scores = grouped @ keys.astype(queries.dtype).swapaxes(-1, -2)
-        elif isinstance(encoding, QuantizedEncoding):
+        if isinstance(encoding, QuantizedEncoding):
             scores = mx.quantized_matmul(
                 grouped,
                 *keys,
@@ -288,7 +297,8 @@ class KeyCacheHandle(TokenCacheHandle[Encoded]):
                 bits=encoding.bits,
             )
         else:
-            raise ValueError(f"No scores read keys in {encoding}.")
+            keys = encoding.decode(keys).astype(queries.dtype)
+            scores = grouped @ keys.swapaxes(-1, -2)
         # Back to the scores of each query head's tokens.
         return scores.reshape(num_sequences, num_query_heads, num_tokens, -1)
 

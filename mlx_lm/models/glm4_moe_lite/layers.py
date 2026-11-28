@@ -289,5 +289,6 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
             key_dim=self.self_attn.kv_lora_rank,
             value_dim=self.self_attn.qk_rope_head_dim,
             dtype=dtype,
+            read_by_model=True,
             allocator=allocator,
         )

@@ -124,5 +124,6 @@ class PhiDecoderLayer(nn.Module):
             num_heads=self.self_attn.num_key_value_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
+            read_by_model=True,
             allocator=allocator,
         )

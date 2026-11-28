@@ -1168,7 +1168,7 @@ class TestCache(unittest.TestCase):
             decoded = index_handle.decode(stored)
             self.assertTrue(mx.allclose(decoded, all_keys, atol=keys_atol))
 
-        # No kernel scores keys in an encoding it doesn't know.
+        # Keys in an encoding no kernel reads are decoded, then scored.
         class Halves(Encoding[mx.array]):
             def encode(self, array: mx.array) -> mx.array:
                 return array.astype(mx.float16)
@@ -1185,9 +1185,13 @@ class TestCache(unittest.TestCase):
         halves_cache = ModelCache([halves])
         halves_cache.allocate_sequence()
         (handle,) = halves_cache.allocate_tokens(num_tokens=2)
-        stored = handle.update_and_fetch(mx.zeros((1, 1, 2, 4)))
-        with self.assertRaises(ValueError):
-            handle.scores(mx.zeros((1, 1, 2, 4)), stored)
+        keys = mx.random.normal((1, 1, 2, 4))
+        stored = handle.update_and_fetch(keys)
+        queries = mx.random.normal((1, 1, 2, 4))
+        halved = keys.astype(mx.float16).astype(mx.float32)
+        expected = queries @ halved.swapaxes(-1, -2)
+        scores = handle.scores(queries, stored)
+        self.assertTrue(mx.allclose(scores, expected, atol=1e-5))
 
     def test_convert(self):
         q8 = QuantizedEncoding(bits=8, group_size=32)
@@ -1215,6 +1219,29 @@ class TestCache(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             transient.convert(q8)
+
+    def test_read_by_model_refuses_encodings(self):
+        # A layer that reads its keys and values itself keeps them as written.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        for policy in (EncodingPolicy(q8), EncodingPolicy(q8, from_length=5000)):
+            allocator = DenseAllocator(encoding_policy=policy)
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                KVCache(
+                    num_heads=1,
+                    key_dim=32,
+                    dtype=mx.float32,
+                    read_by_model=True,
+                    allocator=allocator,
+                )
+
+        layer = KVCache(
+            num_heads=1,
+            key_dim=32,
+            dtype=mx.float32,
+            read_by_model=True,
+            allocator=DenseAllocator(),
+        )
+        self.assertEqual(layer.storages[0].encoding, IdentityEncoding())
 
     def test_allocator_arguments_are_checked(self):
         refused = (

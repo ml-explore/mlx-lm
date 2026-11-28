@@ -15,7 +15,10 @@ from mlx_lm.cache import (
     StateCache,
     StateCacheHandle,
 )
-from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.layers.attention import (
+    create_attention_mask,
+    scaled_dot_product_attention,
+)
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.recurrent import create_ssm_mask, ssm_update
 from mlx_lm.models.cache import ArraysCache
@@ -263,12 +266,8 @@ class Attention(nn.Module):
         k = self.rope(k, offset=cache.offset)
         k, v = cache.update_and_fetch(k, v)
 
-        output = mx.fast.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            scale=self.scale,
-            mask=mask,
+        output = scaled_dot_product_attention(
+            q, k, v, cache=cache, scale=self.scale, mask=mask
         )
         output = output.transpose(0, 2, 1, 3).reshape(
             B, T, self.q_num_heads * self.v_dim

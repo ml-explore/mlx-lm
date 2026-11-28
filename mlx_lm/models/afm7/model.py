@@ -45,7 +45,7 @@ class AFMModel(nn.Module):
 
         keys, values = cache[-1].keys_and_values()
         for layer in self.kv_reuse_layers:
-            h = layer(h, keys, values, offset, mask)
+            h = layer(h, keys, values, offset, mask, cache=cache[-1])
 
         return self.output_norm(h)
 

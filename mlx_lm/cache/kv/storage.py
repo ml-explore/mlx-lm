@@ -256,8 +256,11 @@ class TokenStorage(Storage, Generic[Encoded]):
                 f"Expected rows {sorted(self._empty)}, not {sorted(rows)}."
             )
         for name, given in rows.items():
+            empty = self._empty[name]
+            given_arrays = given if isinstance(given, tuple) else (given,)
+            empty_arrays = empty if isinstance(empty, tuple) else (empty,)
             for given_array, empty_array in zip(
-                leaves(given), leaves(self._empty[name]), strict=True
+                given_arrays, empty_arrays, strict=True
             ):
                 _, num_heads, _, width = empty_array.shape
                 shape = (num_sequences, num_heads, num_tokens, width)

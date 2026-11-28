@@ -147,6 +147,7 @@ class PlamoDecoderLayer(nn.Module):
             num_heads=self.self_attn.k_num_heads,
             key_dim=self.self_attn.qk_dim,
             dtype=dtype,
+            read_by_model=True,
             allocator=allocator,
         )
 

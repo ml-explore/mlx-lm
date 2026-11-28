@@ -115,10 +115,9 @@ class Gemma4TextModel(nn.Module):
         # the previous one for the shared kv layers.
         masks = self._make_masks(h, cache)
         intermediates = [(None, None)] * len(self.layers)
-        for idx, (layer, c, mask, prev_idx, per_layer_input) in enumerate(
+        for idx, (layer, mask, prev_idx, per_layer_input) in enumerate(
             zip(
                 self.layers,
-                cache,
                 masks,
                 self.previous_kvs,
                 per_layer_inputs,
@@ -126,10 +125,12 @@ class Gemma4TextModel(nn.Module):
         ):
             kvs, offset = intermediates[prev_idx]
 
+            # A shared layer reads, through its handle, what the layer it shares
+            # stored.
             h, kvs, offset = layer(
                 h,
                 mask=mask,
-                cache=c,
+                cache=cache[prev_idx],
                 per_layer_input=per_layer_input,
                 shared_kv=kvs,
                 offset=offset,
