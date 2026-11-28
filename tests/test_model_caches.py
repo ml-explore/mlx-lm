@@ -53,8 +53,9 @@ ATOL = 1e-4
 HISTORY_EFFECT = 100 * ATOL
 # Below every tiny model's vocabulary.
 NUM_TOKEN_IDS = 32
-# Packages whose caches hold one sequence, so they can't decode in a batch.
-ONE_SEQUENCE = frozenset({"deepseek_v41"})
+# Packages with a stopgap cache of their own: it holds one sequence, so they
+# can't decode in a batch, and refuses an encoding it can't keep.
+OWN_CACHE = frozenset({"deepseek_v41"})
 # Packages whose layers read their cached keys or values themselves, not through
 # the handle (MLA's latents and rope keys; softcapping, block-sparse, float32
 # or tiled attention), so they keep them as written and refuse an encoding.
@@ -146,7 +147,7 @@ class TestModelCaches(unittest.TestCase):
     def check_group(self, group: types.ModuleType) -> None:
         for package, build in group.TINY_MODELS.items():
             with self.subTest(package=package):
-                self.check_model(build, batched=package not in ONE_SEQUENCE)
+                self.check_model(build, batched=package not in OWN_CACHE)
 
     def check_model(
         self, build: Callable[[], nn.Module], *, batched: bool = True
@@ -235,7 +236,7 @@ class TestModelCaches(unittest.TestCase):
                     mx.random.seed(0)
                     model = build()
                     mx.eval(model.parameters())
-                    if package in READ_BY_MODEL:
+                    if package in READ_BY_MODEL | OWN_CACHE:
                         with self.assertRaises(ValueError):
                             model.create_cache(allocator=allocator)
                         continue

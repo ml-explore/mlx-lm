@@ -612,6 +612,11 @@ class DecoderLayer(nn.Module):
                 dtypes += [dtype, mx.int64]
             return StateCache(shapes, dtypes, allocator=allocator)
 
+        if allocator.max_kv_size is not None:
+            raise ValueError(
+                "Qwen4-exp's sparse attention reads key columns as positions; "
+                "it can't keep a max_kv_size cap."
+            )
         attention = self.self_attn
         keys_and_values = KVCache(
             num_heads=attention.n_kv_heads,

@@ -71,6 +71,10 @@ class TokenCacheHandle(LayerCacheHandle, Generic[Encoded]):
             )
 
         storage = self._cache._storage
+        if self._num_tokens == 1 and storage.returns_only_attended_rows(
+            starts=self._starts
+        ):
+            return None
         window = storage.window
         sinks = storage.num_sinks
         key_range = storage.aligned_key_range(
@@ -164,11 +168,10 @@ class KVCacheHandle(TokenCacheHandle[Encoded]):
         sinks: mx.array | None = None,
     ) -> mx.array:
         """Attention over what ``update_and_fetch`` returned: the quantized
-        kernel for quantized rows, the full one over decoded rows otherwise."""
+        kernel for quantized rows without sinks, the full one over decoded rows
+        otherwise."""
         encoding = self._cache._storage.encoding
-        if isinstance(encoding, QuantizedEncoding):
-            if sinks is not None:
-                raise ValueError("Quantized attention does not support sinks.")
+        if isinstance(encoding, QuantizedEncoding) and sinks is None:
             return quantized_scaled_dot_product_attention(
                 queries,
                 keys,

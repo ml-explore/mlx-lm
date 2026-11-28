@@ -276,6 +276,10 @@ class TransformerBlock(nn.Module):
         )
 
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+        # Attention reads bfloat16 inputs, which promote to float32 against any
+        # other dtype.
+        if dtype != mx.bfloat16:
+            dtype = mx.float32
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,

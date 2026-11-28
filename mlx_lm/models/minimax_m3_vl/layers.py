@@ -319,6 +319,11 @@ class DecoderLayer(nn.Module):
         )
         if not attention.is_sparse_attn:
             return (keys_and_values,)
+        if allocator.max_kv_size is not None:
+            raise ValueError(
+                "MiniMax-M3's sparse attention reads key columns as positions; "
+                "it can't keep a max_kv_size cap."
+            )
 
         index_keys = KeyCache(
             num_heads=1,

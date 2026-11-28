@@ -38,7 +38,7 @@ def quantized_scaled_dot_product_attention(
     n_kv_heads = q_keys[0].shape[-3]
     n_repeats = n_q_heads // n_kv_heads
 
-    queries *= scale
+    queries = queries * scale
 
     if n_repeats > 1:
         queries = mx.reshape(queries, (B, n_kv_heads, n_repeats, L, D))

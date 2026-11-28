@@ -36,8 +36,13 @@ class StoredTokens:
     encoding: Encoding
 
 
+def _first_array(rows: dict[str, Encoded]) -> mx.array:
+    first = next(iter(rows.values()))
+    return first[0] if isinstance(first, tuple) else first
+
+
 def _num_tokens(rows: dict[str, Encoded]) -> int:
-    return leaves(rows)[0].shape[_TOKEN_AXIS]
+    return _first_array(rows).shape[_TOKEN_AXIS]
 
 
 class TokenStorage(Storage, Generic[Encoded]):
@@ -152,17 +157,31 @@ class TokenStorage(Storage, Generic[Encoded]):
     def write_sequence(
         self, sequence: int, contents: StoredTokens, *, length: int
     ) -> None:
+        if not isinstance(contents, StoredTokens):
+            raise ValueError(
+                f"A token storage takes StoredTokens, not {type(contents).__name__}."
+            )
         if contents.ranges != tuple(self._live_ranges(length)):
             raise ValueError(
                 f"Rows of positions {contents.ranges} are not what a sequence of "
                 f"{length} tokens keeps here."
             )
+        # Check the rows as written before the policy re-encodes what's stored.
+        decoded = [
+            {name: contents.encoding.decode(array) for name, array in rows.items()}
+            for rows in contents.rows
+        ]
+        for (start, stop), rows in zip(contents.ranges, decoded, strict=True):
+            self._check_written(rows, num_tokens=stop - start)
+
         self._apply_policy(length)
-        for (start, stop), rows in zip(contents.ranges, contents.rows, strict=True):
+        for (start, stop), rows, decoded_rows in zip(
+            contents.ranges, contents.rows, decoded, strict=True
+        ):
             if contents.encoding != self._encoding:
                 rows = {
-                    name: self._encoding.encode(contents.encoding.decode(array))
-                    for name, array in rows.items()
+                    name: self._encoding.encode(array)
+                    for name, array in decoded_rows.items()
                 }
             self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
             self._place(sequence, start=start, rows=rows)
@@ -187,6 +206,12 @@ class TokenStorage(Storage, Generic[Encoded]):
         if self._window is None:
             return None
         return self._max_rollback
+
+    def returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
+        """Whether ``write`` returns only rows that a forward of one token from
+        ``starts`` attends to, so that it needs no mask."""
+        del starts
+        return False
 
     @abc.abstractmethod
     def aligned_key_range(
@@ -267,6 +292,17 @@ class TokenStorage(Storage, Generic[Encoded]):
         ranges.append((max(self._num_sinks, recent, 0), length))
         return [(start, stop) for start, stop in ranges if stop > start]
 
+    def _check_written(self, rows: dict[str, mx.array], *, num_tokens: int) -> None:
+        """Raise unless ``rows`` holds a sequence's ``num_tokens`` rows of each
+        array, as written."""
+        shapes = self._row_shapes()
+        if rows.keys() != shapes.keys():
+            raise ValueError(f"Expected rows {sorted(shapes)}, not {sorted(rows)}.")
+        for name, array in rows.items():
+            num_heads, width, dtype = shapes[name]
+            shape = (1, num_heads, num_tokens, width)
+            check_array(name, array, shape=shape, dtype=dtype)
+
     def _check_rows(
         self, rows: dict[str, Encoded], *, num_sequences: int, num_tokens: int
     ) -> None:
@@ -290,16 +326,12 @@ class TokenStorage(Storage, Generic[Encoded]):
 
 def _resized(stored: mx.array, *, num_sequences: int, num_slots: int) -> mx.array:
     """A copy of ``stored`` with ``num_sequences`` sequences of ``num_slots`` slots."""
+    _, num_heads, _, width = stored.shape
+    resized = mx.zeros((num_sequences, num_heads, num_slots, width), stored.dtype)
     kept = stored[:num_sequences, :, :num_slots]
-    kept_sequences, _, kept_slots, _ = kept.shape
-
-    padding = [
-        (0, num_sequences - kept_sequences),
-        (0, 0),
-        (0, num_slots - kept_slots),
-        (0, 0),
-    ]
-    return mx.pad(kept, padding)
+    if kept.size:
+        resized[: kept.shape[0], :, : kept.shape[_TOKEN_AXIS]] = kept
+    return resized
 
 
 def _last_tokens(rows: dict[str, Encoded], num_tokens: int) -> dict[str, Encoded]:
@@ -371,6 +403,15 @@ class DenseTokenStorage(TokenStorage[Encoded]):
         if self._ring_size is not None and end > self._capacity:
             return None
         return 0, end
+
+    def returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
+        # A full ring of exactly the window holds only what the newest query
+        # sees, besides the sinks.
+        return (
+            self._ring_size is not None
+            and self._max_rollback == 0
+            and min(starts) >= self._capacity - 1
+        )
 
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         # One array is enough: evaluating the storage evaluates them all.
@@ -458,7 +499,7 @@ class DenseTokenStorage(TokenStorage[Encoded]):
 
     @property
     def _num_slots(self) -> int:
-        return leaves(self._rows)[0].shape[_TOKEN_AXIS]
+        return _first_array(self._rows).shape[_TOKEN_AXIS]
 
     @property
     def _capacity(self) -> int:
@@ -490,29 +531,18 @@ class DenseTokenStorage(TokenStorage[Encoded]):
 
     @property
     def _num_sequences(self) -> int:
-        return leaves(self._rows)[0].shape[0]
+        return _first_array(self._rows).shape[0]
 
     def _write_into(
         self, stored: mx.array, *, starts: tuple[int, ...], new: mx.array
     ) -> mx.array:
         num_tokens = new.shape[_TOKEN_AXIS]
+        if len(set(starts)) == 1:
+            for slot, first, stop in self._runs(start=starts[0], num_tokens=num_tokens):
+                stored[:, :, slot : slot + stop - first] = new[:, :, first:stop]
+            return stored
         if self._num_sinks:
             return self._scatter_kept(stored, starts=starts, new=new)
-        slots = starts
-        if self._ring_size is not None:
-            slots = tuple(start % self._ring_size for start in starts)
-
-        if len(set(slots)) == 1:
-            # One run of slots, or two if it wraps around the ring.
-            slot = slots[0]
-            first = num_tokens
-            if self._ring_size is not None:
-                first = min(num_tokens, self._ring_size - slot)
-
-            stored[:, :, slot : slot + first] = new[:, :, :first]
-            if first < num_tokens:
-                stored[:, :, : num_tokens - first] = new[:, :, first:]
-            return stored
 
         # The sequences start at different slots: one scatter.
         indices = mx.array(starts)[:, None] + mx.arange(num_tokens)
@@ -521,6 +551,29 @@ class DenseTokenStorage(TokenStorage[Encoded]):
 
         indices = mx.broadcast_to(indices[:, None, :, None], new.shape)
         return mx.put_along_axis(stored, indices, new, axis=_TOKEN_AXIS)
+
+    def _runs(self, *, start: int, num_tokens: int) -> list[tuple[int, int, int]]:
+        """Where the rows of a write from ``start`` go: ``(slot, first, stop)``
+        puts rows ``first`` to ``stop - 1`` in the slots from ``slot``. Ring
+        rows that the write's own later rows overwrite are left out."""
+        end = start + num_tokens
+        if self._ring_size is None:
+            return [(start, 0, num_tokens)]
+
+        sinks = self._num_sinks
+        ring = self._ring_size
+        runs = []
+        if start < sinks:
+            runs.append((start, 0, min(end, sinks) - start))
+        # The ring keeps the newest positions after the sinks, in one run or
+        # two if they wrap around it.
+        position = max(start, sinks, end - ring)
+        while position < end:
+            slot = sinks + (position - sinks) % ring
+            stop = min(end, position + sinks + ring - slot)
+            runs.append((slot, position - start, stop - start))
+            position = stop
+        return runs
 
     def _scatter_kept(
         self, stored: mx.array, *, starts: tuple[int, ...], new: mx.array
@@ -785,7 +838,7 @@ class PagedTokenStorage(TokenStorage[Encoded]):
 
     @property
     def _num_blocks(self) -> int:
-        return leaves(self._rows)[0].shape[0] // self._block_size
+        return _first_array(self._rows).shape[0] // self._block_size
 
     def _scatter(
         self,

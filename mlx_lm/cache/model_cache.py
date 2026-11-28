@@ -112,7 +112,7 @@ class ModelCache:
                 storage.copy_sequences(
                     source=source_storage, sequences=sequences, lengths=lengths
                 )
-        except ValueError:
+        except Exception:
             self.free_sequences(tuple(targets))
             raise
 
@@ -129,6 +129,8 @@ class ModelCache:
 
     def read_sequence(self, sequence: int) -> tuple[Any, ...]:
         """What each storage keeps of ``sequence``."""
+        if not 0 <= sequence < self.num_sequences:
+            raise ValueError(f"The cache has no sequence {sequence}.")
         length = self._lengths[sequence]
         return tuple(
             storage.read_sequence(sequence, length=length) for storage in self._storages
@@ -145,7 +147,7 @@ class ModelCache:
         try:
             for storage, part in zip(self._storages, contents, strict=True):
                 storage.write_sequence(sequence, part, length=length)
-        except ValueError:
+        except Exception:
             self.free_sequences((sequence,))
             raise
 
@@ -171,7 +173,10 @@ class ModelCache:
     def load_sequence(self, file_name: str) -> int:
         """Add the sequence saved in ``file_name``; returns its index."""
         saved = io.load(file_name)
-        return self.add_sequence(saved.contents, length=saved.length)
+        sequence = self.add_sequence(saved.contents, length=saved.length)
+        # Loading is lazy: read the file before it can change.
+        mx.eval(self.state)
+        return sequence
 
     def allocate_tokens(self, *, num_tokens: int) -> ModelCacheHandle:
         """Give every sequence ``num_tokens`` more tokens; returns the handle
