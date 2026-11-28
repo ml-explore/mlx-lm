@@ -668,7 +668,8 @@ class ArraysCache(_BaseCache):
 
     def extract(self, idx):
         cache = ArraysCache(len(self.cache))
-        cache.cache = [c[idx : idx + 1] for c in self.cache]
+        cache.cache = [mx.contiguous(c[idx : idx + 1]) for c in self.cache]
+        mx.async_eval(cache.cache)
         return cache
 
     def prepare(self, lengths=None, **kwargs):
@@ -1051,6 +1052,7 @@ class BatchKVCache(_BaseCache):
         cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
         cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
         cache.offset = cache.keys.shape[2]
+        mx.async_eval(cache.keys, cache.values)
         return cache
 
     @classmethod
@@ -1405,6 +1407,7 @@ class BatchRotatingKVCache(_BaseCache):
         cache.values = mx.contiguous(cache.values[:, :, padding : cache._idx])
         cache.offset = offset
         cache._idx = cache.keys.shape[2]
+        mx.async_eval(cache.keys, cache.values)
         return cache
 
     @classmethod
