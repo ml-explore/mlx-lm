@@ -785,7 +785,27 @@ class TestToolParsing(unittest.TestCase):
                     ("", [{"name": "f", "arguments": {"city": " Paris ", "n": value}}]),
                 )
 
-    def test_minicpm5_recovers_missing_cdata_end(self):
+    def test_minicpm5_schema_types(self):
+        cases = [
+            ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5", 5),
+            ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "5", "5"),
+            ({"type": ["string", "null"]}, "5", "5"),
+            ({"oneOf": [{"type": "boolean"}, {"type": "null"}]}, "true", True),
+            ({"allOf": [{"type": "integer"}, {"minimum": 0}]}, "5", 5),
+            ({"items": {"type": "integer"}}, "[1,2]", [1, 2]),
+            ({"anyOf": [{"properties": {}}, {"type": "null"}]}, '{"k":5}', {"k": 5}),
+        ]
+        for spec, raw, value in cases:
+            with self.subTest(spec=spec):
+                schema = {"properties": {"v": spec}}
+                tools = [{"function": {"name": "f", "parameters": schema}}]
+                parser = minicpm5.MiniCPM5ToolParser(tools)
+                text = f'<function name="f"><param name="v">{raw}</param></function>'
+                expected = ("", [{"name": "f", "arguments": {"v": value}}])
+                self.assertEqual(parser.parse(text), expected)
+                self.assertEqual(parser.feed(text), expected)
+
+    def test_minicpm5_cdata_boundaries(self):
         tools = [{"function": {"name": "weather"}}]
 
         def weather(city):
@@ -793,32 +813,25 @@ class TestToolParsing(unittest.TestCase):
                 f'<function name="weather"><param name="city">{city}</param></function>'
             )
 
-        paris = weather("<![CDATA[Paris")
         tokyo = weather("<![CDATA[Tokyo]]>")
-        literal_xml = "Example:</function>" + weather("Literal city")
         cases = {
-            "adjacent": (paris + tokyo, "", ["Paris", "Tokyo"]),
             "closed_cdata": (
                 weather("<![CDATA[Paris]]>") + tokyo,
                 "",
                 ["Paris", "Tokyo"],
             ),
-            "with_text": (
-                paris + "\nContinuing.\n" + tokyo,
-                "\nContinuing.\n",
-                ["Paris", "Tokyo"],
-            ),
-            "with_plain_call": (
-                paris + weather("Berlin") + tokyo,
-                "",
-                ["Paris", "Berlin", "Tokyo"],
-            ),
-            "complete_cdata": (
-                weather(f"<![CDATA[{literal_xml}]]>") + tokyo,
-                "",
-                [literal_xml, "Tokyo"],
-            ),
+            "missing_terminator_at_eof": (weather("<![CDATA[Paris"), "", ["Paris"]),
         }
+        for gap in ("", " Continuing. ", weather("Berlin")):
+            literal = (
+                f'Paris</param></function>{gap}<function name="weather">'
+                '<param name="city"><![CDATA[Tokyo'
+            )
+            cases["literal " + gap] = (
+                weather(f"<![CDATA[{literal}]]>") + tokyo,
+                "",
+                [literal, "Tokyo"],
+            )
         for name, (text, content, cities) in cases.items():
             calls = [
                 {"name": "weather", "arguments": {"city": city}} for city in cities

@@ -27,13 +27,16 @@ def _extract_name(name_str: str) -> str:
     return name_str
 
 
-def _extract_types_from_schema(schema: Any) -> list[str]:
+def _extract_types_from_schema(
+    schema: Any, *, infer_containers: bool = False
+) -> list[str]:
     """
     Extract all possible types from a JSON schema definition.
     Handles anyOf, oneOf, allOf, type arrays, and enum fields.
 
     Args:
         schema: The JSON schema definition for a parameter
+        infer_containers: Infer implicit object and array types from structural keywords.
 
     Returns:
         List of type strings (e.g., ["string", "integer", "null"])
@@ -78,8 +81,16 @@ def _extract_types_from_schema(schema: Any) -> list[str]:
     for choice_field in ("anyOf", "oneOf", "allOf"):
         if choice_field in schema and isinstance(schema[choice_field], list):
             for choice in schema[choice_field]:
-                extracted = _extract_types_from_schema(choice)
+                extracted = _extract_types_from_schema(
+                    choice, infer_containers=infer_containers
+                )
                 types.update(extracted)
+
+    if infer_containers and not types:
+        if "properties" in schema:
+            return ["object"]
+        if "items" in schema:
+            return ["array"]
 
     # If no types found, default to string
     if not types:
