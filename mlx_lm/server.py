@@ -1603,8 +1603,6 @@ class APIHandler(BaseHTTPRequestHandler):
             self.end_headers()
             logging.debug("Starting stream:")
         else:
-            # The status line is sent with the body at the end, so an error
-            # during generation can still become a 500.
             logging.debug("Starting completion:")
 
         # Tool call formatter
@@ -1712,8 +1710,6 @@ class APIHandler(BaseHTTPRequestHandler):
             logging.error(f"Generation failed: {e}")
             error = json.dumps({"error": str(e)})
             if self.stream:
-                # The 200 is already sent, so end the stream with an error
-                # event instead of just closing the connection.
                 self.wfile.write(f"data: {error}\n\n".encode())
                 self.wfile.write("data: [DONE]\n\n".encode())
                 self.wfile.flush()
