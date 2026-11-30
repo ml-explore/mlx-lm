@@ -9,12 +9,12 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from mlx_lm.cache import (
-    Allocator,
-    DenseAllocator,
+    DenseTokenStorage,
     LayerEntry,
     ModelCache,
     ModelCacheHandle,
-    TransientAllocator,
+    TokenStorageFactory,
+    TransientTokenStorage,
 )
 
 __all__ = [
@@ -48,32 +48,34 @@ class BaseModel(nn.Module):
 
     model_args: type[BaseModelArgs]
 
-    def create_cache(self, *, allocator: Allocator | None = None) -> ModelCache:
-        """An empty cache for this model's layers, with storages from
-        ``allocator``: dense, with no rollback room, when None."""
-        if allocator is None:
-            allocator = DenseAllocator()
-        return ModelCache(
-            self.layer_caches(dtype=self.compute_dtype, allocator=allocator)
+    def create_cache(
+        self, *, token_storage: TokenStorageFactory = DenseTokenStorage
+    ) -> ModelCache:
+        """An empty cache for this model's layers, with token storages from
+        ``token_storage``: dense, with no rollback room, by default."""
+        layers = self.layer_caches(
+            dtype=self.compute_dtype, token_storage=token_storage
         )
+        return ModelCache(layers)
 
     def transient_cache(self, inputs: mx.array) -> ModelCacheHandle:
         """The cache a forward of ``inputs`` [sequences, tokens, ...] runs on
         when given none: storage for that one forward, which keeps nothing."""
         num_sequences, num_tokens = inputs.shape[:2]
-        cache = self.create_cache(allocator=TransientAllocator())
+        cache = self.create_cache(token_storage=TransientTokenStorage)
         cache.allocate_sequences(num_sequences=num_sequences)
         return cache.allocate_tokens(num_tokens=num_tokens)
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
         """A cache for each of ``self.layers``, the one its ``layer_cache``
         gives, for a model computing in ``dtype``, usually ``compute_dtype``.
         Models whose forward pairs caches with layers differently override
         this."""
         return [
-            layer.layer_cache(dtype=dtype, allocator=allocator) for layer in self.layers
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
+            for layer in self.layers
         ]
 
     @property

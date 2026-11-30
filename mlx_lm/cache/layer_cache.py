@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import abc
+import dataclasses
 from typing import Any
 
 import mlx.core as mx
@@ -8,6 +9,7 @@ from mlx.utils import tree_flatten
 
 __all__ = [
     "Mask",
+    "ShapeDtype",
     "leaves",
     "check_array",
     "LayerCacheHandle",
@@ -17,6 +19,14 @@ __all__ = [
 
 # A mask array, or "causal".
 Mask = mx.array | str
+
+
+@dataclasses.dataclass(frozen=True)
+class ShapeDtype:
+    """An array's shape and dtype, without its sequence and token axes."""
+
+    shape: tuple[int, ...]
+    dtype: mx.Dtype = dataclasses.field(kw_only=True)
 
 
 def leaves(tree: Any) -> tuple[mx.array, ...]:

@@ -6,13 +6,14 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     LayerEntry,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
@@ -372,19 +373,22 @@ class GraniteMoeHybridLayer(nn.Module):
 
         return hidden_states
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
         if self.layer_type == "mamba":
             mamba = self.mamba
             conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
             ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
             return StateCache(
-                (conv_window, ssm_state),
-                dtypes=(dtype, mx.float32),
-                allocator=allocator,
+                (
+                    ShapeDtype(conv_window, dtype=dtype),
+                    ShapeDtype(ssm_state, dtype=mx.float32),
+                )
             )
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )

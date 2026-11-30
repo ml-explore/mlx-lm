@@ -5,7 +5,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -271,11 +271,11 @@ class Model(BaseModel):
         return self.model.make_cache()
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
         """Only the layers before the KV-shared ones keep keys and values."""
         language_model = self.model.language_model
         return [
-            layer.layer_cache(dtype=dtype, allocator=allocator)
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
             for layer in self.layers[: language_model.first_kv_shared_layer_idx]
         ]

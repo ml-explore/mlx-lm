@@ -5,7 +5,13 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, ModelCacheHandle, StateCache, StateCacheHandle
+from mlx_lm.cache import (
+    ModelCacheHandle,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.recurrent import create_ssm_mask, ssm_update
 from mlx_lm.models.cache import ArraysCache
@@ -179,7 +185,10 @@ class ResidualBlock(nn.Module):
         output = self.mixer(self.norm(x), mask=mask, cache=cache)
         return output + x
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
         conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.conv_dim)
         ssm_state = (
             self.mixer.num_heads,
@@ -187,7 +196,10 @@ class ResidualBlock(nn.Module):
             self.mixer.ssm_state_size,
         )
         return StateCache(
-            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(ssm_state, dtype=mx.float32),
+            )
         )
 
 

@@ -4,7 +4,7 @@ import mlx.core as mx
 from mlx import nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
@@ -275,7 +275,9 @@ class TransformerBlock(nn.Module):
             next_norm=next_norm,
         )
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         # Attention reads bfloat16 inputs, which promote to float32 against any
         # other dtype.
         if dtype != mx.bfloat16:
@@ -285,7 +287,7 @@ class TransformerBlock(nn.Module):
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
             window=self.self_attn.window,
-            allocator=allocator,
+            token_storage=token_storage,
         )
 
 

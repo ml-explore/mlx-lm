@@ -29,11 +29,13 @@ from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
 from .cache import (
-    DenseAllocator,
+    DenseTokenStorage,
     EncodingPolicy,
+    IdentityEncoding,
     ModelCache,
     ModelCacheHandle,
     QuantizedEncoding,
+    TokenStorageFactory,
     load_sequence,
     read_metadata,
 )
@@ -321,7 +323,7 @@ class GenerationResponse:
 
 
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
-    # A ModelCache converts itself, as its allocator says.
+    # A ModelCache converts itself, as its storages' encoding policy says.
     if kv_bits is None or isinstance(prompt_cache, ModelCache):
         return
     for e, c in enumerate(prompt_cache):
@@ -359,23 +361,25 @@ def _cache_state(
     return [c.state for c in prompt_cache]
 
 
-def make_allocator(
+def make_token_storage(
     *,
     max_rollback: int = 0,
     max_kv_size: int | None,
     kv_bits: int | None,
     kv_group_size: int,
     quantized_kv_start: int,
-) -> DenseAllocator:
-    """The allocator for generate's options: a size cap, and keys and values
-    quantized once a sequence holds ``quantized_kv_start`` tokens."""
-    if kv_bits is None:
-        return DenseAllocator(max_rollback=max_rollback, max_kv_size=max_kv_size)
-    quantized = QuantizedEncoding(bits=kv_bits, group_size=kv_group_size)
-    return DenseAllocator(
+) -> TokenStorageFactory:
+    """Dense token storage for generate's options: a size cap, and keys and
+    values quantized once a sequence holds ``quantized_kv_start`` tokens."""
+    encoding_policy = EncodingPolicy(IdentityEncoding())
+    if kv_bits is not None:
+        quantized = QuantizedEncoding(bits=kv_bits, group_size=kv_group_size)
+        encoding_policy = EncodingPolicy(quantized, from_length=quantized_kv_start)
+    return functools.partial(
+        DenseTokenStorage,
         max_rollback=max_rollback,
         max_kv_size=max_kv_size,
-        encoding_policy=EncodingPolicy(quantized, from_length=quantized_kv_start),
+        encoding_policy=encoding_policy,
     )
 
 
@@ -423,7 +427,7 @@ def generate_step(
           cache, updated in place: a ``ModelCache`` holding no sequence or the
           one to continue, or a list of legacy caches. Default: a new cache
           with ``max_kv_size`` and ``kv_bits``; a given ``ModelCache`` has them
-          from its allocator.
+          from the token storage it was made with.
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
@@ -457,18 +461,19 @@ def generate_step(
     # A first forward that reads arrays made on another stream is slower.
     with mx.stream(stream):
         if prompt_cache is None:
-            allocator = make_allocator(
+            token_storage = make_token_storage(
                 max_kv_size=max_kv_size,
                 kv_bits=kv_bits,
                 kv_group_size=kv_group_size,
                 quantized_kv_start=quantized_kv_start,
             )
-            prompt_cache = model.create_cache(allocator=allocator)
+            prompt_cache = model.create_cache(token_storage=token_storage)
         elif isinstance(prompt_cache, ModelCache):
             if kv_bits is not None or max_kv_size is not None:
                 raise ValueError(
-                    "A given ModelCache has its size cap and encoding from its "
-                    "allocator: give max_kv_size and kv_bits to that instead."
+                    "A given ModelCache has its size cap and encoding from the "
+                    "token storage it was made with: give max_kv_size and kv_bits "
+                    "to that instead."
                 )
         if isinstance(prompt_cache, ModelCache):
             _continue_one_sequence(prompt_cache)
@@ -631,7 +636,7 @@ def speculative_generate_step(
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
 
-    allocator = make_allocator(
+    token_storage = make_token_storage(
         max_rollback=num_draft_tokens,
         max_kv_size=None,
         kv_bits=kv_bits,
@@ -641,11 +646,11 @@ def speculative_generate_step(
     # A first forward that reads arrays made on another stream is slower.
     with mx.stream(stream):
         if prompt_cache is None:
-            prompt_cache = model.create_cache(allocator=allocator)
+            prompt_cache = model.create_cache(token_storage=token_storage)
         elif isinstance(prompt_cache, ModelCache) and kv_bits is not None:
             raise ValueError(
-                "A given ModelCache has its encoding from its allocator: give "
-                "kv_bits to that instead."
+                "A given ModelCache has its encoding from the token storage it "
+                "was made with: give kv_bits to that instead."
             )
         if isinstance(prompt_cache, ModelCache):
             model_cache = prompt_cache
@@ -656,7 +661,7 @@ def speculative_generate_step(
                         "A prompt_cache that holds tokens needs the drafter_cache "
                         "that holds them too."
                     )
-                draft_cache = draft_model.create_cache(allocator=allocator)
+                draft_cache = draft_model.create_cache(token_storage=token_storage)
 
             # The model drops up to every draft token, the drafter one fewer.
             needs = (
@@ -2354,17 +2359,17 @@ def main():
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
     )
-    # A loaded cache takes the cap and the encoding from its allocator.
+    # A loaded cache takes the cap and the encoding from its token storage.
     prompt_cache = None
     if using_cache:
-        allocator = make_allocator(
+        token_storage = make_token_storage(
             max_kv_size=args.max_kv_size,
             kv_bits=args.kv_bits,
             kv_group_size=args.kv_group_size,
             quantized_kv_start=args.quantized_kv_start,
         )
         with mx.stream(generation_stream):
-            prompt_cache = model.create_cache(allocator=allocator)
+            prompt_cache = model.create_cache(token_storage=token_storage)
             load_sequence(prompt_cache, args.prompt_cache_file)
 
     response = generate(

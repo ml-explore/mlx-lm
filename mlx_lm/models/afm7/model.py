@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.afm7.config import ModelArgs
 from mlx_lm.models.afm7.layers import KVReuseTransformerBlock, TransformerBlock
@@ -71,11 +71,11 @@ class Model(BaseModel):
         return self.model.layers + self.model.kv_reuse_layers
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
         """Only the layers before the KV-reuse ones keep keys and values."""
         return [
-            layer.layer_cache(dtype=dtype, allocator=allocator)
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
             for layer in self.model.layers
         ]
 

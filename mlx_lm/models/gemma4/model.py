@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma4 import checkpoint
 from mlx_lm.models.gemma4.config import ModelArgs
@@ -82,6 +82,6 @@ class Model(BaseModel):
         return make_cache(self.args.text)
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
-        return layer_caches(self.layers, dtype=dtype, allocator=allocator)
+        return layer_caches(self.layers, dtype=dtype, token_storage=token_storage)

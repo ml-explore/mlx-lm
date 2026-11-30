@@ -8,7 +8,7 @@ import time
 import mlx.core as mx
 
 from .cache import save_sequence
-from .generate import generate_step, make_allocator
+from .generate import generate_step, make_token_storage
 from .utils import load
 
 DEFAULT_QUANTIZED_KV_START = 5000
@@ -109,13 +109,13 @@ def main():
     else:
         prompt = tokenizer.encode(args.prompt)
 
-    allocator = make_allocator(
+    token_storage = make_token_storage(
         max_kv_size=args.max_kv_size,
         kv_bits=args.kv_bits,
         kv_group_size=args.kv_group_size,
         quantized_kv_start=args.quantized_kv_start,
     )
-    cache = model.create_cache(allocator=allocator)
+    cache = model.create_cache(token_storage=token_storage)
     y = mx.array(prompt)
 
     # Process the prompt

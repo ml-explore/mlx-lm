@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
+from mlx_lm.cache import KVCache, KVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.models.gemma2.config import ModelArgs
 
@@ -121,11 +121,13 @@ class TransformerBlock(nn.Module):
         out = h + self.post_feedforward_layernorm(r)
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
             read_by_model=True,
-            allocator=allocator,
+            token_storage=token_storage,
         )

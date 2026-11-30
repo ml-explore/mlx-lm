@@ -6,14 +6,15 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     LayerEntry,
     Mask,
     ModelCacheHandle,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import (
     create_attention_mask,
@@ -137,11 +138,17 @@ class Mamba(nn.Module):
         out = swiglu(z.flatten(-2), out)
         return self.out_proj(out)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
         conv_window = (self.conv_kernel_size - 1, self.intermediate_size)
         ssm_state = (self.num_heads, self.hidden_size_per_head, self.d_state)
         return StateCache(
-            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(ssm_state, dtype=mx.float32),
+            )
         )
 
     def _conv(
@@ -274,12 +281,14 @@ class Attention(nn.Module):
         )
         return self.o_proj(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.k_num_heads,
             key_dim=self.qk_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
 
 
@@ -372,8 +381,10 @@ class PlamoDecoderLayer(nn.Module):
         hidden_states_mlp = self.post_mlp_norm(hidden_states_mlp)
         return residual + hidden_states_mlp
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
-        return self.mixer.layer_cache(dtype=dtype, allocator=allocator)
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        return self.mixer.layer_cache(dtype=dtype, token_storage=token_storage)
 
 
 class PlamoDecoder(nn.Module):

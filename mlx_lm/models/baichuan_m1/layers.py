@@ -6,12 +6,13 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
@@ -165,19 +166,22 @@ class DecoderLayer(nn.Module):
         return x + r
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> tuple[StateCache, KVCache]:
         """The last key and value for the convolution, then keys and values."""
         last_token = (self.self_attn.num_kv_heads, 1, self.self_attn.head_dim)
         return (
             StateCache(
-                (last_token, last_token), dtypes=(dtype, dtype), allocator=allocator
+                (
+                    ShapeDtype(last_token, dtype=dtype),
+                    ShapeDtype(last_token, dtype=dtype),
+                )
             ),
             KVCache(
                 num_heads=self.self_attn.num_kv_heads,
                 key_dim=self.self_attn.head_dim,
                 dtype=dtype,
                 window=self.self_attn.window,
-                allocator=allocator,
+                token_storage=token_storage,
             ),
         )

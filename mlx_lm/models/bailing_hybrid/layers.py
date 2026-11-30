@@ -7,12 +7,13 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     LayerEntry,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
@@ -154,7 +155,9 @@ class MultiLatentAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.dense(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         """The latent as keys and the rope keys as values."""
         return KVCache(
             num_heads=1,
@@ -162,7 +165,7 @@ class MultiLatentAttention(nn.Module):
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
             read_by_model=True,
-            allocator=allocator,
+            token_storage=token_storage,
         )
 
 
@@ -382,10 +385,13 @@ class LinearAttention(nn.Module):
         output = self.g_norm(output) * mx.sigmoid(self.g_proj(x))
         return self.dense(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
         del dtype
         recurrent_state = (self.num_key_value_heads, self.head_dim, self.head_dim)
-        return StateCache((recurrent_state,), dtypes=(mx.float32,), allocator=allocator)
+        return StateCache((ShapeDtype(recurrent_state, dtype=mx.float32),))
 
     def _get_slopes(self) -> mx.array:
         n = self.num_attention_heads
@@ -533,5 +539,7 @@ class DecoderLayer(nn.Module):
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
-        return self.attention.layer_cache(dtype=dtype, allocator=allocator)
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        return self.attention.layer_cache(dtype=dtype, token_storage=token_storage)

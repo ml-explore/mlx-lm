@@ -1,23 +1,19 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import TYPE_CHECKING
-
 import mlx.core as mx
 from mlx.utils import tree_map
 
 from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding, QuantizedEncoding
-from mlx_lm.cache.kv.storage import TokenStorage
+from mlx_lm.cache.kv.storage import TokenStorage, TokenStorageFactory
 from mlx_lm.cache.layer_cache import (
     LayerCache,
     LayerCacheHandle,
     Mask,
+    ShapeDtype,
     Storage,
     leaves,
 )
 from mlx_lm.layers.attention import quantized_scaled_dot_product_attention
-
-if TYPE_CHECKING:
-    from mlx_lm.cache.allocators import Allocator
 
 __all__ = [
     "TokenCacheHandle",
@@ -156,7 +152,7 @@ class KVCacheHandle(TokenCacheHandle):
 class KVCache(TokenCache):
     """The keys and values of an attention layer, in one token storage. A layer
     that reads them itself, not through ``attention``, passes ``read_by_model``:
-    they stay as written, and an allocator that would encode them is refused."""
+    they stay as written, and a storage that would encode them is refused."""
 
     def __init__(
         self,
@@ -167,20 +163,24 @@ class KVCache(TokenCache):
         value_dim: int | None = None,
         window: int | None = None,
         read_by_model: bool = False,
-        allocator: "Allocator",
+        token_storage: TokenStorageFactory,
     ):
-        if read_by_model and allocator.encoding_policy.encoding != IdentityEncoding():
-            raise ValueError(
-                "A layer that reads its keys and values itself keeps them as "
-                f"written; it can't follow {allocator.encoding_policy}."
-            )
         if value_dim is None:
             value_dim = key_dim
-        storage = allocator.token_storage(
-            shapes={"keys": (num_heads, key_dim), "values": (num_heads, value_dim)},
-            dtypes={"keys": dtype, "values": dtype},
+        storage = token_storage(
+            rows={
+                "keys": ShapeDtype((num_heads, key_dim), dtype=dtype),
+                "values": ShapeDtype((num_heads, value_dim), dtype=dtype),
+            },
             window=window,
         )
+        policy = storage.encoding_policy
+        if read_by_model and policy.encoding != IdentityEncoding():
+            raise ValueError(
+                "A layer that reads its keys and values itself keeps them as "
+                f"written; it can't follow {policy}."
+            )
+
         super().__init__(window=window, storage=storage)
 
     def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> KVCacheHandle:
@@ -259,11 +259,10 @@ class KeyCache(TokenCache):
         num_heads: int,
         key_dim: int,
         dtype: mx.Dtype,
-        allocator: "Allocator",
+        token_storage: TokenStorageFactory,
     ):
-        storage = allocator.token_storage(
-            shapes={"keys": (num_heads, key_dim)},
-            dtypes={"keys": dtype},
+        storage = token_storage(
+            rows={"keys": ShapeDtype((num_heads, key_dim), dtype=dtype)}, window=None
         )
         super().__init__(window=None, storage=storage)
 

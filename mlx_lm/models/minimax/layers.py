@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.models.minimax.config import ModelArgs
@@ -198,10 +198,12 @@ class MiniMaxDecoderLayer(nn.Module):
         r = r + self.block_sparse_moe(self.post_attention_layernorm(r))
         return r
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.self_attn.num_key_value_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )

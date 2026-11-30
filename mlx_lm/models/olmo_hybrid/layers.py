@@ -6,12 +6,13 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
@@ -191,16 +192,22 @@ class LinearAttentionDecoderLayer(nn.Module):
         out = h + self.mlp(self.post_attention_layernorm(h))
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
         """The queries', keys' and values' conv windows, then the recurrent state."""
+        del token_storage
         mixer = self.linear_attn
         key_window = (mixer.conv_kernel_size - 1, mixer.key_dim)
         value_window = (mixer.conv_kernel_size - 1, mixer.value_dim)
         recurrent_state = (mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim)
         return StateCache(
-            (key_window, key_window, value_window, recurrent_state),
-            dtypes=(dtype, dtype, dtype, mx.float32),
-            allocator=allocator,
+            (
+                ShapeDtype(key_window, dtype=dtype),
+                ShapeDtype(key_window, dtype=dtype),
+                ShapeDtype(value_window, dtype=dtype),
+                ShapeDtype(recurrent_state, dtype=mx.float32),
+            )
         )
 
 
@@ -288,10 +295,12 @@ class FullAttentionDecoderLayer(nn.Module):
         out = h + self.post_feedforward_layernorm(self.mlp(h))
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.self_attn.num_key_value_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )

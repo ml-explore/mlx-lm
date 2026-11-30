@@ -7,13 +7,14 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     LayerEntry,
     ModelCacheHandle,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
@@ -201,10 +202,16 @@ class RecurrentBlock(nn.Module):
 
         return x
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
         conv_window = (self.conv1d_temporal_width - 1, self.lru_width)
         return StateCache(
-            (conv_window, (self.lru_width,)), dtypes=(dtype, dtype), allocator=allocator
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype((self.lru_width,), dtype=dtype),
+            )
         )
 
 
@@ -258,13 +265,15 @@ class LocalAttentionBlock(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=1,
             key_dim=self.head_dim,
             dtype=dtype,
             window=self.window_size,
-            allocator=allocator,
+            token_storage=token_storage,
         )
 
 
@@ -361,8 +370,10 @@ class ResidualBlock(nn.Module):
 
         return x
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
-        return self.temporal_block.layer_cache(dtype=dtype, allocator=allocator)
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        return self.temporal_block.layer_cache(dtype=dtype, token_storage=token_storage)
 
 
 class Griffin(nn.Module):

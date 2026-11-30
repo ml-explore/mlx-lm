@@ -14,8 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
-    DenseAllocator,
+    DenseTokenStorage,
     Encoding,
     EncodingPolicy,
     IdentityEncoding,
@@ -26,12 +25,12 @@ from mlx_lm.cache import (
     LayerCacheHandle,
     LayerEntry,
     ModelCache,
-    PagedAllocator,
     PagedTokenStorage,
     QuantizedEncoding,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
-    TransientAllocator,
+    TokenStorageFactory,
     TransientTokenStorage,
     load_sequence,
     read_metadata,
@@ -44,20 +43,23 @@ from mlx_lm.models import gemma3n, llama, qwen3_next
 BLOCK_SIZE = 4
 
 
-def allocator_for(
+def token_storage_for(
     *,
     max_rollback: int = 0,
     block_size: int | None = None,
     encoding: Encoding = IdentityEncoding(),
-) -> Allocator:
+) -> TokenStorageFactory:
     """Dense storage, or paged storage when given a block size, with keys and
     values in ``encoding``."""
     encoding_policy = EncodingPolicy(encoding)
     if block_size is None:
-        return DenseAllocator(
-            max_rollback=max_rollback, encoding_policy=encoding_policy
+        return functools.partial(
+            DenseTokenStorage,
+            max_rollback=max_rollback,
+            encoding_policy=encoding_policy,
         )
-    return PagedAllocator(
+    return functools.partial(
+        PagedTokenStorage,
         block_size=block_size,
         max_rollback=max_rollback,
         encoding_policy=encoding_policy,
@@ -93,7 +95,7 @@ def llama_layers(
     encoding: Encoding = IdentityEncoding(),
 ) -> list[LayerEntry]:
     """The caches of tiny_llama, with the storage and encoding a test asks for."""
-    allocator = allocator_for(
+    token_storage = token_storage_for(
         max_rollback=max_rollback, block_size=block_size, encoding=encoding
     )
     layers: list[LayerEntry] = []
@@ -109,7 +111,7 @@ def llama_layers(
                 key_dim=attention.head_dim,
                 dtype=mx.float32,
                 window=window,
-                allocator=allocator,
+                token_storage=token_storage,
             )
         )
     return layers
@@ -148,7 +150,7 @@ def qwen3_next_layers(
     model: nn.Module, *, max_rollback: int = 0, block_size: int | None = None
 ) -> list[LayerEntry]:
     """The caches of tiny_qwen3_next, with the storage a test asks for."""
-    allocator = allocator_for(max_rollback=max_rollback, block_size=block_size)
+    token_storage = token_storage_for(max_rollback=max_rollback, block_size=block_size)
     args = model.args
     key_dim = args.linear_num_key_heads * args.linear_key_head_dim
     value_dim = args.linear_num_value_heads * args.linear_value_head_dim
@@ -163,7 +165,10 @@ def qwen3_next_layers(
         if layer.is_linear:
             layers.append(
                 StateCache(
-                    (conv, state), dtypes=(mx.float32, mx.float32), allocator=allocator
+                    (
+                        ShapeDtype(conv, dtype=mx.float32),
+                        ShapeDtype(state, dtype=mx.float32),
+                    )
                 )
             )
         else:
@@ -173,7 +178,7 @@ def qwen3_next_layers(
                     num_heads=heads,
                     key_dim=dim,
                     dtype=mx.float32,
-                    allocator=allocator,
+                    token_storage=token_storage,
                 )
             )
     return layers
@@ -220,12 +225,16 @@ def tiny_gemma3n():
 
 def gemma3n_layers(*, block_size: int | None = None) -> list[LayerEntry]:
     """The caches of tiny_gemma3n, with the storage a test asks for."""
-    allocator = allocator_for(block_size=block_size)
+    token_storage = token_storage_for(block_size=block_size)
     return [
         KVCache(
-            num_heads=1, key_dim=16, dtype=mx.float32, window=4, allocator=allocator
+            num_heads=1,
+            key_dim=16,
+            dtype=mx.float32,
+            window=4,
+            token_storage=token_storage,
         ),
-        KVCache(num_heads=1, key_dim=16, dtype=mx.float32, allocator=allocator),
+        KVCache(num_heads=1, key_dim=16, dtype=mx.float32, token_storage=token_storage),
     ]
 
 
@@ -325,7 +334,7 @@ class CountCache(StateCache):
     """A plug-in's cache kind: a counter per sequence."""
 
     def __init__(self):
-        super().__init__([()], dtypes=[mx.int32], allocator=DenseAllocator())
+        super().__init__([ShapeDtype((), dtype=mx.int32)])
 
     def handle(self, *, starts, num_tokens):
         handle = super().handle(starts=starts, num_tokens=num_tokens)
@@ -402,7 +411,7 @@ class Request:
 
 
 def own_layers(model: nn.Module) -> list[LayerEntry]:
-    return model.layer_caches(dtype=mx.float32, allocator=DenseAllocator())
+    return model.layer_caches(dtype=mx.float32, token_storage=DenseTokenStorage)
 
 
 def log_probabilities(logits: mx.array) -> mx.array:
@@ -516,9 +525,8 @@ class TestCache(unittest.TestCase):
         ]
 
     def test_default_layer_caches(self):
-        layers = self.llama.layer_caches(
-            dtype=mx.float32, allocator=DenseAllocator(max_rollback=2)
-        )
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=2)
+        layers = self.llama.layer_caches(dtype=mx.float32, token_storage=token_storage)
         self.assertEqual([type(c) for c in layers], [KVCache] * 4)
 
         cache = ModelCache(layers)
@@ -560,11 +568,12 @@ class TestCache(unittest.TestCase):
         self.assertIsNone(cache.allocate_tokens(num_tokens=1)[0].make_mask(1))
 
     def test_rollback(self):
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=3)
         sequences = Sequences(
             self,
             self.llama,
             lambda: self.llama.layer_caches(
-                dtype=mx.float32, allocator=DenseAllocator(max_rollback=3)
+                dtype=mx.float32, token_storage=token_storage
             ),
         )
         for n in (6, 2, 4):
@@ -578,11 +587,12 @@ class TestCache(unittest.TestCase):
 
     def test_large_window_forwards(self):
         # Forwards larger than max_rollback + 1, before and after the rings wrap.
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=1)
         sequences = Sequences(
             self,
             self.llama,
             lambda: self.llama.layer_caches(
-                dtype=mx.float32, allocator=DenseAllocator(max_rollback=1)
+                dtype=mx.float32, token_storage=token_storage
             ),
         )
         for n in (5, 2, 9):
@@ -594,7 +604,8 @@ class TestCache(unittest.TestCase):
         self.assertGreater(min(sequences.cache.lengths), 5)
 
     def test_rollback_limits(self):
-        cache = self.llama.create_cache(allocator=DenseAllocator(max_rollback=2))
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=2)
+        cache = self.llama.create_cache(token_storage=token_storage)
         cache.allocate_sequence()
         cache.allocate_tokens(num_tokens=4)
         with self.assertRaises(ValueError):
@@ -612,7 +623,10 @@ class TestCache(unittest.TestCase):
         cache = ModelCache(
             [
                 KVCache(
-                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                    num_heads=1,
+                    key_dim=4,
+                    dtype=mx.float32,
+                    token_storage=DenseTokenStorage,
                 )
             ]
         )
@@ -624,17 +638,14 @@ class TestCache(unittest.TestCase):
     def test_max_rollback(self):
         # The least of the layers' limits: a window's max_rollback, none for full
         # attention, and 0 for a state.
-        self.assertEqual(
-            self.llama.create_cache(
-                allocator=DenseAllocator(max_rollback=2)
-            ).max_rollback,
-            2,
-        )
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=2)
+        cache = self.llama.create_cache(token_storage=token_storage)
+        self.assertEqual(cache.max_rollback, 2)
         full = KVCache(
             num_heads=1,
             key_dim=4,
             dtype=mx.float32,
-            allocator=allocator_for(max_rollback=2),
+            token_storage=token_storage_for(max_rollback=2),
         )
         self.assertIsNone(ModelCache([full]).max_rollback)
         layers = qwen3_next_layers(self.qwen3_next, max_rollback=2)
@@ -646,7 +657,10 @@ class TestCache(unittest.TestCase):
         cache = ModelCache(
             [
                 KVCache(
-                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                    num_heads=1,
+                    key_dim=4,
+                    dtype=mx.float32,
+                    token_storage=DenseTokenStorage,
                 )
             ]
         )
@@ -660,11 +674,14 @@ class TestCache(unittest.TestCase):
 
     def test_model_cache_handle(self):
         # The handles, a tuple that models index, iterate and slice.
-        state = StateCache(((2,),), dtypes=(mx.float32,), allocator=DenseAllocator())
+        state = StateCache((ShapeDtype((2,), dtype=mx.float32),))
         cache = ModelCache(
             [
                 KVCache(
-                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                    num_heads=1,
+                    key_dim=4,
+                    dtype=mx.float32,
+                    token_storage=DenseTokenStorage,
                 ),
                 state,
             ]
@@ -695,23 +712,23 @@ class TestCache(unittest.TestCase):
         # window and with states too, and a forward given no cache runs on it.
         inputs = mx.array(tokens(2, 7))
 
-        def logits(model: nn.Module, allocator: Allocator) -> mx.array:
-            cache = model.create_cache(allocator=allocator)
+        def logits(model: nn.Module, token_storage: TokenStorageFactory) -> mx.array:
+            cache = model.create_cache(token_storage=token_storage)
             cache.allocate_sequences(num_sequences=2)
             return model(inputs, cache=cache.allocate_tokens(num_tokens=7))
 
         for model in (self.llama, self.qwen3_next):
-            dense = logits(model, DenseAllocator())
-            self.assertTrue(mx.array_equal(logits(model, TransientAllocator()), dense))
+            dense = logits(model, DenseTokenStorage)
+            self.assertTrue(mx.array_equal(logits(model, TransientTokenStorage), dense))
 
-        expected = logits(self.llama, DenseAllocator())
+        expected = logits(self.llama, DenseTokenStorage)
         self.assertTrue(mx.array_equal(self.llama(inputs), expected))
 
     def test_transient_refusals(self):
         # Transient storage keeps nothing, holds one forward from position 0
         # and takes no copies.
         inputs = mx.array(tokens(2, 7))
-        cache = self.llama.create_cache(allocator=TransientAllocator())
+        cache = self.llama.create_cache(token_storage=TransientTokenStorage)
         cache.allocate_sequences(num_sequences=2)
         self.llama(inputs, cache=cache.allocate_tokens(num_tokens=7))
         self.assertEqual(cache.nbytes, 0)
@@ -760,11 +777,9 @@ class TestCache(unittest.TestCase):
 
     def test_layer_with_two_caches(self):
         attention = KVCache(
-            num_heads=1, key_dim=8, dtype=mx.float32, allocator=DenseAllocator()
+            num_heads=1, key_dim=8, dtype=mx.float32, token_storage=DenseTokenStorage
         )
-        recurrent = StateCache(
-            ((4,),), dtypes=(mx.float32,), allocator=DenseAllocator()
-        )
+        recurrent = StateCache((ShapeDtype((4,), dtype=mx.float32),))
         cache = ModelCache([(attention, recurrent)])
         for _ in range(3):
             cache.allocate_sequence()
@@ -785,14 +800,18 @@ class TestCache(unittest.TestCase):
 
     def test_writes_are_checked(self):
         state = StateCache(
-            ((2, 96), (2, 16, 16)),
-            dtypes=(mx.float32, mx.float32),
-            allocator=DenseAllocator(),
+            (
+                ShapeDtype((2, 96), dtype=mx.float32),
+                ShapeDtype((2, 16, 16), dtype=mx.float32),
+            )
         )
         cache = ModelCache(
             [
                 KVCache(
-                    num_heads=2, key_dim=8, dtype=mx.float32, allocator=DenseAllocator()
+                    num_heads=2,
+                    key_dim=8,
+                    dtype=mx.float32,
+                    token_storage=DenseTokenStorage,
                 ),
                 state,
             ]
@@ -873,12 +892,15 @@ class TestCache(unittest.TestCase):
 
     def test_copy_refusals(self):
         def windowed(*, num_heads: int = 1, max_rollback: int = 0) -> ModelCache:
+            token_storage = functools.partial(
+                DenseTokenStorage, max_rollback=max_rollback
+            )
             layer = KVCache(
                 num_heads=num_heads,
                 key_dim=4,
                 dtype=mx.float32,
                 window=4,
-                allocator=DenseAllocator(max_rollback=max_rollback),
+                token_storage=token_storage,
             )
             cache = ModelCache([layer])
             cache.allocate_sequence()
@@ -888,9 +910,7 @@ class TestCache(unittest.TestCase):
             handle.update_and_fetch(rows, rows)
             return cache
 
-        states = ModelCache(
-            [StateCache([(4,)], dtypes=[mx.float32], allocator=DenseAllocator())]
-        )
+        states = ModelCache([StateCache((ShapeDtype((4,), dtype=mx.float32),))])
         states.allocate_sequence()
 
         cache = windowed()
@@ -907,9 +927,11 @@ class TestCache(unittest.TestCase):
 
         # Rollback room only changes what a window keeps.
         def full(*, max_rollback: int) -> ModelCache:
-            allocator = DenseAllocator(max_rollback=max_rollback)
+            token_storage = functools.partial(
+                DenseTokenStorage, max_rollback=max_rollback
+            )
             layer = KVCache(
-                num_heads=1, key_dim=4, dtype=mx.float32, allocator=allocator
+                num_heads=1, key_dim=4, dtype=mx.float32, token_storage=token_storage
             )
             full_cache = ModelCache([layer])
             full_cache.allocate_sequence()
@@ -1017,13 +1039,13 @@ class TestCache(unittest.TestCase):
             sequences.decode(tokens(3, 1))
 
         full = KVCache(
-            num_heads=2, key_dim=32, dtype=mx.float32, allocator=DenseAllocator()
+            num_heads=2, key_dim=32, dtype=mx.float32, token_storage=DenseTokenStorage
         )
         quantized = KVCache(
             num_heads=2,
             key_dim=32,
             dtype=mx.float32,
-            allocator=allocator_for(encoding=encoding),
+            token_storage=token_storage_for(encoding=encoding),
         )
         for layer in (full, quantized):
             cache = ModelCache([layer])
@@ -1039,7 +1061,7 @@ class TestCache(unittest.TestCase):
                     num_heads=1,
                     key_dim=32,
                     dtype=mx.float32,
-                    allocator=DenseAllocator(),
+                    token_storage=DenseTokenStorage,
                 )
             ]
         )
@@ -1052,7 +1074,7 @@ class TestCache(unittest.TestCase):
             num_heads=1,
             key_dim=32,
             dtype=mx.float32,
-            allocator=allocator_for(encoding=encoding),
+            token_storage=token_storage_for(encoding=encoding),
         )
         batch = ModelCache([target])
         batch.copy_sequence_from(prefill, sequence=0)
@@ -1069,7 +1091,7 @@ class TestCache(unittest.TestCase):
                 num_heads=1,
                 key_dim=32,
                 dtype=mx.float32,
-                allocator=allocator_for(encoding=encoding),
+                token_storage=token_storage_for(encoding=encoding),
             )
             return ModelCache([layer])
 
@@ -1096,7 +1118,7 @@ class TestCache(unittest.TestCase):
 
     def check_attention(
         self,
-        allocator: Allocator,
+        token_storage: TokenStorageFactory,
         *,
         window: int | None,
         num_sinks: int,
@@ -1107,7 +1129,7 @@ class TestCache(unittest.TestCase):
 
         def one_layer() -> ModelCache:
             layer = KVCache(
-                num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator
+                num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
             )
             return ModelCache([layer])
 
@@ -1159,16 +1181,23 @@ class TestCache(unittest.TestCase):
         # Under max_kv_size a layer keeps its first num_sinks positions and the
         # last max_kv_size - num_sinks; the sinks may outnumber the window.
         for max_kv_size, num_sinks in ((8, 2), (6, 4), (12, 0)):
-            allocator = DenseAllocator(
-                max_rollback=2, max_kv_size=max_kv_size, num_sinks=num_sinks
+            token_storage = functools.partial(
+                DenseTokenStorage,
+                max_rollback=2,
+                max_kv_size=max_kv_size,
+                num_sinks=num_sinks,
             )
             with self.subTest(max_kv_size=max_kv_size, num_sinks=num_sinks):
                 self.check_attention(
-                    allocator, window=max_kv_size - num_sinks, num_sinks=num_sinks
+                    token_storage, window=max_kv_size - num_sinks, num_sinks=num_sinks
                 )
         # Paged storage caps without sinks.
-        paged = PagedAllocator(
-            block_size=BLOCK_SIZE, max_rollback=2, max_kv_size=7, num_sinks=0
+        paged = functools.partial(
+            PagedTokenStorage,
+            block_size=BLOCK_SIZE,
+            max_rollback=2,
+            max_kv_size=7,
+            num_sinks=0,
         )
         self.check_attention(paged, window=7, num_sinks=0)
 
@@ -1176,16 +1205,21 @@ class TestCache(unittest.TestCase):
         # As written until a sequence holds 6 tokens, then 8 bits.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         policy = EncodingPolicy(q8, from_length=6)
-        allocators = (
-            DenseAllocator(max_rollback=2, encoding_policy=policy),
-            PagedAllocator(
-                block_size=BLOCK_SIZE, max_rollback=2, encoding_policy=policy
+        token_storages = (
+            functools.partial(
+                DenseTokenStorage, max_rollback=2, encoding_policy=policy
+            ),
+            functools.partial(
+                PagedTokenStorage,
+                block_size=BLOCK_SIZE,
+                max_rollback=2,
+                encoding_policy=policy,
             ),
         )
         identity = IdentityEncoding()
-        for allocator in allocators:
+        for token_storage in token_storages:
             layer = KVCache(
-                num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator
+                num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
             )
             (storage,) = layer.storages
             cache = ModelCache([layer])
@@ -1199,16 +1233,20 @@ class TestCache(unittest.TestCase):
             self.assertEqual(encodings, [identity, identity, q8, q8])
 
         # Attention stays within 8-bit error, before and after the switch.
-        allocator = allocators[0]
-        self.check_attention(allocator, window=None, num_sinks=0, atol=0.1)
+        token_storage = token_storages[0]
+        self.check_attention(token_storage, window=None, num_sinks=0, atol=0.1)
 
         # A copy of a sequence that long converts on its way in.
-        layer = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator)
+        layer = KVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
+        )
         ModelCache([layer]).copy_sequence_from(cache, sequence=0)
         self.assertEqual(layer.storages[0].encoding, q8)
 
         # It stays encoded when a rollback takes the sequence below the length.
-        layer = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator)
+        layer = KVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
+        )
         cache = ModelCache([layer])
         cache.allocate_sequence()
         (handle,) = cache.allocate_tokens(num_tokens=6)
@@ -1223,12 +1261,16 @@ class TestCache(unittest.TestCase):
         # Keys only, next to the attention's keys and values: as written, then 8
         # bits once a sequence holds 6 tokens, scored in their encoding.
         q8 = QuantizedEncoding(bits=8, group_size=32)
-        allocator = DenseAllocator(
-            max_rollback=2, encoding_policy=EncodingPolicy(q8, from_length=6)
+        token_storage = functools.partial(
+            DenseTokenStorage,
+            max_rollback=2,
+            encoding_policy=EncodingPolicy(q8, from_length=6),
         )
-        index = KeyCache(num_heads=2, key_dim=32, dtype=mx.float32, allocator=allocator)
+        index = KeyCache(
+            num_heads=2, key_dim=32, dtype=mx.float32, token_storage=token_storage
+        )
         attention = KVCache(
-            num_heads=2, key_dim=32, dtype=mx.float32, allocator=allocator
+            num_heads=2, key_dim=32, dtype=mx.float32, token_storage=token_storage
         )
         cache = ModelCache([(attention, index)])
         cache.allocate_sequence()
@@ -1276,11 +1318,11 @@ class TestCache(unittest.TestCase):
             def decode(self, rows: mx.array) -> mx.array:
                 return rows.astype(mx.float32)
 
+        halves_storage = functools.partial(
+            DenseTokenStorage, encoding_policy=EncodingPolicy(Halves())
+        )
         halves = KeyCache(
-            num_heads=1,
-            key_dim=4,
-            dtype=mx.float32,
-            allocator=DenseAllocator(encoding_policy=EncodingPolicy(Halves())),
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=halves_storage
         )
         halves_cache = ModelCache([halves])
         halves_cache.allocate_sequence()
@@ -1296,8 +1338,12 @@ class TestCache(unittest.TestCase):
     def test_policy_converts_stored_rows(self):
         # The switch to 8 bits re-encodes the rows stored before it.
         q8 = QuantizedEncoding(bits=8, group_size=32)
-        allocator = DenseAllocator(encoding_policy=EncodingPolicy(q8, from_length=6))
-        layer = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator)
+        token_storage = functools.partial(
+            DenseTokenStorage, encoding_policy=EncodingPolicy(q8, from_length=6)
+        )
+        layer = KVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
+        )
         cache = ModelCache([layer])
         cache.allocate_sequence()
         (handle,) = cache.allocate_tokens(num_tokens=5)
@@ -1314,8 +1360,7 @@ class TestCache(unittest.TestCase):
 
         # Transient storage keeps rows as given.
         transient = TransientTokenStorage(
-            shapes={"keys": (1, 32)},
-            dtypes={"keys": mx.float32},
+            rows={"keys": ShapeDtype((1, 32), dtype=mx.float32)},
             window=None,
             encoding_policy=EncodingPolicy(q8),
         )
@@ -1328,14 +1373,14 @@ class TestCache(unittest.TestCase):
         # A layer that reads its keys and values itself keeps them as written.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         for policy in (EncodingPolicy(q8), EncodingPolicy(q8, from_length=5000)):
-            allocator = DenseAllocator(encoding_policy=policy)
+            token_storage = functools.partial(DenseTokenStorage, encoding_policy=policy)
             with self.subTest(policy=policy), self.assertRaises(ValueError):
                 KVCache(
                     num_heads=1,
                     key_dim=32,
                     dtype=mx.float32,
                     read_by_model=True,
-                    allocator=allocator,
+                    token_storage=token_storage,
                 )
 
         layer = KVCache(
@@ -1343,11 +1388,12 @@ class TestCache(unittest.TestCase):
             key_dim=32,
             dtype=mx.float32,
             read_by_model=True,
-            allocator=DenseAllocator(),
+            token_storage=DenseTokenStorage,
         )
         self.assertEqual(layer.storages[0].encoding, IdentityEncoding())
 
-    def test_allocator_arguments_are_checked(self):
+    def test_storage_arguments_are_checked(self):
+        rows = {"keys": ShapeDtype((1, 4), dtype=mx.float32)}
         refused = (
             {"max_rollback": -1},
             {"num_sinks": -1},
@@ -1355,29 +1401,28 @@ class TestCache(unittest.TestCase):
         )
         for arguments in refused:
             with self.subTest(**arguments), self.assertRaises(ValueError):
-                DenseAllocator(**arguments)
+                DenseTokenStorage(rows=rows, window=None, **arguments)
         for arguments in ({"block_size": 0}, {"block_size": 4, "max_kv_size": 8}):
             with self.subTest(**arguments), self.assertRaises(ValueError):
-                PagedAllocator(**arguments)
+                PagedTokenStorage(rows=rows, window=None, **arguments)
         with self.assertRaises(ValueError):
             EncodingPolicy(QuantizedEncoding(), from_length=-1)
-        with self.assertRaises(dataclasses.FrozenInstanceError):
-            DenseAllocator().max_rollback = 2
 
         # A cap leaves smaller windows alone.
+        token_storage = functools.partial(DenseTokenStorage, max_kv_size=8)
         layer = KVCache(
             num_heads=1,
             key_dim=4,
             dtype=mx.float32,
             window=3,
-            allocator=DenseAllocator(max_kv_size=8),
+            token_storage=token_storage,
         )
         (storage,) = layer.storages
         self.assertEqual((storage.window, storage.num_sinks), (3, 0))
 
     def test_storage_grows_and_shrinks(self):
         layer = KVCache(
-            num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
         )
         cache = ModelCache([layer])
         for _ in range(8):
@@ -1401,7 +1446,9 @@ class TestCache(unittest.TestCase):
         sequences = Sequences(
             self,
             model,
-            lambda: model.layer_caches(dtype=mx.float32, allocator=DenseAllocator()),
+            lambda: model.layer_caches(
+                dtype=mx.float32, token_storage=DenseTokenStorage
+            ),
             chunk=256,
         )
         for n in (1000, 5, 7):
@@ -1419,7 +1466,7 @@ class TestCache(unittest.TestCase):
             self,
             self.llama,
             lambda: self.llama.layer_caches(
-                dtype=mx.float32, allocator=DenseAllocator()
+                dtype=mx.float32, token_storage=DenseTokenStorage
             ),
             chunk=128,
         )
@@ -1457,12 +1504,13 @@ class TestCache(unittest.TestCase):
 
     def test_paged_rollback(self):
         model = self.llama
+        dense_storage = functools.partial(DenseTokenStorage, max_rollback=3)
         sequences = Sequences(
             self,
             model,
             lambda: llama_layers(model, max_rollback=3, block_size=BLOCK_SIZE),
             make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, allocator=DenseAllocator(max_rollback=3)
+                dtype=mx.float32, token_storage=dense_storage
             ),
         )
         for n in (6, 2, 4):
@@ -1495,7 +1543,7 @@ class TestCache(unittest.TestCase):
             model,
             lambda: llama_layers(model, block_size=BLOCK_SIZE),
             make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, allocator=DenseAllocator()
+                dtype=mx.float32, token_storage=DenseTokenStorage
             ),
         )
         for n in (9, 4):
@@ -1506,7 +1554,9 @@ class TestCache(unittest.TestCase):
         alone = Sequences(
             self,
             model,
-            lambda: model.layer_caches(dtype=mx.float32, allocator=DenseAllocator()),
+            lambda: model.layer_caches(
+                dtype=mx.float32, token_storage=DenseTokenStorage
+            ),
         )
         alone.cache.copy_sequence_from(batch.cache, sequence=1)
         alone.history.append(batch.history[1])
@@ -1517,7 +1567,7 @@ class TestCache(unittest.TestCase):
             num_heads=1,
             key_dim=4,
             dtype=mx.float32,
-            allocator=allocator_for(block_size=16),
+            token_storage=token_storage_for(block_size=16),
         )
         cache = ModelCache([layer])
         for _ in range(8):
@@ -1539,7 +1589,7 @@ class TestCache(unittest.TestCase):
             model,
             lambda: llama_layers(model, block_size=BLOCK_SIZE, encoding=encoding),
             make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, allocator=DenseAllocator()
+                dtype=mx.float32, token_storage=DenseTokenStorage
             ),
             atol=0.05,
         )
@@ -1620,7 +1670,7 @@ class TestCache(unittest.TestCase):
 
     def test_one_cache_in_two_entries_is_refused(self):
         layer = KVCache(
-            num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
         )
         with self.assertRaises(ValueError):
             ModelCache([layer, layer])
@@ -1630,20 +1680,20 @@ class TestCache(unittest.TestCase):
     def test_arguments_are_checked(self):
         sizes = {"num_heads": 1, "key_dim": 4, "dtype": mx.float32}
         with self.assertRaises(ValueError):
-            KVCache(**sizes, window=0, allocator=DenseAllocator())
+            KVCache(**sizes, window=0, token_storage=DenseTokenStorage)
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=3)
         with self.assertRaises(ValueError):
             # More rollback room than the window keeps.
-            KVCache(**sizes, window=2, allocator=DenseAllocator(max_rollback=3))
-        with self.assertRaises(ValueError):
-            DenseAllocator(max_rollback=-1)
-        with self.assertRaises(ValueError):
-            PagedAllocator(block_size=0)
+            KVCache(**sizes, window=2, token_storage=token_storage)
 
     def test_lengths_are_read_only(self):
         cache = ModelCache(
             [
                 KVCache(
-                    num_heads=1, key_dim=4, dtype=mx.float32, allocator=DenseAllocator()
+                    num_heads=1,
+                    key_dim=4,
+                    dtype=mx.float32,
+                    token_storage=DenseTokenStorage,
                 )
             ]
         )

@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models import cache as legacy_cache
@@ -103,11 +103,11 @@ class Model(BaseModel):
         return caches
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
         """The MLP and MoE blocks have no cache, so they get no entry."""
         return [
-            layer.layer_cache(dtype=dtype, allocator=allocator)
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
             for layer in self.layers
             if layer.block_type == "M" or layer.block_type == "*"
         ]

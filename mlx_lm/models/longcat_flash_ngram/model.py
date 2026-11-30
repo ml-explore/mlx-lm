@@ -5,7 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -82,14 +82,15 @@ class Model(BaseModel):
         ]
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
         """The n-gram embedding's cache comes before the layers'."""
         ngram_tokens = self.model.ngram_embeddings.layer_cache(
-            dtype=dtype, allocator=allocator
+            dtype=dtype, token_storage=token_storage
         )
 
         attention_caches = [
-            layer.layer_cache(dtype=dtype, allocator=allocator) for layer in self.layers
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
+            for layer in self.layers
         ]
         return [ngram_tokens] + attention_caches

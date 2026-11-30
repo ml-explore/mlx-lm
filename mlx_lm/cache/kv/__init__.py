@@ -19,6 +19,7 @@ from mlx_lm.cache.kv.storage import (
     PagedTokenStorage,
     StoredTokens,
     TokenStorage,
+    TokenStorageFactory,
     TransientTokenStorage,
 )
 
@@ -29,6 +30,7 @@ __all__ = [
     "EncodingPolicy",
     "StoredTokens",
     "TokenStorage",
+    "TokenStorageFactory",
     "DenseTokenStorage",
     "PagedTokenStorage",
     "TransientTokenStorage",

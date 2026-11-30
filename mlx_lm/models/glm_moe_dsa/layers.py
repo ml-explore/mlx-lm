@@ -2,7 +2,13 @@
 
 import mlx.core as mx
 
-from mlx_lm.cache import Allocator, KeyCache, KeyCacheHandle, KVCache, KVCacheHandle
+from mlx_lm.cache import (
+    KeyCache,
+    KeyCacheHandle,
+    KVCache,
+    KVCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import (
     blocked_topk,
     min_context,
@@ -167,11 +173,11 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
         return h + r, topk_indices
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> tuple[KVCache, KeyCache] | tuple[KVCache]:
         """A shared layer runs no indexer: it keeps only the latent and rope
         keys."""
         attention = self.self_attn
         if attention.indexer is not None:
-            return super().layer_cache(dtype=dtype, allocator=allocator)
-        return (attention.latent_cache(dtype=dtype, allocator=allocator),)
+            return super().layer_cache(dtype=dtype, token_storage=token_storage)
+        return (attention.latent_cache(dtype=dtype, token_storage=token_storage),)

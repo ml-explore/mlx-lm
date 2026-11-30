@@ -7,12 +7,12 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
-    Allocator,
     KeyCache,
     KeyCacheHandle,
     KVCache,
     KVCacheHandle,
     Mask,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI, ZeroCenteredRMSNorm
@@ -307,7 +307,7 @@ class DecoderLayer(nn.Module):
         return r
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> tuple[KVCache] | tuple[KVCache, KeyCache]:
         """The attention's keys and values, then a sparse layer's index keys."""
         attention = self.self_attn
@@ -315,20 +315,22 @@ class DecoderLayer(nn.Module):
             num_heads=attention.num_key_value_heads,
             key_dim=attention.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
         if not attention.is_sparse_attn:
             return (keys_and_values,)
-        if allocator.max_kv_size is not None:
-            raise ValueError(
-                "MiniMax-M3's sparse attention reads key columns as positions; "
-                "it can't keep a max_kv_size cap."
-            )
 
         index_keys = KeyCache(
             num_heads=1,
             key_dim=attention.index_head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
+        # Keys without a window get one only from a max_kv_size cap.
+        (storage,) = index_keys.storages
+        if storage.window is not None:
+            raise ValueError(
+                "MiniMax-M3's sparse attention reads key columns as positions; "
+                "it can't keep a max_kv_size cap."
+            )
         return keys_and_values, index_keys

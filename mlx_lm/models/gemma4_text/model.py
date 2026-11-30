@@ -6,7 +6,7 @@ from typing import Optional, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, LayerEntry, ModelCacheHandle
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
@@ -244,11 +244,11 @@ def layer_caches(
     layers: Sequence[DecoderLayer],
     *,
     dtype: mx.Dtype,
-    allocator: Allocator,
+    token_storage: TokenStorageFactory,
 ) -> list[LayerEntry]:
     """Only the layers before the KV-shared ones keep keys and values."""
     return [
-        layer.layer_cache(dtype=dtype, allocator=allocator)
+        layer.layer_cache(dtype=dtype, token_storage=token_storage)
         for layer in layers
         if layer.self_attn.has_kv
     ]
@@ -305,9 +305,9 @@ class Model(BaseModel):
         return make_cache(self.args)
 
     def layer_caches(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> list[LayerEntry]:
-        return layer_caches(self.layers, dtype=dtype, allocator=allocator)
+        return layer_caches(self.layers, dtype=dtype, token_storage=token_storage)
 
     @property
     def head_dim(self):
