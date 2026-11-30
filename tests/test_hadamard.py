@@ -109,6 +109,46 @@ class TestHadamard(unittest.TestCase):
         mx.eval(expected)
         self.assertTrue(mx.allclose(out, expected, atol=1e-5).item())
 
+    def test_apply_nested_architecture(self):
+        from mlx_lm.models import qwen3_5
+        from mlx_lm.models.hadamard import HadamardLinear, apply_hadamard
+
+        config = {
+            "model_type": "qwen3_5",
+            "hidden_size": 512,
+            "num_hidden_layers": 4,
+            "intermediate_size": 512,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "vocab_size": 256,
+            "linear_num_value_heads": 4,
+            "linear_num_key_heads": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "full_attention_interval": 2,
+            "rms_norm_eps": 1e-6,
+            "head_dim": 64,
+            "rope_theta": 1000.0,
+            "partial_rotary_factor": 0.25,
+            "max_position_embeddings": 1000,
+        }
+        targets = (
+            "model.language_model.layers.0.mlp.gate_proj",
+            "model.language_model.layers.0.mlp.up_proj",
+        )
+        config["macaq"] = {
+            "format": FORMAT,
+            "format_version": 1,
+            "modules": {path: {"block": 32} for path in targets},
+        }
+        model = apply_hadamard(
+            qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config)), config
+        )
+        named = dict(model.named_modules())
+        for path in targets:
+            self.assertIsInstance(named[path], HadamardLinear)
+
 
 if __name__ == "__main__":
     unittest.main()
