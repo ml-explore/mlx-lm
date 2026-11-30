@@ -247,4 +247,4 @@ class Lfm2DecoderLayer(nn.Module):
                 allocator=allocator,
             )
         conv_window = (self.conv.L_cache - 1, self.conv.args.hidden_size)
-        return StateCache((conv_window,), (dtype,), allocator=allocator)
+        return StateCache((conv_window,), dtypes=(dtype,), allocator=allocator)

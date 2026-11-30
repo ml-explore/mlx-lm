@@ -286,6 +286,6 @@ class Rwkv7Layer(nn.Module):
         wkv_state = (self.attn.num_heads, self.attn.head_dim, self.attn.head_dim)
         return StateCache(
             (last_input, wkv_state, last_input),
-            (dtype, dtype, dtype),
+            dtypes=(dtype, dtype, dtype),
             allocator=allocator,
         )

@@ -127,7 +127,9 @@ class ResidualBlock(nn.Module):
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.intermediate_size)
         ssm_state = (self.mixer.intermediate_size, self.mixer.ssm_state_size)
-        return StateCache((conv_window, ssm_state), (dtype, dtype), allocator=allocator)
+        return StateCache(
+            (conv_window, ssm_state), dtypes=(dtype, dtype), allocator=allocator
+        )
 
 
 class Mamba(nn.Module):

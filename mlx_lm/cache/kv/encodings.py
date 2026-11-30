@@ -2,29 +2,28 @@
 
 import abc
 import dataclasses
-from typing import Generic, TypeVar
 
 import mlx.core as mx
 
 __all__ = ["Encoded", "Encoding", "IdentityEncoding", "QuantizedEncoding"]
 
-Encoded = TypeVar("Encoded", mx.array, tuple[mx.array, ...])
+# Rows as stored: an array, or a tuple of arrays with the tokens on the same axis.
+Encoded = mx.array | tuple[mx.array, ...]
 
 
-class Encoding(abc.ABC, Generic[Encoded]):
+class Encoding(abc.ABC):
     """How rows are stored: encoded from what a layer writes, and decoded back."""
 
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
-        """``array`` [sequences, heads, tokens, width] as stored: an array, or a
-        tuple of arrays with the tokens on the same axis."""
+        """``array`` [sequences, heads, tokens, width] as stored."""
 
     @abc.abstractmethod
     def decode(self, encoded: Encoded) -> mx.array: ...
 
 
 @dataclasses.dataclass(frozen=True)
-class IdentityEncoding(Encoding[mx.array]):
+class IdentityEncoding(Encoding):
     """Rows as written, in the layer's dtype."""
 
     def encode(self, array: mx.array) -> mx.array:
@@ -35,7 +34,7 @@ class IdentityEncoding(Encoding[mx.array]):
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class QuantizedEncoding(Encoding[tuple[mx.array, ...]]):
+class QuantizedEncoding(Encoding):
     """``mx.quantize`` in groups along the head dimension: packed values, scales
     and biases."""
 

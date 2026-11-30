@@ -1,56 +1,18 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Sequence
 
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_map
 
-from mlx_lm.cache import io
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage
 
 __all__ = ["LayerEntry", "HandleEntry", "ModelCacheHandle", "ModelCache"]
 
 LayerEntry = LayerCache | tuple[LayerCache, ...]
 HandleEntry = LayerCacheHandle | tuple[LayerCacheHandle, ...]
-
-
-class ModelCacheHandle(Sequence):
-    """A model cache during one forward: a handle per layer entry, read-only."""
-
-    def __init__(
-        self,
-        handles: Iterable[HandleEntry],
-        *,
-        starts: tuple[int, ...],
-        num_tokens: int,
-    ):
-        self._handles = tuple(handles)
-        self._starts = starts
-        self._num_tokens = num_tokens
-
-    def __getitem__(self, index: int | slice) -> HandleEntry | tuple[HandleEntry, ...]:
-        return self._handles[index]
-
-    def __len__(self) -> int:
-        return len(self._handles)
-
-    @property
-    def starts(self) -> tuple[int, ...]:
-        """Each sequence's length before the forward."""
-        return self._starts
-
-    @property
-    def num_tokens(self) -> int:
-        return self._num_tokens
-
-    @property
-    def offset(self) -> mx.array:
-        return mx.array(self._starts)
-
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        """Evaluating any of the forward's caches evaluates ``array`` too."""
-        for _, handle in tree_flatten(self._handles):
-            handle.depends_on(array)
+# A model cache during one forward: a handle per layer entry.
+ModelCacheHandle = tuple[HandleEntry, ...]
 
 
 class ModelCache:
@@ -109,9 +71,11 @@ class ModelCache:
             for storage, source_storage in zip(
                 self._storages, source._storages, strict=True
             ):
-                storage.copy_sequences(
-                    source=source_storage, sequences=sequences, lengths=lengths
-                )
+                for target, sequence, length in zip(
+                    targets, sequences, lengths, strict=True
+                ):
+                    contents = source_storage.read_sequence(sequence, length=length)
+                    storage.write_sequence(target, contents=contents, length=length)
         except Exception:
             self.free_sequences(tuple(targets))
             raise
@@ -146,36 +110,13 @@ class ModelCache:
         sequence = self.allocate_sequence()
         try:
             for storage, part in zip(self._storages, contents, strict=True):
-                storage.write_sequence(sequence, part, length=length)
+                storage.write_sequence(sequence, contents=part, length=length)
         except Exception:
             self.free_sequences((sequence,))
             raise
 
         self._lengths = (*self._lengths[:sequence], length)
         self._longest = (*self._longest[:sequence], length)
-        return sequence
-
-    def save_sequence(
-        self,
-        file_name: str,
-        *,
-        sequence: int,
-        metadata: Mapping[str, str] | None = None,
-    ) -> None:
-        """Save what each storage keeps of ``sequence``, as stored."""
-        io.save(
-            file_name,
-            self.read_sequence(sequence),
-            length=self._lengths[sequence],
-            metadata=metadata,
-        )
-
-    def load_sequence(self, file_name: str) -> int:
-        """Add the sequence saved in ``file_name``; returns its index."""
-        saved = io.load(file_name)
-        sequence = self.add_sequence(saved.contents, length=saved.length)
-        # Loading is lazy: read the file before it can change.
-        mx.eval(self.state)
         return sequence
 
     def allocate_tokens(self, *, num_tokens: int) -> ModelCacheHandle:
@@ -197,7 +138,7 @@ class ModelCache:
             max(most, length)
             for most, length in zip(self._longest, self._lengths, strict=True)
         )
-        return ModelCacheHandle(handles, starts=starts, num_tokens=num_tokens)
+        return handles
 
     def rollback(self, num_tokens: Sequence[int]) -> None:
         """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every

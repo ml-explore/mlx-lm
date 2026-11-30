@@ -280,7 +280,7 @@ class LinearAttention(nn.Module):
 
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         recurrent_state = (self.num_key_value_heads, self.head_dim, self.head_dim)
-        return StateCache((recurrent_state,), (dtype,), allocator=allocator)
+        return StateCache((recurrent_state,), dtypes=(dtype,), allocator=allocator)
 
     def _get_slopes(self) -> mx.array:
         n = self.num_attention_heads

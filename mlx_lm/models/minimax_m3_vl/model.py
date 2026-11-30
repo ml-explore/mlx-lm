@@ -39,7 +39,7 @@ class TextModel(PipelineMixin, nn.Module):
     ) -> mx.array:
         h = self.embed_tokens(inputs)
 
-        mask = create_attention_mask(h, cache[0][0] if cache[0] else None)
+        mask = create_attention_mask(h, cache[0][0])
 
         h = self.pipeline_receive(h)
 
@@ -47,10 +47,7 @@ class TextModel(PipelineMixin, nn.Module):
             h = layer(h, mask=mask, cache=c)
 
         # The send is tied to the last layer's first cache.
-        send_cache = None
-        if cache[-1] is not None:
-            send_cache = cache[-1][0]
-        h = self.pipeline_send(h, cache=send_cache)
+        h = self.pipeline_send(h, cache=cache[-1][0])
 
         return self.norm(h)
 

@@ -32,11 +32,9 @@ class LanguageModel(nn.Module):
     def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.word_embeddings(inputs)
 
-        offset = 0
         attn_mask = create_attention_mask(h, cache[self.attn_idx])
         gla_mask = create_ssm_mask(h, cache[self.gla_idx])
-        if cache[self.attn_idx] is not None:
-            offset = cache[self.attn_idx].offset
+        offset = cache[self.attn_idx].offset
 
         for layer, c in zip(self.layers, cache):
             mask = attn_mask if layer.is_global else gla_mask

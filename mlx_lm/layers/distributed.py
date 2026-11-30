@@ -62,16 +62,13 @@ class PipelineMixin:
             return mx.distributed.recv_like(hidden, self.pipeline_rank + 1)
         return hidden
 
-    def pipeline_send(
-        self, hidden: mx.array, *, cache: LayerCacheHandle | None
-    ) -> mx.array:
+    def pipeline_send(self, hidden: mx.array, *, cache: LayerCacheHandle) -> mx.array:
         """Send the hidden states to the rank that runs the next layers, and
         return the hidden states of the last layers on every rank. The send is
         tied to ``cache``, so a prefill that evaluates only the cache sends."""
         if self.pipeline_rank > 0:
             hidden = mx.distributed.send(hidden, self.pipeline_rank - 1)
-            if cache is not None:
-                cache.depends_on(hidden)
+            cache.depends_on(hidden)
 
         if self.pipeline_size > 1:
             hidden = mx.distributed.all_gather(hidden)[: hidden.shape[0]]

@@ -191,7 +191,7 @@ class KimiDeltaAttention(nn.Module):
         recurrent_state = (self.num_heads, self.head_dim, self.head_dim)
         return StateCache(
             (conv_window, conv_window, conv_window, recurrent_state),
-            (dtype, dtype, dtype, mx.float32),
+            dtypes=(dtype, dtype, dtype, mx.float32),
             allocator=allocator,
         )
 

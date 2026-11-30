@@ -200,7 +200,9 @@ class KimiK3DeltaAttention(nn.Module):
         conv_window = (self.conv_kernel - 1, 3 * self.projection_dim)
         recurrent_state = (self.num_heads, self.head_dim, self.head_dim)
         return StateCache(
-            (conv_window, recurrent_state), (dtype, mx.float32), allocator=allocator
+            (conv_window, recurrent_state),
+            dtypes=(dtype, mx.float32),
+            allocator=allocator,
         )
 
     def _decode_core(self, x, conv_state, ssm_state):

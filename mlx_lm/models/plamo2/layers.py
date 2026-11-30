@@ -141,7 +141,7 @@ class Mamba(nn.Module):
         conv_window = (self.conv_kernel_size - 1, self.intermediate_size)
         ssm_state = (self.num_heads, self.hidden_size_per_head, self.d_state)
         return StateCache(
-            (conv_window, ssm_state), (dtype, mx.float32), allocator=allocator
+            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
         )
 
     def _conv(

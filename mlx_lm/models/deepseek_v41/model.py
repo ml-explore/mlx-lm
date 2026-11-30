@@ -157,7 +157,7 @@ class TextModel(PipelineMixin, nn.Module):
         self.args = args
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[CompressedCache]] = None
+        self, inputs: mx.array, *, cache: Optional[list[CompressedCache]] = None
     ) -> mx.array:
         h = self.embed_tokens(inputs)
         batch, length, _ = h.shape
@@ -289,7 +289,7 @@ class Model(BaseModel):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[CompressedCache]] = None
+        self, inputs: mx.array, *, cache: Optional[list[CompressedCache]] = None
     ) -> mx.array:
         return self.lm_head(self.model(inputs, cache=cache))
 

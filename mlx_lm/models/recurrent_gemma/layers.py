@@ -204,7 +204,7 @@ class RecurrentBlock(nn.Module):
     def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
         conv_window = (self.conv1d_temporal_width - 1, self.lru_width)
         return StateCache(
-            (conv_window, (self.lru_width,)), (dtype, dtype), allocator=allocator
+            (conv_window, (self.lru_width,)), dtypes=(dtype, dtype), allocator=allocator
         )
 
 
@@ -404,9 +404,7 @@ class Griffin(nn.Module):
             x, cache[self.swa_idx], window_size=self.window_size
         )
 
-        offset = 0
-        if cache[self.swa_idx] is not None:
-            offset = cache[self.swa_idx].offset
+        offset = cache[self.swa_idx].offset
 
         for i, block in enumerate(self.layers):
             x = block(x, mask=mask, cache=cache[i], offset=offset)

@@ -101,8 +101,7 @@ class KimiK3TextModel(nn.Module):
                 h = packed[-1]
             else:
                 h = mx.distributed.send(h.astype(boundary_dtype), dst)
-            if cache[-1] is not None:
-                cache[-1].depends_on(h)
+            cache[-1].depends_on(h)
         elif blocks is not None:
             if self.training or self._output_res_w_eff is None:
                 self._output_res_w_eff = self.output_attn_res_norm.weight.astype(

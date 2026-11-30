@@ -610,7 +610,7 @@ class DecoderLayer(nn.Module):
                 shapes.append((ple.short_conv_state_len, ple.hc * ple.d))
                 shapes.append((ple.ple_embedding.ngram_size - 1,))
                 dtypes += [dtype, mx.int64]
-            return StateCache(shapes, dtypes, allocator=allocator)
+            return StateCache(shapes, dtypes=dtypes, allocator=allocator)
 
         if allocator.max_kv_size is not None:
             raise ValueError(

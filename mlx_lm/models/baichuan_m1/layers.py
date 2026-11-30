@@ -170,7 +170,9 @@ class DecoderLayer(nn.Module):
         """The last key and value for the convolution, then keys and values."""
         last_token = (self.self_attn.num_kv_heads, 1, self.self_attn.head_dim)
         return (
-            StateCache((last_token, last_token), (dtype, dtype), allocator=allocator),
+            StateCache(
+                (last_token, last_token), dtypes=(dtype, dtype), allocator=allocator
+            ),
             KVCache(
                 num_heads=self.self_attn.num_kv_heads,
                 key_dim=self.self_attn.head_dim,
