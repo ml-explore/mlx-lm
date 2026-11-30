@@ -385,10 +385,15 @@ class DenseTokenStorage(TokenStorage):
             self._ring_size = self._window + max_rollback
 
     def allocate_sequences(self, num_sequences: int) -> None:
-        self._resize(
-            num_sequences=self._num_sequences + num_sequences,
-            num_slots=self._num_slots,
-        )
+        # Appending zeros writes the buffer once; a resize writes it twice.
+        def added(stored: mx.array) -> mx.array:
+            zeros = mx.zeros((num_sequences, *stored.shape[1:]), stored.dtype)
+            # Concatenating onto no sequences would copy the zeros once more.
+            if stored.shape[0] == 0:
+                return zeros
+            return mx.concatenate([stored, zeros])
+
+        self._rows = _map_rows(added, self._rows)
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         indices = mx.array(sequences, dtype=mx.int32)
@@ -502,10 +507,12 @@ class DenseTokenStorage(TokenStorage):
             self._resize(num_sequences=self._num_sequences, num_slots=target)
 
         def write(stored: mx.array, new: mx.array) -> mx.array:
-            entry = stored[sequence : sequence + 1]
-            stored[sequence : sequence + 1] = self._write_into(
-                entry, starts=(start,), new=new
-            )
+            # Straight into the buffer: rows made from a view of it would copy
+            # all of it.
+            for slot, first, stop in self._runs(start=start, num_tokens=num_tokens):
+                # A run of every row needs no slice.
+                run = new if stop - first == num_tokens else new[:, :, first:stop]
+                stored[sequence : sequence + 1, :, slot : slot + stop - first] = run
             return stored
 
         self._rows = _map_row_pairs(write, self._rows, rows)
