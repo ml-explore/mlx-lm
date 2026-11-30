@@ -302,19 +302,20 @@ class TestInkling2(unittest.TestCase):
         self.assertTrue(mx.allclose(loaded(tokens), full, rtol=1e-4, atol=1e-4))
 
     def test_lora_backward(self):
-        model = create_model()
-        quantize_experts(model)
-        model.train()
-        model.freeze()
-        model.model.language_model.layers[0].self_attn.unfreeze()
+        for config in (CONFIG, LOOP_CONFIG):
+            model = create_model(config=config)
+            quantize_experts(model)
+            model.train()
+            model.freeze()
+            model.model.language_model.layers[0].self_attn.unfreeze()
 
-        def loss_fn(model, tokens):
-            return model(tokens).astype(mx.float32).mean()
+            def loss_fn(model, tokens):
+                return model(tokens).astype(mx.float32).mean()
 
-        tokens = mx.array([[5, 6, 7, 8, 9, 10]])
-        loss, grads = nn.value_and_grad(model, loss_fn)(model, tokens)
-        mx.eval(loss, grads)
-        self.assertTrue(mx.isfinite(loss).item())
+            tokens = mx.array([[5, 6, 7, 8, 9, 10]])
+            loss, grads = nn.value_and_grad(model, loss_fn)(model, tokens)
+            mx.eval(loss, grads)
+            self.assertTrue(mx.isfinite(loss).item())
 
     def test_embed_inputs(self):
         model = create_model(vision=True)

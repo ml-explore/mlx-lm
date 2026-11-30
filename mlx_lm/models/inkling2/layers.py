@@ -546,16 +546,22 @@ class BlockAttentionResidual(nn.Module):
     ) -> mx.array:
         dims = partial_block_states.shape[-1]
         return _depth_attention(
-            block_states, partial_block_states, self.query.reshape(-1, dims)
+            block_states,
+            partial_block_states,
+            self.query.reshape(-1, dims),
+            use_kernel=not self.training,
         )
 
 
 def _depth_attention(
-    block_states: mx.array, partial_block_states: mx.array, query: mx.array
+    block_states: mx.array,
+    partial_block_states: mx.array,
+    query: mx.array,
+    use_kernel: bool,
 ) -> mx.array:
     query = query.astype(mx.float32)
     scale = partial_block_states.shape[-1] ** -0.5
-    if _use_kernels():
+    if use_kernel and _use_kernels():
         return depth_attention(block_states, partial_block_states, query, scale=scale)
     stacked_states = mx.concatenate([block_states, partial_block_states[None]])
     stacked_states = mx.moveaxis(stacked_states, 0, -2)
@@ -570,12 +576,14 @@ class MessageGate(nn.Module):
         self.forget_gate_proj = nn.Linear(rank, dims, bias=False)
         self.message_gate_proj = nn.Linear(rank, dims, bias=False)
 
-    def __call__(self, hidden_states: mx.array, message: mx.array) -> mx.array:
+    def __call__(
+        self, hidden_states: mx.array, message: mx.array, dtype: mx.Dtype
+    ) -> mx.array:
         states = mx.concatenate(
             [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
             axis=-1,
         )
-        states = self.down_proj(states.astype(self.down_proj.weight.dtype))
+        states = self.down_proj(states.astype(dtype))
         states = states.astype(mx.float32)
         forget_gate = mx.tanh(self.forget_gate_proj(states))
         message_gate = mx.tanh(self.message_gate_proj(states))
@@ -589,7 +597,9 @@ class MessageInput(nn.Module):
         self.query = mx.zeros((num_looped_layers, 4, dims), mx.float32)
 
     def __call__(self, bank: tuple, loop_layer_idx: int) -> mx.array:
-        return _depth_attention(*bank, self.query[loop_layer_idx])
+        return _depth_attention(
+            *bank, self.query[loop_layer_idx], use_kernel=not self.training
+        )
 
 
 class DecoderLayer(nn.Module):
@@ -613,12 +623,12 @@ class DecoderLayer(nn.Module):
             self.v_message_gate = MessageGate(dims, rank)
             self.mlp_message_gate = MessageGate(dims, rank)
 
-    def _mix_messages(self, states: tuple, messages: mx.array) -> tuple:
+    def _mix_messages(self, states: tuple, messages: mx.array, dtype) -> tuple:
         q_states, k_states, v_states = states
         return (
-            self.q_message_gate(q_states, messages[..., 0, :]),
-            self.k_message_gate(k_states, messages[..., 1, :]),
-            self.v_message_gate(v_states, messages[..., 2, :]),
+            self.q_message_gate(q_states, messages[..., 0, :], dtype),
+            self.k_message_gate(k_states, messages[..., 1, :], dtype),
+            self.v_message_gate(v_states, messages[..., 2, :], dtype),
         )
 
     def __call__(
@@ -659,7 +669,9 @@ class DecoderLayer(nn.Module):
         normed_states = unweighted_rms_norm(hidden_states)
         hidden_states = self.mlp_input(block_states, normed_states)[..., 0, :]
         if messages is not None:
-            hidden_states = self.mlp_message_gate(hidden_states, messages[..., 3, :])
+            hidden_states = self.mlp_message_gate(
+                hidden_states, messages[..., 3, :], dtype
+            )
         hidden_states = self.mlp(
             self.post_attention_layernorm(hidden_states).astype(dtype)
         )
@@ -691,7 +703,7 @@ class SlidingDecoderLayer(DecoderLayer):
         if messages is None:
             states = (self.input_layernorm(hidden_states).astype(dtype),) * 3
         else:
-            states = self._mix_messages((hidden_states,) * 3, messages)
+            states = self._mix_messages((hidden_states,) * 3, messages, dtype)
             states = [self.input_layernorm(s).astype(dtype) for s in states]
         return self.self_attn(
             *states,
@@ -722,7 +734,7 @@ class FullDecoderLayer(DecoderLayer):
             )
         if messages is not None:
             query_states, key_states, value_states = self._mix_messages(
-                (query_states, key_states, value_states), messages
+                (query_states, key_states, value_states), messages, dtype
             )
         return self.self_attn(
             self.q_input_layernorm(query_states).astype(dtype),
