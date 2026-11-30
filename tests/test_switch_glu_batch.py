@@ -8,7 +8,8 @@ import mlx.nn as nn
 
 from mlx_lm.kernels import switch_glu_batch
 from mlx_lm.kernels.switch_glu_batch import supported_load, switch_glu_by_expert
-from mlx_lm.models.switch_layers import SwiGLU, SwitchGLU
+from mlx_lm.layers.common import SwiGLU
+from mlx_lm.layers.moe import SwitchGLU
 
 
 class GeGLU(nn.Module):
@@ -75,7 +76,7 @@ class TestSwitchGLUBatch(unittest.TestCase):
         loss = lambda x: glu(x, idx).astype(mx.float32).sum()
         self.assertIsNotNone(switch_glu_by_expert(glu, x, idx))
         g_fast = mx.grad(loss)(x)
-        with patch("mlx_lm.models.switch_layers.switch_glu_by_expert") as generic:
+        with patch("mlx_lm.layers.moe.switch_glu_by_expert") as generic:
             generic.return_value = None
             g_ref = mx.grad(loss)(x)
         self.assertLess(

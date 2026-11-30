@@ -18,6 +18,11 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
+__all__ = [
+    "supported_load",
+    "switch_glu_by_expert",
+]
+
 HEADER = """
 // GLU activation on the gate (ACT 0 = SiLU as mlx-lm swiglu, 1 = tanh-GELU as nn.gelu_approx, Gemma-4 geglu)
 template <int A> inline float glu_act(float g) {
