@@ -53,10 +53,7 @@ def _rows_layout(part: StoredTokens) -> dict[str, Any]:
     return {
         "ranges": [list(span) for span in part.ranges],
         "encoding": [type(encoding).__name__, dataclasses.asdict(encoding)],
-        "leaves": {
-            name: len(encoded) if isinstance(encoded, tuple) else None
-            for name, encoded in first.items()
-        },
+        "leaves": {name: len(encoded) for name, encoded in first.items()},
     }
 
 
@@ -79,8 +76,7 @@ def save_sequence(
             storages.append(_rows_layout(part))
             for range_index, rows in enumerate(part.rows):
                 for name, encoded in rows.items():
-                    leaves = encoded if isinstance(encoded, tuple) else (encoded,)
-                    for leaf, array in enumerate(leaves):
+                    for leaf, array in enumerate(encoded):
                         arrays[f"{index}.{range_index}.{name}.{leaf}"] = array
         elif isinstance(part, tuple) and all(
             isinstance(array, mx.array) for array in part
@@ -118,12 +114,9 @@ def _rows(
         range_rows = {}
         for name, count in storage["leaves"].items():
             prefix = f"{index}.{range_index}.{name}"
-            if count is None:
-                range_rows[name] = arrays[f"{prefix}.0"]
-            else:
-                range_rows[name] = tuple(
-                    arrays[f"{prefix}.{leaf}"] for leaf in range(count)
-                )
+            range_rows[name] = tuple(
+                arrays[f"{prefix}.{leaf}"] for leaf in range(count)
+            )
         rows.append(range_rows)
 
     return StoredTokens(

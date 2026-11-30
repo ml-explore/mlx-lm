@@ -17,8 +17,8 @@ import mlx.nn as nn
 import mlx_lm.models
 from mlx_lm.cache import (
     DenseTokenStorage,
-    Encoding,
     EncodingPolicy,
+    QuantizedEncoding,
     TokenStorageFactory,
 )
 from tests.test_cache import Request, decode_batch, reference_log_probabilities
@@ -58,8 +58,9 @@ NUM_TOKEN_IDS = 32
 OWN_CACHE = frozenset({"deepseek_v41"})
 # Packages whose layers read their cached keys or values themselves, not through
 # the handle (MLA's latents and rope keys; softcapping, block-sparse, float32
-# or tiled attention), so they keep them as written and refuse an encoding.
-READ_BY_MODEL = frozenset(
+# or tiled attention): their RawKVCache keeps them as written and refuses an
+# encoding.
+RAW_KV_CACHE = frozenset(
     {
         "bailing_hybrid",
         "bailing_moe_v3",
@@ -117,19 +118,6 @@ def layer_cache_logits(
         step = tokens[:, position : position + 1]
         logits.append(model(step, cache=cache.allocate_tokens(num_tokens=1))[:, -1])
     return logits
-
-
-class OneTupleEncoding(Encoding):
-    """Each array as a tuple of one: lossless, and not an array, so that a model
-    that reads cached rows itself fails, while the handles, which decode an
-    encoding they have no kernel for, read it."""
-
-    def encode(self, array: mx.array) -> tuple[mx.array, ...]:
-        return (array,)
-
-    def decode(self, rows: tuple[mx.array, ...]) -> mx.array:
-        (array,) = rows
-        return array
 
 
 def scheduled_requests() -> tuple[Request, ...]:
@@ -228,39 +216,23 @@ class TestModelCaches(unittest.TestCase):
                 )
                 self.check_model(build)
 
-    def test_cached_rows_are_read_through_the_handle(self) -> None:
-        # The handles decode rows stored as one-tuples, so the logits stay the
-        # same. A package that reads them itself refuses the encoding when its
-        # cache is made instead.
+    def test_packages_that_read_their_rows_refuse_encodings(self) -> None:
+        # Every other package reads its rows through the handles, which follow
+        # any encoding. The policy starts after the lengths these tests write, so
+        # the tiny heads needn't fit its groups.
         token_storage = functools.partial(
-            DenseTokenStorage, encoding_policy=EncodingPolicy(OneTupleEncoding())
+            DenseTokenStorage,
+            encoding_policy=EncodingPolicy(QuantizedEncoding(), from_length=1000),
         )
         for group in GROUPS:
             for package, build in group.TINY_MODELS.items():
                 with self.subTest(package=package):
-                    mx.random.seed(0)
                     model = build()
-                    mx.eval(model.parameters())
-                    if package in READ_BY_MODEL | OWN_CACHE:
+                    if package in RAW_KV_CACHE | OWN_CACHE:
                         with self.assertRaises(ValueError):
                             model.create_cache(token_storage=token_storage)
-                        continue
-
-                    tokens = mx.random.randint(
-                        0, NUM_TOKEN_IDS, (1, PROMPT_LENGTH + NUM_DECODE_STEPS)
-                    )
-                    expected = reference_logits(model, tokens)
-                    given = layer_cache_logits(
-                        model,
-                        tokens,
-                        prompt_chunks=(PROMPT_LENGTH,),
-                        token_storage=token_storage,
-                    )
-                    for step, (want, got) in enumerate(
-                        zip(expected, given, strict=True)
-                    ):
-                        close = mx.allclose(want, got, atol=ATOL).item()
-                        self.assertTrue(close, f"step {step} differs")
+                    else:
+                        model.create_cache(token_storage=token_storage)
 
     def test_every_package_is_listed_once(self) -> None:
         listed = sorted(

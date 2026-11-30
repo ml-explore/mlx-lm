@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import KVCache, KVCacheHandle, TokenStorageFactory
+from mlx_lm.cache import RawKVCache, RawKVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -113,7 +113,7 @@ class DeepseekV3Attention(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -279,7 +279,7 @@ class DeepseekV3DecoderLayer(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
@@ -288,13 +288,12 @@ class DeepseekV3DecoderLayer(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
+    ) -> RawKVCache:
         """The latent as keys and the rope keys as values."""
-        return KVCache(
+        return RawKVCache(
             num_heads=1,
             key_dim=self.self_attn.kv_lora_rank,
             value_dim=self.self_attn.qk_rope_head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )

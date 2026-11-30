@@ -6,9 +6,9 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    KVCache,
-    KVCacheHandle,
     LayerEntry,
+    RawKVCache,
+    RawKVCacheHandle,
     ShapeDtype,
     StateCache,
     StateCacheHandle,
@@ -233,7 +233,7 @@ class KimiMLAAttention(nn.Module):
         self.o_proj = nn.Linear(self.num_heads * self.v_head_dim, hidden, bias=False)
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -277,14 +277,13 @@ class KimiMLAAttention(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
+    ) -> RawKVCache:
         """The latent as keys and the rope keys as values."""
-        return KVCache(
+        return RawKVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 
@@ -403,7 +402,7 @@ class KimiDecoderLayer(nn.Module):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: KVCacheHandle | StateCacheHandle,
+        cache: RawKVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         attn_cache = cache
         y = self.self_attn(self.input_layernorm(x), mask=mask, cache=attn_cache)

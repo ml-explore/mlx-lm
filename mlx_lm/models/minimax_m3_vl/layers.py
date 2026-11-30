@@ -138,7 +138,7 @@ class Attention(nn.Module):
         # Keep the indexer cache in the graph: below the block budget nothing
         # consumes its keys. Metal buffers are exhausted on long generations.
         if self.is_sparse_attn:
-            kv_cache.depends_on(index_cache.keys)
+            kv_cache.depends_on(*index_cache.keys)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=kv_cache, scale=self.scale, mask=mask

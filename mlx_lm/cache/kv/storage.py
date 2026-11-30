@@ -27,8 +27,7 @@ _LENGTH_CHUNK = 256
 
 
 def _first_array(rows: dict[str, Encoded]) -> mx.array:
-    first = next(iter(rows.values()))
-    return first[0] if isinstance(first, tuple) else first
+    return next(iter(rows.values()))[0]
 
 
 def _num_tokens(rows: dict[str, Encoded]) -> int:
@@ -39,13 +38,10 @@ def _map_rows(
     function: Callable[[mx.array], mx.array], rows: dict[str, Encoded]
 ) -> dict[str, Encoded]:
     """``rows`` with ``function`` applied to each stored array."""
-    mapped = {}
-    for name, encoded in rows.items():
-        if isinstance(encoded, tuple):
-            mapped[name] = tuple(function(array) for array in encoded)
-        else:
-            mapped[name] = function(encoded)
-    return mapped
+    return {
+        name: tuple(function(array) for array in encoded)
+        for name, encoded in rows.items()
+    }
 
 
 def _map_row_pairs(
@@ -57,14 +53,8 @@ def _map_row_pairs(
     place of ``other_rows``."""
     mapped = {}
     for name, encoded in rows.items():
-        other = other_rows[name]
-        if isinstance(encoded, tuple):
-            pairs = zip(encoded, other, strict=True)
-            mapped[name] = tuple(
-                function(array, other_array) for array, other_array in pairs
-            )
-        else:
-            mapped[name] = function(encoded, other)
+        pairs = zip(encoded, other_rows[name], strict=True)
+        mapped[name] = tuple(function(array, other) for array, other in pairs)
     return mapped
 
 
@@ -227,7 +217,7 @@ class TokenStorage(Storage):
         """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
 
     @abc.abstractmethod
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None: ...
+    def depends_on(self, *arrays: mx.array) -> None: ...
 
     @property
     def max_rollback(self) -> int | None:
@@ -377,7 +367,8 @@ class DenseTokenStorage(TokenStorage):
             encoding_policy=encoding_policy,
         )
         self._rows = {
-            name: mx.zeros_like(empty) for name, empty in self._empty_rows.items()
+            name: self._encoding.encode(mx.zeros_like(empty))
+            for name, empty in self._empty_rows.items()
         }
 
         self._ring_size: int | None = None
@@ -429,11 +420,11 @@ class DenseTokenStorage(TokenStorage):
 
         return _map_rows(entry, self._rows)
 
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
+    def depends_on(self, *arrays: mx.array) -> None:
         # One array is enough: evaluating the storage evaluates them all.
         first = next(iter(self._rows))
         first_rows = {first: self._rows[first]}
-        tied = _map_rows(lambda stored: mx.depends(stored, array), first_rows)
+        tied = _map_rows(lambda stored: mx.depends(stored, list(arrays)), first_rows)
         self._rows = {**self._rows, **tied}
 
     @property
@@ -730,7 +721,8 @@ class PagedTokenStorage(TokenStorage):
         self._rows = {}
         for name, row in rows.items():
             num_heads, width = row.shape
-            self._rows[name] = mx.zeros((0, num_heads, width), row.dtype)
+            pool = mx.zeros((0, num_heads, width), row.dtype)
+            self._rows[name] = self._encoding.encode(pool)
         self._block_size = block_size
 
         self._tables: list[_Table] = []
@@ -763,11 +755,11 @@ class PagedTokenStorage(TokenStorage):
 
         return _map_rows(gathered, self._rows)
 
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
+    def depends_on(self, *arrays: mx.array) -> None:
         # One array is enough: evaluating the storage evaluates them all.
         first = next(iter(self._rows))
         first_rows = {first: self._rows[first]}
-        tied = _map_rows(lambda pool: mx.depends(pool, array), first_rows)
+        tied = _map_rows(lambda pool: mx.depends(pool, list(arrays)), first_rows)
         self._rows = {**self._rows, **tied}
 
     @property
@@ -952,8 +944,8 @@ class TransientTokenStorage(TokenStorage):
         del sequence, start, stop
         raise ValueError("A transient storage keeps no rows to copy.")
 
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        del array
+    def depends_on(self, *arrays: mx.array) -> None:
+        del arrays
 
     @property
     def state(self) -> tuple[mx.array, ...]:

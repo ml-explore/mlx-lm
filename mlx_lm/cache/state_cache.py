@@ -64,8 +64,8 @@ class StateStorage(Storage):
 
         self._states[index] = value
 
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        self._states[0] = mx.depends(self._states[0], array)
+    def depends_on(self, *arrays: mx.array) -> None:
+        self._states[0] = mx.depends(self._states[0], list(arrays))
 
     @property
     def max_rollback(self) -> int:
@@ -100,8 +100,8 @@ class StateCacheHandle(LayerCacheHandle):
     def __setitem__(self, index: int, value: mx.array) -> None:
         self._storage.write(index, value=value)
 
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        self._storage.depends_on(array)
+    def depends_on(self, *arrays: mx.array) -> None:
+        self._storage.depends_on(*arrays)
 
     def advance(self, num_tokens: int) -> None:
         del num_tokens

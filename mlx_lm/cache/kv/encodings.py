@@ -5,14 +5,19 @@ import dataclasses
 
 import mlx.core as mx
 
+from mlx_lm.cache.layer_cache import Mask
+from mlx_lm.layers.attention import quantized_scaled_dot_product_attention
+
 __all__ = ["Encoded", "Encoding", "IdentityEncoding", "QuantizedEncoding"]
 
-# Rows as stored: an array, or a tuple of arrays with the tokens on the same axis.
-Encoded = mx.array | tuple[mx.array, ...]
+# Rows as stored: the arrays an encoding makes of them, with the tokens on the
+# same axis.
+Encoded = tuple[mx.array, ...]
 
 
 class Encoding(abc.ABC):
-    """How rows are stored: encoded from what a layer writes, and decoded back."""
+    """How rows are stored: encoded from what a layer writes, decoded back, and
+    read by the kernels as stored."""
 
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
@@ -21,16 +26,59 @@ class Encoding(abc.ABC):
     @abc.abstractmethod
     def decode(self, encoded: Encoded) -> mx.array: ...
 
+    @abc.abstractmethod
+    def attention(
+        self,
+        queries: mx.array,
+        keys: Encoded,
+        values: Encoded,
+        *,
+        scale: float,
+        mask: Mask | None,
+        sinks: mx.array | None,
+    ) -> mx.array:
+        """``queries`` [sequences, heads, tokens, key_dim] attending to stored
+        keys and values."""
+
+    @abc.abstractmethod
+    def scores(self, queries: mx.array, keys: Encoded) -> mx.array:
+        """``queries`` [sequences, key heads, queries, key_dim] against stored
+        keys: [sequences, key heads, queries, keys]."""
+
 
 @dataclasses.dataclass(frozen=True)
 class IdentityEncoding(Encoding):
     """Rows as written, in the layer's dtype."""
 
-    def encode(self, array: mx.array) -> mx.array:
+    def encode(self, array: mx.array) -> Encoded:
+        return (array,)
+
+    def decode(self, encoded: Encoded) -> mx.array:
+        (array,) = encoded
         return array
 
-    def decode(self, encoded: mx.array) -> mx.array:
-        return encoded
+    def attention(
+        self,
+        queries: mx.array,
+        keys: Encoded,
+        values: Encoded,
+        *,
+        scale: float,
+        mask: Mask | None,
+        sinks: mx.array | None,
+    ) -> mx.array:
+        return mx.fast.scaled_dot_product_attention(
+            queries,
+            self.decode(keys),
+            self.decode(values),
+            scale=scale,
+            mask=mask,
+            sinks=sinks,
+        )
+
+    def scores(self, queries: mx.array, keys: Encoded) -> mx.array:
+        keys = self.decode(keys).astype(queries.dtype)
+        return queries @ keys.swapaxes(-1, -2)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -41,8 +89,47 @@ class QuantizedEncoding(Encoding):
     bits: int = 8
     group_size: int = 64
 
-    def encode(self, array: mx.array) -> tuple[mx.array, ...]:
+    def encode(self, array: mx.array) -> Encoded:
         return tuple(mx.quantize(array, group_size=self.group_size, bits=self.bits))
 
-    def decode(self, encoded: tuple[mx.array, ...]) -> mx.array:
+    def decode(self, encoded: Encoded) -> mx.array:
         return mx.dequantize(*encoded, group_size=self.group_size, bits=self.bits)
+
+    def attention(
+        self,
+        queries: mx.array,
+        keys: Encoded,
+        values: Encoded,
+        *,
+        scale: float,
+        mask: Mask | None,
+        sinks: mx.array | None,
+    ) -> mx.array:
+        # The quantized kernel has no sinks: those attend over decoded rows.
+        if sinks is not None:
+            return mx.fast.scaled_dot_product_attention(
+                queries,
+                self.decode(keys),
+                self.decode(values),
+                scale=scale,
+                mask=mask,
+                sinks=sinks,
+            )
+        return quantized_scaled_dot_product_attention(
+            queries,
+            keys,
+            values,
+            scale=scale,
+            mask=mask,
+            group_size=self.group_size,
+            bits=self.bits,
+        )
+
+    def scores(self, queries: mx.array, keys: Encoded) -> mx.array:
+        return mx.quantized_matmul(
+            queries,
+            *keys,
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
+        )

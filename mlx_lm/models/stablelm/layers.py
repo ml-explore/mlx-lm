@@ -6,10 +6,10 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    KVCache,
-    KVCacheHandle,
     Mask,
     ModelCacheHandle,
+    RawKVCache,
+    RawKVCacheHandle,
     TokenStorageFactory,
 )
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
@@ -89,7 +89,7 @@ class Attention(nn.Module):
             )
 
     def __call__(
-        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: Mask | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
@@ -152,7 +152,7 @@ class DecoderLayer(nn.Module):
             )
 
     def __call__(
-        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: Mask | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         h = self.input_layernorm(x)
         r = self.self_attn(h, mask=mask, cache=cache)
@@ -167,12 +167,11 @@ class DecoderLayer(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
-        return KVCache(
+    ) -> RawKVCache:
+        return RawKVCache(
             num_heads=self.self_attn.num_key_value_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 
