@@ -315,7 +315,7 @@ class Attention(nn.Module):
         S = key.shape[2]
         end = cache.offset if cache is not None else L
         bf16 = query.dtype == key.dtype == value.dtype == mx.bfloat16
-        if L > 1 and _use_kernels() and bf16:
+        if L > 1 and not self.training and _use_kernels() and bf16:
             key_start = mx.broadcast_to(S - end, (B,))
             return relative_attention(
                 query,
@@ -491,7 +491,7 @@ class TopKRouter(nn.Module):
 
     def __call__(self, hidden_states: mx.array) -> tuple[mx.array, mx.array]:
         logits = hidden_states.astype(mx.float32) @ self.weight.T
-        if _use_kernels():
+        if not self.training and _use_kernels():
             return expert_routing(
                 logits,
                 self.e_score_correction_bias,
@@ -504,6 +504,7 @@ class TopKRouter(nn.Module):
         biased = scores + self.e_score_correction_bias
         k = self.top_k
         indices = mx.argpartition(-biased, kth=k - 1, axis=-1)[..., :k]
+        indices = mx.stop_gradient(indices)
         weights = mx.take_along_axis(scores, indices, axis=-1)
         weights = weights / (weights.sum(axis=-1, keepdims=True) + _ROUTER_SCORE_EPS)
         return indices, weights * self.routed_scaling_factor
@@ -543,7 +544,7 @@ class BlockAttentionResidual(nn.Module):
         dims = partial_block_states.shape[-1]
         query = self.query.reshape(-1, dims).astype(mx.float32)
         scale = dims**-0.5
-        if _use_kernels():
+        if not self.training and _use_kernels():
             return depth_attention(
                 block_states, partial_block_states, query, scale=scale
             )
