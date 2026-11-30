@@ -5,7 +5,13 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask, ModelCacheHandle
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    Mask,
+    ModelCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -261,13 +267,15 @@ class Plamo3DecoderLayer(nn.Module):
         hidden_states_mlp = self.mlp(hidden_states)
         return residual + self.post_mlp_norm(hidden_states_mlp)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.mixer.k_num_heads,
             key_dim=self.mixer.qk_dim,
             dtype=dtype,
             window=self.mixer.window,
-            allocator=allocator,
+            token_storage=token_storage,
         )
 
 

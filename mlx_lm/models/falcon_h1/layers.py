@@ -6,12 +6,13 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
@@ -335,13 +336,16 @@ class FalconH1DecoderLayer(nn.Module):
         return residual + h
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> tuple[StateCache, KVCache]:
         mamba = self.mamba
         conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
         ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
         mamba_cache = StateCache(
-            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(ssm_state, dtype=mx.float32),
+            )
         )
 
         attention = self.self_attn
@@ -349,6 +353,6 @@ class FalconH1DecoderLayer(nn.Module):
             num_heads=attention.num_kv_heads,
             key_dim=attention.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
         return mamba_cache, attention_cache

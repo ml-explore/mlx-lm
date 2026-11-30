@@ -8,12 +8,13 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
-    Allocator,
     IdentityEncoding,
     LayerCache,
     LayerCacheHandle,
-    PagedAllocator,
+    PagedTokenStorage,
+    ShapeDtype,
     Storage,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
@@ -722,16 +723,21 @@ class DecoderLayer(nn.Module):
         streams = _expand(h, streams, ffn_post, ffn_comb)
         return streams, ffn_pre
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> CompressedCache:
-        del dtype
-        # The stopgap keeps its own arrays: it can't cap, page or encode them.
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> CompressedCache:
+        # The stopgap keeps its own arrays: it can't cap, page or encode them,
+        # as the storage of keys without a window shows.
+        probe = token_storage(
+            rows={"keys": ShapeDtype((1, 1), dtype=dtype)}, window=None
+        )
         if (
-            isinstance(allocator, PagedAllocator)
-            or allocator.max_kv_size is not None
-            or allocator.encoding_policy.encoding != IdentityEncoding()
+            isinstance(probe, PagedTokenStorage)
+            or probe.window is not None
+            or probe.encoding_policy.encoding != IdentityEncoding()
         ):
             raise ValueError(
                 "DeepSeek-V4.1 keeps its own cache for now; it can't follow "
-                f"{allocator}."
+                f"{token_storage}."
             )
         return CompressedCache(window_size=self.self_attn.window)

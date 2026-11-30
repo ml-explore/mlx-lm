@@ -241,6 +241,7 @@ class TestTunerTrainer(unittest.TestCase):
                 mx.eval(mx.grad(loss_fn)(mx.random.normal((4, 8))))
 
     def test_minimax_m3_vl_backward(self):
+        from mlx_lm.cache import ModelCache, TransientTokenStorage
         from mlx_lm.models import minimax_m3_vl
 
         args = minimax_m3_vl.config.TextArgs(
@@ -264,8 +265,14 @@ class TestTunerTrainer(unittest.TestCase):
         layer = minimax_m3_vl.layers.DecoderLayer(args, 0)
         # Three key blocks exceed the top-1 budget and exercise sparse selection.
         inputs = mx.random.normal((1, 6, args.hidden_size))
+        # The layer's cache, for one forward that keeps nothing.
+        cache = ModelCache(
+            [layer.layer_cache(dtype=inputs.dtype, token_storage=TransientTokenStorage)]
+        )
+        cache.allocate_sequences(num_sequences=1)
+        (handle,) = cache.allocate_tokens(num_tokens=inputs.shape[1])
 
-        mx.eval(mx.grad(lambda x: layer(x).sum())(inputs))
+        mx.eval(mx.grad(lambda x: layer(x, cache=handle).sum())(inputs))
 
     def test_gemma4_per_layer_inputs_backward(self):
         # With embeddings instead of token ids, the lookup gathers with argmin output.

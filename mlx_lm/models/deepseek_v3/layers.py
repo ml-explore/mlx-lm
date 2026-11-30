@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
+from mlx_lm.cache import KVCache, KVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -286,7 +286,9 @@ class DeepseekV3DecoderLayer(nn.Module):
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         """The latent as keys and the rope keys as values."""
         return KVCache(
             num_heads=1,
@@ -294,5 +296,5 @@ class DeepseekV3DecoderLayer(nn.Module):
             value_dim=self.self_attn.qk_rope_head_dim,
             dtype=dtype,
             read_by_model=True,
-            allocator=allocator,
+            token_storage=token_storage,
         )

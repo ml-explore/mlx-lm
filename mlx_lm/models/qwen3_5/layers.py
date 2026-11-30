@@ -5,13 +5,14 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     LayerEntry,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
 from mlx_lm.models.qwen3_5.config import TextModelArgs
@@ -176,15 +177,18 @@ class DecoderLayer(nn.Module):
         out = h + self.mlp(self.post_attention_layernorm(h))
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
         if self.is_linear:
             mixer = self.linear_attn
             conv_window = (mixer.conv_kernel_size - 1, mixer.conv_dim)
             recurrent_state = (mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim)
             return StateCache(
-                (conv_window, recurrent_state),
-                dtypes=(dtype, mx.float32),
-                allocator=allocator,
+                (
+                    ShapeDtype(conv_window, dtype=dtype),
+                    ShapeDtype(recurrent_state, dtype=mx.float32),
+                )
             )
 
         attention = self.self_attn
@@ -192,5 +196,5 @@ class DecoderLayer(nn.Module):
             num_heads=attention.num_key_value_heads,
             key_dim=attention.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )

@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -147,11 +147,13 @@ class YoutuLLMDecoderLayer(nn.Module):
         out = h + r
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.self_attn.num_heads,
             key_dim=self.self_attn.q_head_dim,
             value_dim=self.self_attn.v_head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )

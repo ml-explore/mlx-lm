@@ -1,11 +1,12 @@
 # Copyright © 2023 Apple Inc.
 
 import argparse
+import functools
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from .cache import DenseAllocator, ModelCache
+from .cache import DenseTokenStorage, ModelCache
 from .cli_ui import ChatUI
 from .generate import stream_generate
 from .sample_utils import make_sampler
@@ -99,7 +100,8 @@ def setup_arg_parser():
 
 def _new_conversation_cache(model: nn.Module, *, max_kv_size: int | None) -> ModelCache:
     """The cache a conversation starts with, capped at ``max_kv_size``."""
-    return model.create_cache(allocator=DenseAllocator(max_kv_size=max_kv_size))
+    token_storage = functools.partial(DenseTokenStorage, max_kv_size=max_kv_size)
+    return model.create_cache(token_storage=token_storage)
 
 
 def main():

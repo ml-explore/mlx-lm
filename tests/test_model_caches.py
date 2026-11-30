@@ -16,10 +16,10 @@ import mlx.nn as nn
 
 import mlx_lm.models
 from mlx_lm.cache import (
-    Allocator,
-    DenseAllocator,
+    DenseTokenStorage,
     Encoding,
     EncodingPolicy,
+    TokenStorageFactory,
 )
 from tests.test_cache import Request, decode_batch, reference_log_probabilities
 from tests.tiny_models import (
@@ -97,11 +97,11 @@ def layer_cache_logits(
     tokens: mx.array,
     *,
     prompt_chunks: tuple[int, ...],
-    allocator: Allocator,
+    token_storage: TokenStorageFactory,
 ) -> list[mx.array]:
     """The same logits through a ModelCache: the prompt in chunks, then one token
     per forward."""
-    cache = model.create_cache(allocator=allocator)
+    cache = model.create_cache(token_storage=token_storage)
     cache.allocate_sequence()
 
     start = 0
@@ -172,11 +172,14 @@ class TestModelCaches(unittest.TestCase):
                 with self.subTest(
                     max_rollback=max_rollback, prompt_chunks=prompt_chunks
                 ):
+                    token_storage = functools.partial(
+                        DenseTokenStorage, max_rollback=max_rollback
+                    )
                     given = layer_cache_logits(
                         model,
                         tokens,
                         prompt_chunks=prompt_chunks,
-                        allocator=DenseAllocator(max_rollback=max_rollback),
+                        token_storage=token_storage,
                     )
                     for step, (want, got) in enumerate(
                         zip(expected, given, strict=True)
@@ -191,7 +194,7 @@ class TestModelCaches(unittest.TestCase):
             make_layers = functools.partial(
                 model.layer_caches,
                 dtype=model.compute_dtype,
-                allocator=DenseAllocator(),
+                token_storage=DenseTokenStorage,
             )
             outputs, _ = decode_batch(model, requests, make_layers=make_layers)
             for index, (request, given) in enumerate(
@@ -229,7 +232,9 @@ class TestModelCaches(unittest.TestCase):
         # The handles decode rows stored as one-tuples, so the logits stay the
         # same. A package that reads them itself refuses the encoding when its
         # cache is made instead.
-        allocator = DenseAllocator(encoding_policy=EncodingPolicy(OneTupleEncoding()))
+        token_storage = functools.partial(
+            DenseTokenStorage, encoding_policy=EncodingPolicy(OneTupleEncoding())
+        )
         for group in GROUPS:
             for package, build in group.TINY_MODELS.items():
                 with self.subTest(package=package):
@@ -238,7 +243,7 @@ class TestModelCaches(unittest.TestCase):
                     mx.eval(model.parameters())
                     if package in READ_BY_MODEL | OWN_CACHE:
                         with self.assertRaises(ValueError):
-                            model.create_cache(allocator=allocator)
+                            model.create_cache(token_storage=token_storage)
                         continue
 
                     tokens = mx.random.randint(
@@ -249,7 +254,7 @@ class TestModelCaches(unittest.TestCase):
                         model,
                         tokens,
                         prompt_chunks=(PROMPT_LENGTH,),
-                        allocator=allocator,
+                        token_storage=token_storage,
                     )
                     for step, (want, got) in enumerate(
                         zip(expected, given, strict=True)

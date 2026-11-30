@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
+from mlx_lm.cache import KVCache, KVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -299,7 +299,7 @@ class LongcatFlashDecoderLayer(nn.Module):
         return hidden_states
 
     def layer_cache(
-        self, *, dtype: mx.Dtype, allocator: Allocator
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> tuple[KVCache, ...]:
         """The latent as keys and the rope keys as values, for each attention."""
         return tuple(
@@ -309,7 +309,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                 value_dim=attention.qk_rope_head_dim,
                 dtype=dtype,
                 read_by_model=True,
-                allocator=allocator,
+                token_storage=token_storage,
             )
             for attention in self.self_attn
         )

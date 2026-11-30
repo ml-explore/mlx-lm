@@ -3,7 +3,13 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, ModelCacheHandle, StateCache, StateCacheHandle
+from mlx_lm.cache import (
+    ModelCacheHandle,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.mamba.config import ModelArgs
 
@@ -124,11 +130,14 @@ class ResidualBlock(nn.Module):
     def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
         return self.mixer(self.norm(x), cache=cache) + x
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
         conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.intermediate_size)
         ssm_state = (self.mixer.intermediate_size, self.mixer.ssm_state_size)
         return StateCache(
-            (conv_window, ssm_state), dtypes=(dtype, dtype), allocator=allocator
+            (ShapeDtype(conv_window, dtype=dtype), ShapeDtype(ssm_state, dtype=dtype))
         )
 
 

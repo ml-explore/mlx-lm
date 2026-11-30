@@ -6,7 +6,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle
+from mlx_lm.cache import KVCache, KVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.phi3small.config import ModelArgs
@@ -229,11 +229,13 @@ class TransformerBlock(nn.Module):
         out = h + r
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
             read_by_model=True,
-            allocator=allocator,
+            token_storage=token_storage,
         )

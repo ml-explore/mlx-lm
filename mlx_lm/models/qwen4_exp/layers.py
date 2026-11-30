@@ -7,15 +7,16 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KeyCache,
     KeyCacheHandle,
     KVCache,
     KVCacheHandle,
     LayerEntry,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
@@ -595,7 +596,9 @@ class DecoderLayer(nn.Module):
         x, inject = self.mlp_hyper_connection(h)
         return _inject(h, self.mlp(x), inject)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
         """A linear layer's deltanet states, then its PLE's conv window and
         n-gram history; an attention layer's keys and values, then its
         indexer's keys."""
@@ -603,31 +606,36 @@ class DecoderLayer(nn.Module):
             mixer = self.linear_attn
             conv_window = (mixer.conv_kernel_size - 1, mixer.conv_dim)
             recurrent_state = (mixer.n_v, mixer.dv, mixer.dk)
-            shapes = [conv_window, recurrent_state]
-            dtypes = [dtype, mx.float32]
+            states = [
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(recurrent_state, dtype=mx.float32),
+            ]
             if self.ple is not None:
                 ple = self.ple
-                shapes.append((ple.short_conv_state_len, ple.hc * ple.d))
-                shapes.append((ple.ple_embedding.ngram_size - 1,))
-                dtypes += [dtype, mx.int64]
-            return StateCache(shapes, dtypes=dtypes, allocator=allocator)
+                conv_state = (ple.short_conv_state_len, ple.hc * ple.d)
+                states.append(ShapeDtype(conv_state, dtype=dtype))
+                history = (ple.ple_embedding.ngram_size - 1,)
+                states.append(ShapeDtype(history, dtype=mx.int64))
+            return StateCache(states)
 
-        if allocator.max_kv_size is not None:
-            raise ValueError(
-                "Qwen4-exp's sparse attention reads key columns as positions; "
-                "it can't keep a max_kv_size cap."
-            )
         attention = self.self_attn
         keys_and_values = KVCache(
             num_heads=attention.n_kv_heads,
             key_dim=attention.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
         index_keys = KeyCache(
             num_heads=1,
             key_dim=attention.indexer.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
+        # Keys without a window get one only from a max_kv_size cap.
+        (storage,) = index_keys.storages
+        if storage.window is not None:
+            raise ValueError(
+                "Qwen4-exp's sparse attention reads key columns as positions; "
+                "it can't keep a max_kv_size cap."
+            )
         return keys_and_values, index_keys

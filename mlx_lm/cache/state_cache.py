@@ -1,18 +1,16 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import TYPE_CHECKING, Sequence
+from typing import Sequence
 
 import mlx.core as mx
 
 from mlx_lm.cache.layer_cache import (
     LayerCache,
     LayerCacheHandle,
+    ShapeDtype,
     Storage,
     check_array,
 )
-
-if TYPE_CHECKING:
-    from mlx_lm.cache.allocators import Allocator
 
 __all__ = ["StateStorage", "StateCacheHandle", "StateCache"]
 
@@ -20,18 +18,10 @@ __all__ = ["StateStorage", "StateCacheHandle", "StateCache"]
 class StateStorage(Storage):
     """Arrays of a fixed shape per sequence, replaced whole at every forward."""
 
-    def __init__(
-        self,
-        *,
-        shapes: Sequence[tuple[int, ...]],
-        dtypes: Sequence[mx.Dtype],
-    ):
+    def __init__(self, *, states: Sequence[ShapeDtype]):
         super().__init__()
-        self._shapes = tuple(tuple(shape) for shape in shapes)
-        self._states = [
-            mx.zeros((0, *shape), dtype)
-            for shape, dtype in zip(self._shapes, dtypes, strict=True)
-        ]
+        self._shapes = tuple(tuple(state.shape) for state in states)
+        self._states = [mx.zeros((0, *state.shape), state.dtype) for state in states]
 
     def allocate_sequences(self, num_sequences: int) -> None:
         states = []
@@ -65,14 +55,6 @@ class StateStorage(Storage):
             check_array(part, name=f"state {index}", shape=shape, dtype=state.dtype)
             state[sequence : sequence + 1] = part
 
-    @property
-    def max_rollback(self) -> int:
-        return 0
-
-    @property
-    def state(self) -> tuple[mx.array, ...]:
-        return tuple(self._states)
-
     def read(self, index: int) -> mx.array:
         return self._states[index]
 
@@ -84,6 +66,14 @@ class StateStorage(Storage):
 
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         self._states[0] = mx.depends(self._states[0], array)
+
+    @property
+    def max_rollback(self) -> int:
+        return 0
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return tuple(self._states)
 
 
 class StateCacheHandle(LayerCacheHandle):
@@ -120,15 +110,9 @@ class StateCacheHandle(LayerCacheHandle):
 class StateCache(LayerCache):
     """Arrays a layer replaces at every forward, such as GDN states."""
 
-    def __init__(
-        self,
-        shapes: Sequence[tuple[int, ...]],
-        *,
-        dtypes: Sequence[mx.Dtype],
-        allocator: "Allocator",
-    ):
+    def __init__(self, states: Sequence[ShapeDtype]):
         super().__init__()
-        self._storage = allocator.state_storage(shapes=shapes, dtypes=dtypes)
+        self._storage = StateStorage(states=states)
 
     @property
     def storages(self) -> tuple[Storage, ...]:

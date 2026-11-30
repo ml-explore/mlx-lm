@@ -6,13 +6,14 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    Allocator,
     KVCache,
     KVCacheHandle,
     LayerEntry,
     Mask,
+    ShapeDtype,
     StateCache,
     StateCacheHandle,
+    TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
@@ -137,11 +138,17 @@ class NemotronHMamba2Mixer(nn.Module):
         y = self.norm(y, gate)
         return self.out_proj(y)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
         conv_window = (self.conv_kernel_size - 1, self.conv_dim)
         ssm_state = (self.num_heads, self.head_dim, self.ssm_state_size)
         return StateCache(
-            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(ssm_state, dtype=mx.float32),
+            )
         )
 
     def _conv(
@@ -267,12 +274,14 @@ class NemotronHAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.num_key_value_heads,
             key_dim=self.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )
 
 
@@ -422,5 +431,7 @@ class NemotronHBlock(nn.Module):
 
         return x + hidden_states
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> LayerEntry:
-        return self.mixer.layer_cache(dtype=dtype, allocator=allocator)
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        return self.mixer.layer_cache(dtype=dtype, token_storage=token_storage)

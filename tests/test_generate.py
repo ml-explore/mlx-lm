@@ -1,13 +1,14 @@
 # Copyright © 2024 Apple Inc.
 
 import concurrent.futures
+import functools
 import random
 import unittest
 from typing import List
 
 import mlx.core as mx
 
-from mlx_lm.cache import DenseAllocator
+from mlx_lm.cache import DenseTokenStorage
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -153,8 +154,8 @@ class TestGenerate(unittest.TestCase):
         class RejectedDraft:
             layers = model.layers
 
-            def create_cache(self, *, allocator=None):
-                return model.create_cache(allocator=allocator)
+            def create_cache(self, *, token_storage=DenseTokenStorage):
+                return model.create_cache(token_storage=token_storage)
 
             def __call__(self, inputs, cache=None):
                 return model(inputs, cache=cache).at[..., 0].add(1e4)
@@ -205,15 +206,17 @@ class TestGenerate(unittest.TestCase):
         expected = [t for t, _ in generate_step(prompt, model, max_tokens=16)]
         for draft in [model, RejectedDraft()]:
             for num_draft_tokens in [0, 2]:
-                allocator = DenseAllocator(max_rollback=num_draft_tokens)
+                token_storage = functools.partial(
+                    DenseTokenStorage, max_rollback=num_draft_tokens
+                )
                 gen = speculative_generate_step(
                     prompt,
                     model,
                     draft,
                     num_draft_tokens=num_draft_tokens,
                     max_tokens=16,
-                    prompt_cache=model.create_cache(allocator=allocator),
-                    drafter_cache=model.create_cache(allocator=allocator),
+                    prompt_cache=model.create_cache(token_storage=token_storage),
+                    drafter_cache=model.create_cache(token_storage=token_storage),
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
 
@@ -236,7 +239,7 @@ class TestGenerate(unittest.TestCase):
         two_sequences.allocate_sequence()
         two_sequences.allocate_sequence()
         refused = [
-            # Options a given cache has from its allocator.
+            # Options a given cache has from its token storage.
             generate_step(
                 prompt, self.model, prompt_cache=self.model.create_cache(), kv_bits=4
             ),

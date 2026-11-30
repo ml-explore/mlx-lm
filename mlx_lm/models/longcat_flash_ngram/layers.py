@@ -5,7 +5,7 @@ from typing import Dict, List
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, StateCache, StateCacheHandle
+from mlx_lm.cache import ShapeDtype, StateCache, StateCacheHandle, TokenStorageFactory
 from mlx_lm.models.longcat_flash_ngram.config import ModelArgs
 
 __all__ = [
@@ -67,11 +67,14 @@ class NgramEmbedding(nn.Module):
 
         return x / (1 + self.k * (self.n - 1))
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> StateCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
         """The last tokens, which the embedding reads before the new ones."""
+        del token_storage
         del dtype
         context = (self.n - 1,)
-        return StateCache([context], dtypes=[mx.int64], allocator=allocator)
+        return StateCache((ShapeDtype(context, dtype=mx.int64),))
 
     def _shift_right(self, x: mx.array, n: int) -> mx.array:
         if n <= 0:

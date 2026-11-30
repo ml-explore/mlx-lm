@@ -3,7 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import Allocator, KVCache, KVCacheHandle, Mask
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.gpt2.config import ModelArgs
 
@@ -88,10 +88,12 @@ class TransformerBlock(nn.Module):
         out = h + r
         return out
 
-    def layer_cache(self, *, dtype: mx.Dtype, allocator: Allocator) -> KVCache:
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
         return KVCache(
             num_heads=self.attn.n_head,
             key_dim=self.attn.head_dim,
             dtype=dtype,
-            allocator=allocator,
+            token_storage=token_storage,
         )

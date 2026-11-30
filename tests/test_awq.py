@@ -61,7 +61,10 @@ class TestAWQ(unittest.TestCase):
         x = mx.random.normal((1, 5, 64))
         expected = ministral3.layers.get_llama_4_attn_scale(5, 0, 0.5, 512)
         expected = expected.astype(x.dtype)
-        self.assertTrue(mx.allclose(attn(x), attn(x, expected), atol=1e-6).item())
+        # Each forward runs on a cache of the first layer's that keeps nothing.
+        default = attn(x, cache=model.transient_cache(x)[0])
+        given = attn(x, attn_scale=expected, cache=model.transient_cache(x)[0])
+        self.assertTrue(mx.allclose(default, given, atol=1e-6).item())
 
     def test_ministral3_awq_quantize(self):
         config = ministral3_config()
