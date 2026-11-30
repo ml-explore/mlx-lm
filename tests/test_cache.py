@@ -1369,6 +1369,17 @@ class TestCache(unittest.TestCase):
         self.assertTrue(mx.array_equal(fetched_keys, keys))
         self.assertTrue(mx.array_equal(fetched_values, 2 * keys))
 
+    def test_quantized_attention_refuses_sinks(self):
+        # Attending over decoded rows would decode the whole cache at every
+        # forward: slower than not quantizing.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        queries = mx.zeros((1, 1, 2, 32))
+        rows = q8.encode(queries)
+        with self.assertRaises(ValueError):
+            q8.attention(
+                queries, rows, rows, scale=1.0, mask=None, sinks=mx.zeros((1,))
+            )
+
     def test_storage_arguments_are_checked(self):
         rows = {"keys": ShapeDtype((1, 4), dtype=mx.float32)}
         refused = (

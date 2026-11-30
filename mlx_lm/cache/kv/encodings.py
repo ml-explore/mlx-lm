@@ -105,15 +105,13 @@ class QuantizedEncoding(Encoding):
         mask: Mask | None,
         sinks: mx.array | None,
     ) -> mx.array:
-        # The quantized kernel has no sinks: those attend over decoded rows.
+        # The quantized kernel has no sinks. Attending over decoded rows instead
+        # would decode the whole cache at every forward: slower than not
+        # quantizing.
         if sinks is not None:
-            return mx.fast.scaled_dot_product_attention(
-                queries,
-                self.decode(keys),
-                self.decode(values),
-                scale=scale,
-                mask=mask,
-                sinks=sinks,
+            raise ValueError(
+                "Quantized attention has no sinks: don't quantize the keys and "
+                "values of a model with sinks."
             )
         return quantized_scaled_dot_product_attention(
             queries,
