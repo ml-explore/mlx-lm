@@ -100,9 +100,20 @@ class ModelCache:
             storage.read_sequence(sequence, length=length) for storage in self._storages
         )
 
-    def add_sequence(self, contents: Sequence[Any], *, length: int) -> int:
+    def add_sequence(
+        self, contents: Sequence[Any], *, length: int, longest: int | None = None
+    ) -> int:
         """Add a sequence of ``length`` tokens whose storages hold ``contents``, one
-        each as ``read_sequence`` gives them; returns its index."""
+        each as ``read_sequence`` gives them; returns its index. ``longest``, the
+        longest the sequence has been, bounds its rollbacks: by default its
+        length."""
+        if longest is None:
+            longest = length
+        if longest < length:
+            raise ValueError(
+                f"A sequence of {length} tokens has been at least that long, not "
+                f"{longest}."
+            )
         if len(contents) != len(self._storages):
             raise ValueError(
                 f"Contents for {len(contents)} storages, not {len(self._storages)}."
@@ -116,7 +127,7 @@ class ModelCache:
             raise
 
         self._lengths = (*self._lengths[:sequence], length)
-        self._longest = (*self._longest[:sequence], length)
+        self._longest = (*self._longest[:sequence], longest)
         return sequence
 
     def allocate_tokens(self, *, num_tokens: int) -> ModelCacheHandle:
@@ -199,6 +210,12 @@ class ModelCache:
     @property
     def lengths(self) -> tuple[int, ...]:
         return self._lengths
+
+    @property
+    def longest(self) -> tuple[int, ...]:
+        """The longest each sequence has been: it rolls back at most
+        ``max_rollback`` below that."""
+        return self._longest
 
     @property
     def num_sequences(self) -> int:
