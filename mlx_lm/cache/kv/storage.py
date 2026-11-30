@@ -6,7 +6,6 @@ import math
 from typing import Callable, Mapping, Sequence
 
 import mlx.core as mx
-from mlx.utils import tree_map
 
 from mlx_lm.cache.kv.encoding_policy import EncodingPolicy
 from mlx_lm.cache.kv.encodings import Encoded, Encoding, IdentityEncoding
@@ -43,6 +42,39 @@ def _first_array(rows: dict[str, Encoded]) -> mx.array:
 
 def _num_tokens(rows: dict[str, Encoded]) -> int:
     return _first_array(rows).shape[_TOKEN_AXIS]
+
+
+def _map_rows(
+    function: Callable[[mx.array], mx.array], rows: dict[str, Encoded]
+) -> dict[str, Encoded]:
+    """``rows`` with ``function`` applied to each stored array."""
+    mapped = {}
+    for name, encoded in rows.items():
+        if isinstance(encoded, tuple):
+            mapped[name] = tuple(function(array) for array in encoded)
+        else:
+            mapped[name] = function(encoded)
+    return mapped
+
+
+def _map_row_pairs(
+    function: Callable[[mx.array, mx.array], mx.array],
+    rows: dict[str, Encoded],
+    other_rows: dict[str, Encoded],
+) -> dict[str, Encoded]:
+    """``function`` of each stored array of ``rows`` and the array in the same
+    place of ``other_rows``."""
+    mapped = {}
+    for name, encoded in rows.items():
+        other = other_rows[name]
+        if isinstance(encoded, tuple):
+            pairs = zip(encoded, other, strict=True)
+            mapped[name] = tuple(
+                function(array, other_array) for array, other_array in pairs
+            )
+        else:
+            mapped[name] = function(encoded, other)
+    return mapped
 
 
 class TokenStorage(Storage):
@@ -304,7 +336,7 @@ def _concatenated_tokens(
     def concatenated(earlier_array: mx.array, later_array: mx.array) -> mx.array:
         return mx.concatenate([earlier_array, later_array], axis=_TOKEN_AXIS)
 
-    return tree_map(concatenated, earlier, later)
+    return _map_row_pairs(concatenated, earlier, later)
 
 
 class DenseTokenStorage(TokenStorage):
@@ -375,12 +407,13 @@ class DenseTokenStorage(TokenStorage):
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         # One array is enough: evaluating the storage evaluates them all.
         first = next(iter(self._rows))
-        tied = tree_map(lambda stored: mx.depends(stored, array), self._rows[first])
-        self._rows = {**self._rows, first: tied}
+        first_rows = {first: self._rows[first]}
+        tied = _map_rows(lambda stored: mx.depends(stored, array), first_rows)
+        self._rows = {**self._rows, **tied}
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         indices = mx.array(sequences, dtype=mx.int32)
-        self._rows = tree_map(lambda array: array[indices], self._rows)
+        self._rows = _map_rows(lambda array: array[indices], self._rows)
 
     @property
     def state(self) -> tuple[mx.array, ...]:
@@ -417,7 +450,7 @@ class DenseTokenStorage(TokenStorage):
         def entry(array: mx.array) -> mx.array:
             return mx.take(array[sequence : sequence + 1], slots, axis=_TOKEN_AXIS)
 
-        return tree_map(entry, self._rows)
+        return _map_rows(entry, self._rows)
 
     def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
         num_tokens = _num_tokens(rows)
@@ -433,7 +466,7 @@ class DenseTokenStorage(TokenStorage):
             )
             return stored
 
-        self._rows = tree_map(write, self._rows, rows)
+        self._rows = _map_row_pairs(write, self._rows, rows)
 
     def _write(
         self, rows: dict[str, Encoded], *, starts: tuple[int, ...], num_tokens: int
@@ -444,7 +477,7 @@ class DenseTokenStorage(TokenStorage):
         if not self._is_ordered(num_tokens):
             self._store(rows, starts=starts, num_tokens=num_tokens)
             slots = self._slots_in_use(end)
-            return tree_map(lambda array: array[:, :, :slots], self._rows)
+            return _map_rows(lambda array: array[:, :, :slots], self._rows)
 
         # Read the history before storing, which overwrites part of it.
         history = self._history(starts)
@@ -455,7 +488,7 @@ class DenseTokenStorage(TokenStorage):
         def resized(array: mx.array) -> mx.array:
             return _resized(array, num_sequences=num_sequences, num_slots=num_slots)
 
-        self._rows = tree_map(resized, self._rows)
+        self._rows = _map_rows(resized, self._rows)
 
     @property
     def _num_slots(self) -> int:
@@ -499,7 +532,9 @@ class DenseTokenStorage(TokenStorage):
         num_tokens = new.shape[_TOKEN_AXIS]
         if len(set(starts)) == 1:
             for slot, first, stop in self._runs(start=starts[0], num_tokens=num_tokens):
-                stored[:, :, slot : slot + stop - first] = new[:, :, first:stop]
+                # A run of every row needs no slice.
+                rows = new if stop - first == num_tokens else new[:, :, first:stop]
+                stored[:, :, slot : slot + stop - first] = rows
             return stored
         if self._num_sinks:
             return self._scatter_kept(stored, starts=starts, new=new)
@@ -571,13 +606,13 @@ class DenseTokenStorage(TokenStorage):
         if too_long and not self._num_sinks:
             # Only the newest tokens fit in the ring.
             newest = self._ring_size
-            rows = tree_map(lambda array: array[:, :, -newest:], rows)
+            rows = _map_rows(lambda array: array[:, :, -newest:], rows)
             starts = tuple(start + num_tokens - newest for start in starts)
 
         def write(stored: mx.array, new: mx.array) -> mx.array:
             return self._write_into(stored, starts=starts, new=new)
 
-        self._rows = tree_map(write, self._rows, rows)
+        self._rows = _map_row_pairs(write, self._rows, rows)
 
     def _slots_in_use(self, end: int) -> int:
         """The slots holding positions before ``end``."""
@@ -613,7 +648,7 @@ class DenseTokenStorage(TokenStorage):
         def gathered(array: mx.array) -> mx.array:
             return mx.take_along_axis(array, slots, axis=_TOKEN_AXIS)
 
-        return tree_map(gathered, self._rows)
+        return _map_rows(gathered, self._rows)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -693,8 +728,9 @@ class PagedTokenStorage(TokenStorage):
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         # One array is enough: evaluating the storage evaluates them all.
         first = next(iter(self._rows))
-        tied = tree_map(lambda pool: mx.depends(pool, array), self._rows[first])
-        self._rows = {**self._rows, first: tied}
+        first_rows = {first: self._rows[first]}
+        tied = _map_rows(lambda pool: mx.depends(pool, array), first_rows)
+        self._rows = {**self._rows, **tied}
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         kept = set(sequences)
@@ -725,7 +761,7 @@ class PagedTokenStorage(TokenStorage):
         def gathered(pool: mx.array) -> mx.array:
             return _gathered(pool, slots=slots)
 
-        return tree_map(gathered, self._rows)
+        return _map_rows(gathered, self._rows)
 
     def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
         num_tokens = _num_tokens(rows)
@@ -753,7 +789,7 @@ class PagedTokenStorage(TokenStorage):
         def gathered(pool: mx.array) -> mx.array:
             return _gathered(pool, slots=slots)
 
-        return tree_map(gathered, self._rows)
+        return _map_rows(gathered, self._rows)
 
     def _slots(self, tables: Sequence[_Table], positions: mx.array) -> mx.array:
         """The pool slots of ``positions`` [sequences, tokens] of ``tables``."""
@@ -786,7 +822,7 @@ class PagedTokenStorage(TokenStorage):
         added = max(missing, num_blocks // 8)
         padding = [(0, added * self._block_size), (0, 0), (0, 0)]
 
-        self._rows = tree_map(lambda pool: mx.pad(pool, padding), self._rows)
+        self._rows = _map_rows(lambda pool: mx.pad(pool, padding), self._rows)
         self._free.extend(range(num_blocks, num_blocks + added))
 
     @property
@@ -810,7 +846,7 @@ class PagedTokenStorage(TokenStorage):
         def scattered(pool: mx.array, new: mx.array) -> mx.array:
             return _scattered(pool, slots=slots, new=new)
 
-        self._rows = tree_map(scattered, self._rows, rows)
+        self._rows = _map_row_pairs(scattered, self._rows, rows)
 
     def _key_bounds(
         self, *, starts: tuple[int, ...], num_tokens: int
@@ -855,7 +891,7 @@ class PagedTokenStorage(TokenStorage):
             blocks[:, None] * self._block_size + mx.arange(self._block_size)
         ).reshape(-1)
 
-        self._rows = tree_map(lambda pool: pool[slots], self._rows)
+        self._rows = _map_rows(lambda pool: pool[slots], self._rows)
         self._tables = [
             _Table(tuple(numbers[block] for block in table.blocks), table.first)
             for table in self._tables
