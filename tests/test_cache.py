@@ -26,11 +26,13 @@ from mlx_lm.cache import (
     LayerEntry,
     ModelCache,
     PagedTokenStorage,
+    PrefixCache,
     QuantizedEncoding,
     RawKVCache,
     ShapeDtype,
     StateCache,
     StateCacheHandle,
+    StoredTokens,
     TokenStorageFactory,
     TransientTokenStorage,
     load_sequence,
@@ -84,6 +86,20 @@ def tiny_llama(sliding_window=4, hidden_size=64):
             "sliding_attention",
             "full_attention",
         ],
+    )
+    return llama.Model(args)
+
+
+def full_attention_llama(hidden_size=64):
+    args = llama.ModelArgs(
+        model_type="llama",
+        hidden_size=hidden_size,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        rms_norm_eps=1e-5,
+        vocab_size=64,
     )
     return llama.Model(args)
 
@@ -487,6 +503,13 @@ def decode_batch(
             decoding = [decoding[old] for old in remaining]
 
     return [mx.stack(output) for output in outputs], sizes
+
+
+def next_logits(model: nn.Module, cache: ModelCache, tokens: Sequence[int]) -> mx.array:
+    """Run ``tokens`` on the cache's one sequence; the logits after the last."""
+    inputs = mx.array([list(tokens)])
+    logits = model(inputs, cache=cache.allocate_tokens(num_tokens=len(tokens)))
+    return logits[0, -1]
 
 
 class TestCache(unittest.TestCase):
@@ -947,6 +970,8 @@ class TestCache(unittest.TestCase):
         # one saved.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         llama_model, wide = self.llama, self.quantizable_llama
+        # Its 9 tokens are past the 4 sinks and inside the cap.
+        capped = functools.partial(DenseTokenStorage, max_kv_size=16)
         cases = {
             "windows and full attention": (
                 llama_model,
@@ -971,6 +996,16 @@ class TestCache(unittest.TestCase):
                 lambda: llama_layers(wide, encoding=q8),
                 lambda: llama_layers(wide),
                 0.05,
+            ),
+            "capped, inside the cap": (
+                llama_model,
+                lambda: llama_model.layer_caches(
+                    dtype=mx.float32, token_storage=capped
+                ),
+                lambda: llama_model.layer_caches(
+                    dtype=mx.float32, token_storage=capped
+                ),
+                1e-5,
             ),
         }
         for name, (model, saved_layers, loaded_layers, atol) in cases.items():
@@ -1738,6 +1773,262 @@ class TestCache(unittest.TestCase):
         self.assertGreater(graph_size(sent), 0)
         mx.eval([cache.state for cache in caches], pair[0].state)
         self.assertEqual(graph_size(sent), 0)
+
+
+class TestPrefixCache(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        mx.random.seed(0)
+        cls.full_llama = full_attention_llama()
+        # Heads of 32 dims: the smallest group MLX quantizes.
+        cls.quantizable_llama = full_attention_llama(hidden_size=128)
+        cls.llama = tiny_llama()
+        cls.qwen3_next = tiny_qwen3_next()
+        mx.eval(
+            cls.full_llama.parameters(),
+            cls.quantizable_llama.parameters(),
+            cls.llama.parameters(),
+            cls.qwen3_next.parameters(),
+        )
+
+    def models(self):
+        """Each kind of model: full attention, with windows, and with states."""
+        return [
+            ("full attention", self.full_llama),
+            ("windows", self.llama),
+            ("states", self.qwen3_next),
+        ]
+
+    def storages(self) -> list[tuple[str, TokenStorageFactory]]:
+        """Dense and paged storage, and dense storage capped past the prompts'
+        sinks and lengths, which keeps no positions on their own."""
+        return [
+            ("dense", DenseTokenStorage),
+            ("paged", functools.partial(PagedTokenStorage, block_size=4)),
+            ("capped", functools.partial(DenseTokenStorage, max_kv_size=16)),
+        ]
+
+    def prefilled(
+        self,
+        model: nn.Module,
+        prompt: Sequence[int],
+        *,
+        token_storage: TokenStorageFactory = DenseTokenStorage,
+    ) -> ModelCache:
+        cache = ModelCache(
+            model.layer_caches(dtype=mx.float32, token_storage=token_storage)
+        )
+        cache.allocate_sequence()
+        next_logits(model, cache, prompt)
+        return cache
+
+    def test_restore_matches_a_cold_prefill(self):
+        prompt = list(range(3, 14))
+        for name, model in self.models():
+            for storage_name, token_storage in self.storages():
+                with self.subTest(model=name, storage=storage_name):
+                    store = PrefixCache(max_bytes=1 << 30, block_size=4)
+                    cold = self.prefilled(
+                        model, prompt[:8], token_storage=token_storage
+                    )
+                    store.keep_snapshot(prompt[:8], cache=cold, sequence=0)
+                    expected = next_logits(model, cold, prompt[8:])
+
+                    restored = ModelCache(
+                        model.layer_caches(
+                            dtype=mx.float32, token_storage=token_storage
+                        )
+                    )
+                    self.assertEqual(store.restore(prompt[:-1], cache=restored), (0, 8))
+                    logits = next_logits(model, restored, prompt[8:])
+                    self.assertTrue(mx.array_equal(logits, expected))
+
+    def test_blocks_resume_full_attention_only(self):
+        prompt = list(range(3, 14))
+        for (name, model), expected in zip(self.models(), (8, 0, 0), strict=True):
+            with self.subTest(model=name):
+                store = PrefixCache(max_bytes=1 << 30, block_size=4)
+                store.keep_blocks(
+                    prompt, cache=self.prefilled(model, prompt), sequence=0
+                )
+                restored = ModelCache(own_layers(model))
+                self.assertEqual(
+                    store.restore(prompt[:-1], cache=restored), (0, expected)
+                )
+
+    def test_snapshots_resume_inside_a_block(self):
+        prompt = list(range(3, 14))
+        # Before the snapshot, full attention also resumes at the block's end.
+        for (name, model), before in zip(self.models(), (4, 0, 0), strict=True):
+            with self.subTest(model=name):
+                store = PrefixCache(max_bytes=1 << 30, block_size=4)
+                cache = self.prefilled(model, prompt[:6])
+                store.keep_snapshot(prompt[:6], cache=cache, sequence=0)
+                restored = ModelCache(own_layers(model))
+                self.assertEqual(store.restore(prompt[:5], cache=restored), (0, before))
+                self.assertEqual(store.restore(prompt, cache=restored), (1, 6))
+
+    def test_prompts_share_blocks(self):
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        shared = list(range(3, 11))
+        sizes = []
+        for tail in ([20, 21, 22, 23], [30, 31, 32, 33]):
+            prompt = shared + tail
+            cache = self.prefilled(self.full_llama, prompt)
+            store.keep_blocks(prompt, cache=cache, sequence=0)
+            sizes.append(store.nbytes)
+        # The second prompt adds only its last block.
+        self.assertEqual(sizes[1] - sizes[0], sizes[0] // 3)
+
+    def test_eviction_keeps_chains(self):
+        first, second = list(range(3, 11)), list(range(13, 21))
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        store.keep_blocks(
+            first, cache=self.prefilled(self.full_llama, first), sequence=0
+        )
+        block_bytes = store.nbytes // 2
+
+        # Room for two blocks: the second prompt's push out the first's, the
+        # last block first, since the first block has a follower until then.
+        store = PrefixCache(max_bytes=2 * block_bytes, block_size=4)
+        for prompt in (first, second):
+            cache = self.prefilled(self.full_llama, prompt)
+            store.keep_blocks(prompt, cache=cache, sequence=0)
+        self.assertEqual(store.nbytes, 2 * block_bytes)
+        restored = ModelCache(own_layers(self.full_llama))
+        self.assertEqual(store.restore(first, cache=restored)[1], 0)
+        self.assertEqual(store.restore(second, cache=restored)[1], 8)
+
+    def test_snapshots_under_a_small_budget(self):
+        # Keeping a snapshot evicts once its blocks and it are kept: the
+        # snapshot first, then the blocks from the last.
+        prompt = list(range(3, 14))
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        cache = self.prefilled(self.full_llama, prompt[:4])
+        store.keep_blocks(prompt[:4], cache=cache, sequence=0)
+        block_bytes = store.nbytes
+
+        for max_bytes, kept in ((0, 0), (block_bytes, 4)):
+            with self.subTest(max_bytes=max_bytes):
+                store = PrefixCache(max_bytes=max_bytes, block_size=4)
+                cache = self.prefilled(self.full_llama, prompt[:10])
+                store.keep_snapshot(prompt[:10], cache=cache, sequence=0)
+                self.assertEqual(store.nbytes, max_bytes)
+                restored = ModelCache(own_layers(self.full_llama))
+                self.assertEqual(store.restore(prompt, cache=restored), (0, kept))
+
+    def test_restores_count_as_use(self):
+        prompts = [list(range(3, 11)), list(range(13, 21)), list(range(23, 31))]
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        store.keep_blocks(
+            prompts[0], cache=self.prefilled(self.full_llama, prompts[0]), sequence=0
+        )
+        block_bytes = store.nbytes // 2
+
+        store = PrefixCache(max_bytes=4 * block_bytes, block_size=4)
+        for prompt in prompts[:2]:
+            store.keep_blocks(
+                prompt, cache=self.prefilled(self.full_llama, prompt), sequence=0
+            )
+        restored = ModelCache(own_layers(self.full_llama))
+        store.restore(prompts[0], cache=restored)
+        store.keep_blocks(
+            prompts[2], cache=self.prefilled(self.full_llama, prompts[2]), sequence=0
+        )
+        lengths = [store.restore(prompt, cache=restored)[1] for prompt in prompts]
+        self.assertEqual(lengths, [8, 0, 8])
+
+    def test_blocks_kept_in_two_encodings(self):
+        # As written until 6 tokens, then 8 bits: the first block is kept before
+        # the switch, the second after.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        token_storage = functools.partial(
+            DenseTokenStorage, encoding_policy=EncodingPolicy(q8, from_length=6)
+        )
+        model = self.quantizable_llama
+        prompt = list(range(3, 14))
+
+        def new_cache() -> ModelCache:
+            return ModelCache(
+                model.layer_caches(dtype=mx.float32, token_storage=token_storage)
+            )
+
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        cold = new_cache()
+        cold.allocate_sequence()
+        next_logits(model, cold, prompt[:4])
+        store.keep_blocks(prompt[:4], cache=cold, sequence=0)
+        next_logits(model, cold, prompt[4:8])
+        store.keep_blocks(prompt[:8], cache=cold, sequence=0)
+        expected = next_logits(model, cold, prompt[8:])
+
+        restored = new_cache()
+        self.assertEqual(store.restore(prompt[:-1], cache=restored), (0, 8))
+        self.assertEqual(restored.storages[0].encoding, q8)
+        logits = next_logits(model, restored, prompt[8:])
+        # Converted as the cold storage converted its own rows: exactly.
+        self.assertTrue(mx.array_equal(logits, expected))
+
+    def test_refusals(self):
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        prompt = list(range(3, 11))
+        cache = self.prefilled(self.llama, prompt)
+        with self.assertRaises(ValueError):
+            store.keep_snapshot(prompt[:5], cache=cache, sequence=0)
+        with self.assertRaises(ValueError):
+            store.keep_blocks(prompt + [1, 2, 3, 4], cache=cache, sequence=0)
+        with self.assertRaises(ValueError):
+            PrefixCache(max_bytes=-1)
+        with self.assertRaises(ValueError):
+            PrefixCache(max_bytes=0, block_size=0)
+
+    def test_rows_in_pieces(self):
+        def new_cache() -> ModelCache:
+            layer = KVCache(
+                num_heads=1,
+                key_dim=4,
+                dtype=mx.float32,
+                token_storage=DenseTokenStorage,
+            )
+            return ModelCache([layer])
+
+        cache = new_cache()
+        cache.allocate_sequence()
+        keys = mx.random.normal((1, 1, 6, 4))
+        cache.allocate_tokens(num_tokens=6)[0].update_and_fetch(keys, keys)
+        (storage,) = cache.storages
+
+        def pieces(ranges: tuple[tuple[int, int], ...]) -> StoredTokens:
+            parts = [
+                storage.read_positions(0, start=start, stop=stop)
+                for start, stop in ranges
+            ]
+            return StoredTokens(
+                ranges=ranges,
+                rows=tuple(part.rows[0] for part in parts),
+                encodings=tuple(part.encodings[0] for part in parts),
+            )
+
+        # Adjacent pieces of a live range write as the range does.
+        other = new_cache()
+        other.add_sequence([pieces(((0, 2), (2, 6)))], length=6)
+        (copied,) = other.read_sequence(0)
+        (copied_keys,) = copied.rows[0]["keys"]
+        self.assertTrue(mx.array_equal(copied_keys, keys))
+        with self.assertRaises(ValueError):
+            new_cache().add_sequence([pieces(((0, 2), (3, 6)))], length=6)
+
+        # A window keeps only some positions: it gives none on their own.
+        windowed = KVCache(
+            num_heads=1,
+            key_dim=4,
+            dtype=mx.float32,
+            window=4,
+            token_storage=DenseTokenStorage,
+        )
+        (windowed_storage,) = windowed.storages
+        self.assertIsNone(windowed_storage.read_positions(0, start=0, stop=2))
 
 
 if __name__ == "__main__":

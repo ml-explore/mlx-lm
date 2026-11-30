@@ -66,9 +66,16 @@ class Storage(abc.ABC):
     def read_sequence(self, sequence: int, *, length: int) -> Any:
         """What the storage keeps of ``sequence``, which holds ``length`` tokens."""
 
+    def read_positions(self, sequence: int, *, start: int, stop: int) -> Any | None:
+        """Positions ``start`` to ``stop - 1`` of ``sequence``, if the storage keeps
+        every position; None if it keeps only some of them, or a state."""
+        del sequence, start, stop
+        return None
+
     @abc.abstractmethod
     def write_sequence(self, sequence: int, *, contents: Any, length: int) -> None:
-        """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them."""
+        """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them, or
+        as pieces from ``read_positions`` that cover them."""
 
     @property
     @abc.abstractmethod

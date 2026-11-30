@@ -34,6 +34,7 @@ from mlx_lm.cache.model_cache import (
     ModelCache,
     ModelCacheHandle,
 )
+from mlx_lm.cache.prefix_cache import PrefixCache
 from mlx_lm.cache.state_cache import StateCache, StateCacheHandle, StateStorage
 
 __all__ = [
@@ -67,6 +68,7 @@ __all__ = [
     "HandleEntry",
     "ModelCacheHandle",
     "ModelCache",
+    "PrefixCache",
     "read_metadata",
     "save_sequence",
     "load_sequence",
