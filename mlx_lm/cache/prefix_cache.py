@@ -61,25 +61,28 @@ def _concatenated(pieces: Sequence[StoredTokens]) -> StoredTokens:
 
 
 def _arrays(value: Any) -> list[mx.array]:
-    """The arrays in what storages read: dataclasses, dicts and tuples of them."""
+    """The arrays in what storages read: dataclasses, dicts, lists and tuples of
+    them, at any depth."""
     if isinstance(value, mx.array):
         return [value]
     if dataclasses.is_dataclass(value):
-        value = [getattr(value, field.name) for field in dataclasses.fields(value)]
+        parts = [getattr(value, field.name) for field in dataclasses.fields(value)]
     elif isinstance(value, dict):
-        value = list(value.values())
-    if isinstance(value, (list, tuple)):
-        return [array for part in value for array in _arrays(part)]
-    return []
+        parts = list(value.values())
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        return []
+    return [array for part in parts for array in _arrays(part)]
 
 
 @dataclasses.dataclass(frozen=True)
 class _Snapshot:
-    """Where a kept snapshot ends, and how many blocks before it a restore
-    needs: none when no storage keeps every position."""
+    """Where a kept snapshot ends, and the longest its sequence had been, which
+    bounds the rollbacks of a restore."""
 
     length: int
-    num_blocks: int
+    longest: int
 
 
 class _LeastRecentlyUsed:
@@ -88,35 +91,37 @@ class _LeastRecentlyUsed:
 
     def __init__(self, *, max_bytes: int):
         self._max_bytes = max_bytes
-        self._values: collections.OrderedDict[bytes, Any] = collections.OrderedDict()
-        self._sizes: dict[bytes, int] = {}
+        # Each value with its size, the least recently used first.
+        self._items: collections.OrderedDict[bytes, tuple[Any, int]] = (
+            collections.OrderedDict()
+        )
         self._nbytes = 0
 
     def __contains__(self, key: bytes) -> bool:
-        return key in self._values
+        return key in self._items
 
     def __getitem__(self, key: bytes) -> Any:
-        return self._values[key]
+        value, _ = self._items[key]
+        return value
 
     def add(self, key: bytes, value: Any, *, nbytes: int) -> None:
-        self._values[key] = value
-        self._sizes[key] = nbytes
+        self._items[key] = (value, nbytes)
         self._nbytes += nbytes
 
     def use(self, keys: Sequence[bytes]) -> None:
         """Mark those of ``keys`` that are kept used, the last of them most
         recently."""
         for key in keys:
-            if key in self._values:
-                self._values.move_to_end(key)
+            if key in self._items:
+                self._items.move_to_end(key)
 
     def evict(self) -> list[bytes]:
         """Drop the least recently used values until the budget holds; return
         their keys."""
         evicted = []
         while self._nbytes > self._max_bytes:
-            key, _ = self._values.popitem(last=False)
-            self._nbytes -= self._sizes.pop(key)
+            key, (_, nbytes) = self._items.popitem(last=False)
+            self._nbytes -= nbytes
             evicted.append(key)
         return evicted
 
@@ -155,9 +160,8 @@ class PrefixCache:
         token to have one to forward."""
         block_keys = _block_keys(tokens, block_size=self._block_size)
         blocks = self._kept_blocks(block_keys)
-        snapshot, length = self._longest_snapshot(
-            tokens, block_keys=block_keys, num_kept=len(blocks)
-        )
+        snapshot = self._longest_snapshot(tokens, block_keys=block_keys)
+        length = 0 if snapshot is None else self._snapshots[snapshot].length
         # Blocks alone resume a prefix when they keep every storage.
         resumable = bool(blocks) and all(
             part is not None for part in self._entries[blocks[-1]]
@@ -169,7 +173,10 @@ class PrefixCache:
 
         blocks = blocks[: length // self._block_size]
         contents = self._contents(cache, blocks=blocks, snapshot=snapshot)
-        sequence = cache.add_sequence(contents, length=length)
+        # A snapshot's sequence may have rolled back: the restore rolls back no
+        # further than it could.
+        longest = length if snapshot is None else self._snapshots[snapshot].longest
+        sequence = cache.add_sequence(contents, length=length, longest=longest)
         self._use(blocks, snapshot=snapshot)
         return sequence, length
 
@@ -203,16 +210,8 @@ class PrefixCache:
         self._add_blocks(block_keys, cache=cache, sequence=sequence)
         key = _snapshot_key(tokens, block_keys=block_keys, block_size=self._block_size)
         if key not in self._entries:
-            # A storage keeps every position when its blocks are kept: a restore
-            # then needs them.
-            kept_blocks = any(block in self._entries for block in block_keys)
-            num_blocks = len(block_keys) if kept_blocks else 0
-            self._add_snapshot(
-                key,
-                _Snapshot(length=length, num_blocks=num_blocks),
-                cache=cache,
-                sequence=sequence,
-            )
+            snapshot = _Snapshot(length=length, longest=cache.longest[sequence])
+            self._add_snapshot(key, snapshot, cache=cache, sequence=sequence)
         # Evicting only now leaves every key this keeps to mark used.
         self._use(block_keys, snapshot=key)
         self._evict()
@@ -231,11 +230,12 @@ class PrefixCache:
         return kept
 
     def _longest_snapshot(
-        self, tokens: Sequence[int], *, block_keys: Sequence[bytes], num_kept: int
-    ) -> tuple[bytes | None, int]:
-        """The longest kept snapshot of a prefix of ``tokens`` that needs at most
-        the first ``num_kept`` blocks of ``block_keys``, the keys of the full
-        blocks of ``tokens``; and its length. None and 0 if there is none."""
+        self, tokens: Sequence[int], *, block_keys: Sequence[bytes]
+    ) -> bytes | None:
+        """The key of the longest kept snapshot of a prefix of ``tokens``, whose
+        full blocks have ``block_keys``; None if there is none. Its blocks are
+        kept too, if they hold anything: a snapshot is marked used before its
+        blocks, so it goes first."""
         lengths = {snapshot.length for snapshot in self._snapshots.values()}
         for length in sorted(lengths, reverse=True):
             if length > len(tokens):
@@ -243,10 +243,9 @@ class PrefixCache:
             key = _snapshot_key(
                 tokens[:length], block_keys=block_keys, block_size=self._block_size
             )
-            snapshot = self._snapshots.get(key)
-            if snapshot is not None and snapshot.num_blocks <= num_kept:
-                return key, length
-        return None, 0
+            if key in self._snapshots:
+                return key
+        return None
 
     def _contents(
         self, cache: ModelCache, *, blocks: Sequence[bytes], snapshot: bytes | None

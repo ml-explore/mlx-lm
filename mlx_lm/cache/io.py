@@ -98,6 +98,7 @@ def save_sequence(
     layout = {
         "version": _VERSION,
         "length": cache.lengths[sequence],
+        "longest": cache.longest[sequence],
         "storages": storages,
     }
     mx.save_safetensors(
@@ -148,12 +149,13 @@ def load_sequence(cache: ModelCache, file_name: str) -> int:
             else:
                 contents.append(_rows(storage, arrays, index=index))
         length = layout["length"]
+        longest = layout["longest"]
     except KeyError as error:
         raise ValueError(
             f"{file_name} has no {error}: it isn't a whole saved sequence."
         ) from error
 
-    sequence = cache.add_sequence(contents, length=length)
+    sequence = cache.add_sequence(contents, length=length, longest=longest)
     # Loading is lazy: read the file before it can change.
     mx.eval(cache.state)
     return sequence

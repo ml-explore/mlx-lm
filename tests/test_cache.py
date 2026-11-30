@@ -1027,6 +1027,33 @@ class TestCache(unittest.TestCase):
                 got = model(step, cache=loaded.allocate_tokens(num_tokens=1))
                 self.assertTrue(mx.allclose(want, got, atol=atol))
 
+    def test_copies_keep_the_rollback_room(self):
+        # After a rollback a window no longer holds the rows a deeper rollback
+        # would need: a copy and a load roll back no further than the source.
+        model = self.llama
+        source = ModelCache(llama_layers(model, max_rollback=2))
+        source.allocate_sequence()
+        model(mx.array(tokens(1, 10)), cache=source.allocate_tokens(num_tokens=10))
+        model(mx.array(tokens(1, 2)), cache=source.allocate_tokens(num_tokens=2))
+        source.rollback((2,))
+        self.assertEqual((source.lengths, source.longest), ((10,), (12,)))
+
+        copied = ModelCache(llama_layers(model, max_rollback=2))
+        copied.copy_sequence_from(source, sequence=0)
+        with tempfile.TemporaryDirectory() as directory:
+            file_name = os.path.join(directory, "sequence.safetensors")
+            save_sequence(source, file_name, sequence=0)
+            loaded = ModelCache(llama_layers(model, max_rollback=2))
+            load_sequence(loaded, file_name)
+        for name, cache in (("copied", copied), ("loaded", loaded)):
+            with self.subTest(name):
+                self.assertEqual(cache.longest, (12,))
+                with self.assertRaises(ValueError):
+                    cache.rollback((1,))
+
+        with self.assertRaises(ValueError):
+            loaded.add_sequence(source.read_sequence(0), length=10, longest=9)
+
     def test_saved_sequence_refusals(self):
         with tempfile.TemporaryDirectory() as directory:
             file_name = os.path.join(directory, "sequence.safetensors")
@@ -1938,6 +1965,24 @@ class TestPrefixCache(unittest.TestCase):
         )
         lengths = [store.restore(prompt, cache=restored)[1] for prompt in prompts]
         self.assertEqual(lengths, [8, 0, 8])
+
+    def test_restores_keep_the_rollback_room(self):
+        # A snapshot after a rollback restores no deeper rollback than its
+        # sequence could make.
+        token_storage = functools.partial(DenseTokenStorage, max_rollback=2)
+        prompt = list(range(3, 15))
+        cache = self.prefilled(self.llama, prompt[:12], token_storage=token_storage)
+        cache.rollback((2,))
+        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        store.keep_snapshot(prompt[:10], cache=cache, sequence=0)
+
+        restored = ModelCache(
+            self.llama.layer_caches(dtype=mx.float32, token_storage=token_storage)
+        )
+        self.assertEqual(store.restore(prompt[:10], cache=restored), (0, 10))
+        self.assertEqual(restored.longest, (12,))
+        with self.assertRaises(ValueError):
+            restored.rollback((1,))
 
     def test_blocks_kept_in_two_encodings(self):
         # As written until 6 tokens, then 8 bits: the first block is kept before
