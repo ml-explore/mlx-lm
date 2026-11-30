@@ -40,7 +40,9 @@ class StateStorage(Storage):
 
     def read_sequence(self, sequence: int, *, length: int) -> tuple[mx.array, ...]:
         del length
-        return tuple(state[sequence : sequence + 1] for state in self._states)
+        # Copies, not views: a view kept elsewhere holds every sequence's states.
+        index = mx.array([sequence])
+        return tuple(mx.take(state, index, axis=0) for state in self._states)
 
     def write_sequence(
         self, sequence: int, *, contents: tuple[mx.array, ...], length: int

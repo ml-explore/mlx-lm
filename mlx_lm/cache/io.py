@@ -44,16 +44,21 @@ def read_metadata(file_name: str) -> dict[str, str]:
     return {key: value for key, value in metadata.items() if key != _LAYOUT_KEY}
 
 
-def _rows_layout(part: StoredTokens) -> dict[str, Any]:
-    """How a token storage's rows are saved: everything but the arrays."""
-    encoding = part.encoding
+def _encoding_layout(encoding: Encoding) -> list[Any]:
+    """How an encoding is saved: its class name and fields."""
     if type(encoding) not in _ENCODINGS.values():
         raise ValueError(f"Rows in {encoding} can't be saved.")
-    first = part.rows[0] if part.rows else {}
+    return [type(encoding).__name__, dataclasses.asdict(encoding)]
+
+
+def _rows_layout(part: StoredTokens) -> dict[str, Any]:
+    """How a token storage's rows are saved: everything but the arrays."""
     return {
         "ranges": [list(span) for span in part.ranges],
-        "encoding": [type(encoding).__name__, dataclasses.asdict(encoding)],
-        "leaves": {name: len(encoded) for name, encoded in first.items()},
+        "encodings": [_encoding_layout(encoding) for encoding in part.encodings],
+        "leaves": [
+            {name: len(encoded) for name, encoded in rows.items()} for rows in part.rows
+        ],
     }
 
 
@@ -100,19 +105,21 @@ def save_sequence(
     )
 
 
+def _encoding(name: str, fields: dict[str, Any]) -> Encoding:
+    """The encoding ``_encoding_layout`` saved."""
+    if name not in _ENCODINGS:
+        raise ValueError(f"Rows in {name} can't be loaded.")
+    return _ENCODINGS[name](**fields)
+
+
 def _rows(
     storage: dict[str, Any], arrays: Mapping[str, mx.array], *, index: int
 ) -> StoredTokens:
     """A token storage's saved rows, as ``_rows_layout`` described them."""
-    encoding_name, fields = storage["encoding"]
-    if encoding_name not in _ENCODINGS:
-        raise ValueError(f"Rows in {encoding_name} can't be loaded.")
-    encoding: Encoding = _ENCODINGS[encoding_name](**fields)
-
     rows = []
-    for range_index, _ in enumerate(storage["ranges"]):
+    for range_index, leaves in enumerate(storage["leaves"]):
         range_rows = {}
-        for name, count in storage["leaves"].items():
+        for name, count in leaves.items():
             prefix = f"{index}.{range_index}.{name}"
             range_rows[name] = tuple(
                 arrays[f"{prefix}.{leaf}"] for leaf in range(count)
@@ -122,7 +129,9 @@ def _rows(
     return StoredTokens(
         ranges=tuple((start, stop) for start, stop in storage["ranges"]),
         rows=tuple(rows),
-        encoding=encoding,
+        encodings=tuple(
+            _encoding(name, fields) for name, fields in storage["encodings"]
+        ),
     )
 
 

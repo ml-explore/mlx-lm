@@ -58,14 +58,26 @@ def _map_row_pairs(
     return mapped
 
 
+def _joined_ranges(ranges: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """``ranges`` with each run of adjacent ones made one."""
+    joined: list[tuple[int, int]] = []
+    for start, stop in ranges:
+        if joined and joined[-1][1] == start:
+            first, _ = joined.pop()
+            joined.append((first, stop))
+        else:
+            joined.append((start, stop))
+    return tuple(joined)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class StoredTokens:
     """A sequence's tokens as a token storage keeps them: the rows of each live
-    range, encoded as ``encoding``."""
+    range, or of adjacent pieces of one, each range in its encoding."""
 
     ranges: tuple[tuple[int, int], ...]
     rows: tuple[dict[str, Encoded], ...]
-    encoding: Encoding
+    encodings: tuple[Encoding, ...]
 
 
 class TokenStorage(Storage):
@@ -123,14 +135,24 @@ class TokenStorage(Storage):
         self._encoding: Encoding = IdentityEncoding()
 
     def read_sequence(self, sequence: int, *, length: int) -> StoredTokens:
-        ranges = tuple(self._live_ranges(length))
+        ranges = self._live_ranges(length)
         return StoredTokens(
             ranges=ranges,
             rows=tuple(
                 self.read_rows(sequence, start=start, stop=stop)
                 for start, stop in ranges
             ),
-            encoding=self._encoding,
+            encodings=(self._encoding,) * len(ranges),
+        )
+
+    def read_positions(
+        self, sequence: int, *, start: int, stop: int
+    ) -> StoredTokens | None:
+        if self._window is not None:
+            return None
+        rows = self.read_rows(sequence, start=start, stop=stop)
+        return StoredTokens(
+            ranges=((start, stop),), rows=(rows,), encodings=(self._encoding,)
         )
 
     def write_sequence(
@@ -140,29 +162,35 @@ class TokenStorage(Storage):
             raise ValueError(
                 f"A token storage takes StoredTokens, not {type(contents).__name__}."
             )
-        if contents.ranges != tuple(self._live_ranges(length)):
+        if _joined_ranges(contents.ranges) != self._live_ranges(length):
             raise ValueError(
                 f"Rows of positions {contents.ranges} are not what a sequence of "
                 f"{length} tokens keeps here."
             )
         # Check the rows as written before the policy re-encodes what's stored.
         decoded = [
-            {name: contents.encoding.decode(array) for name, array in rows.items()}
-            for rows in contents.rows
+            {name: encoding.decode(stored) for name, stored in rows.items()}
+            for rows, encoding in zip(contents.rows, contents.encodings, strict=True)
         ]
         for (start, stop), rows in zip(contents.ranges, decoded, strict=True):
             self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
 
         self._apply_policy(length)
-        for (start, _), rows, decoded_rows in zip(
-            contents.ranges, contents.rows, decoded, strict=True
+        encoded = []
+        for rows, decoded_rows, encoding in zip(
+            contents.rows, decoded, contents.encodings, strict=True
         ):
-            if contents.encoding != self._encoding:
+            # Rows kept before a policy changed the encoding convert as stored
+            # rows do.
+            if encoding != self._encoding:
                 rows = {
                     name: self._encoding.encode(array)
                     for name, array in decoded_rows.items()
                 }
-            self._place(sequence, start=start, rows=rows)
+            encoded.append(rows)
+        self._write_sequence(
+            sequence, ranges=contents.ranges, rows=tuple(encoded), length=length
+        )
 
     def write(
         self,
@@ -244,15 +272,15 @@ class TokenStorage(Storage):
         """The first positions kept besides the window."""
         return self._num_sinks
 
-    def _live_ranges(self, length: int) -> list[tuple[int, int]]:
-        """The positions a sequence of ``length`` tokens may still need: all of
-        them, or the sinks and what a rollback can bring back."""
+    def _live_ranges(self, length: int) -> tuple[tuple[int, int], ...]:
+        """The positions a sequence of ``length`` tokens may still need, in ranges
+        apart: all of them, or the sinks and what a rollback can bring back."""
         if self._window is None:
-            return [(0, length)]
+            return ((0, length),)
         recent = length - self._window - self._max_rollback
         ranges = [(0, min(self._num_sinks, length))]
         ranges.append((max(self._num_sinks, recent, 0), length))
-        return [(start, stop) for start, stop in ranges if stop > start]
+        return _joined_ranges([(start, stop) for start, stop in ranges if stop > start])
 
     def _check_rows(
         self, rows: Mapping[str, mx.array], *, num_sequences: int, num_tokens: int
@@ -295,8 +323,16 @@ class TokenStorage(Storage):
         """Replace every stored array with what ``converted`` makes of it."""
 
     @abc.abstractmethod
-    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
-        """Make ``rows`` the positions of ``sequence`` from ``start``."""
+    def _write_sequence(
+        self,
+        sequence: int,
+        *,
+        ranges: tuple[tuple[int, int], ...],
+        rows: tuple[dict[str, Encoded], ...],
+        length: int,
+    ) -> None:
+        """``write_sequence``, after the rows are checked and encoded: the rows
+        of each range, which together are the live ranges of ``length`` tokens."""
 
     @abc.abstractmethod
     def _write(
@@ -490,12 +526,25 @@ class DenseTokenStorage(TokenStorage):
     def _convert_rows(self, converted: Callable[[Encoded], Encoded]) -> None:
         self._rows = {name: converted(rows) for name, rows in self._rows.items()}
 
-    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
-        num_tokens = _num_tokens(rows)
+    def _write_sequence(
+        self,
+        sequence: int,
+        *,
+        ranges: tuple[tuple[int, int], ...],
+        rows: tuple[dict[str, Encoded], ...],
+        length: int,
+    ) -> None:
         # Only grow: the other sequences may need more slots than this one.
-        needed, target = self._slots_for(start + num_tokens)
+        needed, target = self._slots_for(length)
         if self._num_slots < needed:
             self._resize(num_sequences=self._num_sequences, num_slots=target)
+        for (start, _), range_rows in zip(ranges, rows, strict=True):
+            self._place(sequence, start=start, rows=range_rows)
+
+    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
+        """Write ``rows`` as the positions of ``sequence`` from ``start``, into
+        slots it has."""
+        num_tokens = _num_tokens(rows)
 
         def write(stored: mx.array, new: mx.array) -> mx.array:
             # Straight into the buffer: rows made from a view of it would copy
@@ -813,15 +862,22 @@ class PagedTokenStorage(TokenStorage):
     def _convert_rows(self, converted: Callable[[Encoded], Encoded]) -> None:
         self._rows = {name: converted(pool) for name, pool in self._rows.items()}
 
-    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
-        num_tokens = _num_tokens(rows)
+    def _write_sequence(
+        self,
+        sequence: int,
+        *,
+        ranges: tuple[tuple[int, int], ...],
+        rows: tuple[dict[str, Encoded], ...],
+        length: int,
+    ) -> None:
         self._free.extend(self._tables[sequence].blocks)
-
-        first = start // self._block_size
-        last = math.ceil((start + num_tokens) / self._block_size)
+        # Without sinks the live positions are one range, from the first piece.
+        first = ranges[0][0] // self._block_size if ranges else 0
+        last = math.ceil(length / self._block_size)
         table = _Table(self._allocate(last - first), first)
         self._tables[sequence] = table
-        self._scatter((table,), starts=(start,), rows=rows)
+        for (start, _), range_rows in zip(ranges, rows, strict=True):
+            self._scatter((table,), starts=(start,), rows=range_rows)
 
     def _allocate(self, count: int) -> tuple[int, ...]:
         if count <= 0:
@@ -962,8 +1018,15 @@ class TransientTokenStorage(TokenStorage):
         del converted
         raise ValueError("A transient storage keeps rows as given.")
 
-    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
-        del sequence, start, rows
+    def _write_sequence(
+        self,
+        sequence: int,
+        *,
+        ranges: tuple[tuple[int, int], ...],
+        rows: tuple[dict[str, Encoded], ...],
+        length: int,
+    ) -> None:
+        del sequence, ranges, rows, length
         raise ValueError("A transient storage holds one forward; it takes no copies.")
 
     def _write(
