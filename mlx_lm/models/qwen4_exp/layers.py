@@ -308,7 +308,7 @@ class Attention(nn.Module):
             mask = sparse
         # Keep the indexer cache in the graph: within the budget nothing reads
         # its keys.
-        kv_cache.depends_on(idx_cache.keys)
+        kv_cache.depends_on(*idx_cache.keys)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=kv_cache, scale=self.scale, mask=mask

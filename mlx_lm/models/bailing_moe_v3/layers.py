@@ -4,9 +4,9 @@ import mlx.core as mx
 from mlx import nn
 
 from mlx_lm.cache import (
-    KVCache,
-    KVCacheHandle,
     LayerEntry,
+    RawKVCache,
+    RawKVCacheHandle,
     ShapeDtype,
     StateCache,
     StateCacheHandle,
@@ -237,7 +237,7 @@ class BailingMLA(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         batch, length, _ = x.shape
         if self.q_lora_rank is None:
@@ -296,14 +296,13 @@ class BailingMLA(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
+    ) -> RawKVCache:
         """The latent as keys and the rope keys as values."""
-        return KVCache(
+        return RawKVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 
@@ -400,7 +399,7 @@ class BailingDecoderLayer(nn.Module):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: KVCacheHandle | StateCacheHandle,
+        cache: RawKVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         hidden = x + self.attention(self.input_layernorm(x), mask=mask, cache=cache)
         return hidden + self.mlp(self.post_attention_layernorm(hidden))

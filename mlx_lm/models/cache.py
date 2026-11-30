@@ -892,11 +892,12 @@ def key_cache_handle(cache: Any) -> Any:
 
 class _LegacyKeyCache:
     """A legacy KVCache, or a batch of them, holding an indexer's keys beside
-    zero-width values."""
+    zero-width values. The keys come as a ``KeyCacheHandle`` gives unencoded
+    ones: a tuple of one array."""
 
     def __init__(self, cache: Any):
         self._cache = cache
-        self._keys: mx.array | None = None
+        self._keys: tuple[mx.array] | None = None
 
     @property
     def offset(self) -> Any:
@@ -906,35 +907,38 @@ class _LegacyKeyCache:
     def left_padding(self) -> mx.array | None:
         return getattr(self._cache, "left_padding", None)
 
-    def update_and_fetch(self, keys: mx.array) -> mx.array:
+    def update_and_fetch(self, keys: mx.array) -> tuple[mx.array]:
         no_values = mx.zeros((*keys.shape[:-1], 0), keys.dtype)
         keys, values = self._cache.update_and_fetch(keys, no_values)
         # Nothing reads the values: a tie to the keys evaluates them too.
-        self._keys = mx.depends(keys, values)
+        self._keys = (mx.depends(keys, values),)
         return self._keys
 
     @property
-    def keys(self) -> mx.array:
+    def keys(self) -> tuple[mx.array]:
         if self._keys is None:
             raise ValueError("No keys were written in this forward yet.")
         return self._keys
 
     @property
     def num_keys(self) -> int:
-        return self.keys.shape[2]
+        (keys,) = self.keys
+        return keys.shape[2]
 
     def scores(
         self,
         queries: mx.array,
-        keys: mx.array,
+        keys: tuple[mx.array],
         *,
         start: int = 0,
         stop: int | None = None,
     ) -> mx.array:
+        (keys,) = keys
         block = keys[:, :, start:stop].astype(queries.dtype)
         return queries @ block.swapaxes(-1, -2)
 
-    def decode(self, keys: mx.array) -> mx.array:
+    def decode(self, keys: tuple[mx.array]) -> mx.array:
+        (keys,) = keys
         return keys
 
 

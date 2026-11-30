@@ -4,7 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
+from mlx_lm.cache import Mask, RawKVCache, RawKVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.plamo.config import ModelArgs
@@ -56,7 +56,7 @@ class Attention(nn.Module):
         hidden_states: mx.array,
         *,
         attention_mask: Mask | None = None,
-        cache: KVCacheHandle,
+        cache: RawKVCacheHandle,
     ) -> mx.array:
         bsz, q_len, _ = hidden_states.shape
 
@@ -122,7 +122,7 @@ class PlamoDecoderLayer(nn.Module):
         hidden_states: mx.array,
         *,
         attention_mask: Mask | None = None,
-        cache: KVCacheHandle,
+        cache: RawKVCacheHandle,
     ) -> mx.array:
         # from LlamaDecoder
         residual = hidden_states
@@ -144,12 +144,11 @@ class PlamoDecoderLayer(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
-        return KVCache(
+    ) -> RawKVCache:
+        return RawKVCache(
             num_heads=self.self_attn.k_num_heads,
             key_dim=self.self_attn.qk_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 

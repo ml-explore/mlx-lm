@@ -27,6 +27,7 @@ from mlx_lm.cache import (
     ModelCache,
     PagedTokenStorage,
     QuantizedEncoding,
+    RawKVCache,
     ShapeDtype,
     StateCache,
     StateCacheHandle,
@@ -1310,31 +1311,6 @@ class TestCache(unittest.TestCase):
             decoded = index_handle.decode(stored)
             self.assertTrue(mx.allclose(decoded, all_keys, atol=keys_atol))
 
-        # Keys in an encoding no kernel reads are decoded, then scored.
-        class Halves(Encoding):
-            def encode(self, array: mx.array) -> mx.array:
-                return array.astype(mx.float16)
-
-            def decode(self, rows: mx.array) -> mx.array:
-                return rows.astype(mx.float32)
-
-        halves_storage = functools.partial(
-            DenseTokenStorage, encoding_policy=EncodingPolicy(Halves())
-        )
-        halves = KeyCache(
-            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=halves_storage
-        )
-        halves_cache = ModelCache([halves])
-        halves_cache.allocate_sequence()
-        (handle,) = halves_cache.allocate_tokens(num_tokens=2)
-        keys = mx.random.normal((1, 1, 2, 4))
-        stored = handle.update_and_fetch(keys)
-        queries = mx.random.normal((1, 1, 2, 4))
-        halved = keys.astype(mx.float16).astype(mx.float32)
-        expected = queries @ halved.swapaxes(-1, -2)
-        scores = handle.scores(queries, stored)
-        self.assertTrue(mx.allclose(scores, expected, atol=1e-5))
-
     def test_policy_converts_stored_rows(self):
         # The switch to 8 bits re-encodes the rows stored before it.
         q8 = QuantizedEncoding(bits=8, group_size=32)
@@ -1369,28 +1345,29 @@ class TestCache(unittest.TestCase):
         with self.assertRaises(ValueError):
             transient.write(rows, starts=(0,), num_tokens=1)
 
-    def test_read_by_model_refuses_encodings(self):
-        # A layer that reads its keys and values itself keeps them as written.
+    def test_raw_cache_refuses_encodings(self):
+        # A layer that reads its keys and values itself gets them as written.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         for policy in (EncodingPolicy(q8), EncodingPolicy(q8, from_length=5000)):
             token_storage = functools.partial(DenseTokenStorage, encoding_policy=policy)
             with self.subTest(policy=policy), self.assertRaises(ValueError):
-                KVCache(
+                RawKVCache(
                     num_heads=1,
                     key_dim=32,
                     dtype=mx.float32,
-                    read_by_model=True,
                     token_storage=token_storage,
                 )
 
-        layer = KVCache(
-            num_heads=1,
-            key_dim=32,
-            dtype=mx.float32,
-            read_by_model=True,
-            token_storage=DenseTokenStorage,
+        layer = RawKVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=DenseTokenStorage
         )
-        self.assertEqual(layer.storages[0].encoding, IdentityEncoding())
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        (handle,) = cache.allocate_tokens(num_tokens=3)
+        keys = mx.random.normal((1, 1, 3, 32))
+        fetched_keys, fetched_values = handle.update_and_fetch(keys, 2 * keys)
+        self.assertTrue(mx.array_equal(fetched_keys, keys))
+        self.assertTrue(mx.array_equal(fetched_values, 2 * keys))
 
     def test_storage_arguments_are_checked(self):
         rows = {"keys": ShapeDtype((1, 4), dtype=mx.float32)}

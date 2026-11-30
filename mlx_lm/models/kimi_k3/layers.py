@@ -8,9 +8,9 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
-    KVCache,
-    KVCacheHandle,
     LayerEntry,
+    RawKVCache,
+    RawKVCacheHandle,
     ShapeDtype,
     StateCache,
     StateCacheHandle,
@@ -295,7 +295,7 @@ class KimiK3MLAAttention(nn.Module):
             )
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -344,14 +344,13 @@ class KimiK3MLAAttention(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
+    ) -> RawKVCache:
         """The latent as keys and the rope keys as values."""
-        return KVCache(
+        return RawKVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 
@@ -541,7 +540,7 @@ class KimiK3DecoderLayer(nn.Module):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: KVCacheHandle | StateCacheHandle,
+        cache: RawKVCacheHandle | StateCacheHandle,
         blocks: ResidualBlocks | None = None,
     ) -> Tuple[mx.array, Optional[ResidualBlocks]]:
         if not self.use_attn_res:

@@ -6,10 +6,10 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
-    KVCache,
-    KVCacheHandle,
     Mask,
     ModelCacheHandle,
+    RawKVCache,
+    RawKVCacheHandle,
     TokenStorageFactory,
 )
 from mlx_lm.layers.attention import scaled_dot_product_attention
@@ -47,7 +47,7 @@ class RoPEAttention(nn.Module):
         self.out_proj = nn.Linear(dims, dims)
 
     def __call__(
-        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: Mask | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         qkv = self.Wqkv(x)
         queries, keys, values = mx.split(qkv, 3, axis=-1)
@@ -120,7 +120,7 @@ class ParallelBlock(nn.Module):
         self.moe = MOE(config, dims, mlp_dims)
 
     def __call__(
-        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: Mask | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         h = self.ln(x)
         attn_h = self.mixer(h, mask=mask, cache=cache)
@@ -129,12 +129,11 @@ class ParallelBlock(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
-        return KVCache(
+    ) -> RawKVCache:
+        return RawKVCache(
             num_heads=self.mixer.num_heads,
             key_dim=self.mixer.head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 

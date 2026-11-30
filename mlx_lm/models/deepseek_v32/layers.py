@@ -10,8 +10,8 @@ from mlx.nn.layers.distributed import sum_gradients
 from mlx_lm.cache import (
     KeyCache,
     KeyCacheHandle,
-    KVCache,
-    KVCacheHandle,
+    RawKVCache,
+    RawKVCacheHandle,
     TokenStorageFactory,
 )
 from mlx_lm.layers.attention import (
@@ -135,11 +135,11 @@ class Indexer(nn.Module):
 
 
 def tie_index_cache(
-    attention_cache: KVCacheHandle, index_cache: KeyCacheHandle
+    attention_cache: RawKVCacheHandle, index_cache: KeyCacheHandle
 ) -> None:
     """Evaluating the attention's cache evaluates the indexer's too: nothing
     reads its keys while every key fits the top-k."""
-    attention_cache.depends_on(index_cache.keys)
+    attention_cache.depends_on(*index_cache.keys)
 
 
 class DeepseekV32Attention(nn.Module):
@@ -212,7 +212,7 @@ class DeepseekV32Attention(nn.Module):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: tuple[KVCacheHandle, KeyCacheHandle],
+        cache: tuple[RawKVCacheHandle, KeyCacheHandle],
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -310,14 +310,13 @@ class DeepseekV32Attention(nn.Module):
 
     def latent_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
+    ) -> RawKVCache:
         """The latent as keys and the rope keys as values."""
-        return KVCache(
+        return RawKVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
 
@@ -443,7 +442,7 @@ class DeepseekV32DecoderLayer(nn.Module):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: tuple[KVCacheHandle, KeyCacheHandle],
+        cache: tuple[RawKVCacheHandle, KeyCacheHandle],
     ) -> mx.array:
         r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
@@ -452,7 +451,7 @@ class DeepseekV32DecoderLayer(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> tuple[KVCache, KeyCache]:
+    ) -> tuple[RawKVCache, KeyCache]:
         """The attention's latent and rope keys, then the indexer's keys."""
         attention = self.self_attn
         return (

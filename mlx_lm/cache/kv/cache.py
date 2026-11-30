@@ -1,9 +1,8 @@
 # Copyright © 2026 Apple Inc.
 
 import mlx.core as mx
-from mlx.utils import tree_map
 
-from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding, QuantizedEncoding
+from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding
 from mlx_lm.cache.kv.storage import TokenStorage, TokenStorageFactory
 from mlx_lm.cache.layer_cache import (
     LayerCache,
@@ -11,15 +10,15 @@ from mlx_lm.cache.layer_cache import (
     Mask,
     ShapeDtype,
     Storage,
-    leaves,
 )
-from mlx_lm.layers.attention import quantized_scaled_dot_product_attention
 
 __all__ = [
     "TokenCacheHandle",
     "TokenCache",
     "KVCacheHandle",
     "KVCache",
+    "RawKVCacheHandle",
+    "RawKVCache",
     "KeyCacheHandle",
     "KeyCache",
 ]
@@ -79,8 +78,8 @@ class TokenCacheHandle(LayerCacheHandle):
         )
         return query_positions, key_positions
 
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        self._storage.depends_on(array)
+    def depends_on(self, *arrays: mx.array) -> None:
+        self._storage.depends_on(*arrays)
 
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
         return self._storage.write(
@@ -102,7 +101,30 @@ class TokenCache(LayerCache):
         return (self._storage,)
 
 
+def _keys_and_values_storage(
+    *,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int | None,
+    dtype: mx.Dtype,
+    window: int | None,
+    token_storage: TokenStorageFactory,
+) -> TokenStorage:
+    if value_dim is None:
+        value_dim = key_dim
+    return token_storage(
+        rows={
+            "keys": ShapeDtype((num_heads, key_dim), dtype=dtype),
+            "values": ShapeDtype((num_heads, value_dim), dtype=dtype),
+        },
+        window=window,
+    )
+
+
 class KVCacheHandle(TokenCacheHandle):
+    """A forward's view of a KV cache: the keys and values as stored, which
+    ``attention`` reads."""
+
     # Read by layers that share this cache.
     _fetched: tuple[Encoded, Encoded] | None = None
 
@@ -128,31 +150,14 @@ class KVCacheHandle(TokenCacheHandle):
         mask: Mask | None,
         sinks: mx.array | None = None,
     ) -> mx.array:
-        """Attention over what ``update_and_fetch`` returned: the quantized
-        kernel for quantized rows without sinks, the full one over decoded rows
-        otherwise."""
-        encoding = self._storage.encoding
-        if isinstance(encoding, QuantizedEncoding) and sinks is None:
-            return quantized_scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                scale=scale,
-                mask=mask,
-                group_size=encoding.group_size,
-                bits=encoding.bits,
-            )
-        keys = encoding.decode(keys)
-        values = encoding.decode(values)
-        return mx.fast.scaled_dot_product_attention(
+        """Attention over what ``update_and_fetch`` returned."""
+        return self._storage.encoding.attention(
             queries, keys, values, scale=scale, mask=mask, sinks=sinks
         )
 
 
 class KVCache(TokenCache):
-    """The keys and values of an attention layer, in one token storage. A layer
-    that reads them itself, not through ``attention``, passes ``read_by_model``:
-    they stay as written, and a storage that would encode them is refused."""
+    """The keys and values of an attention layer, in one token storage."""
 
     def __init__(
         self,
@@ -162,29 +167,80 @@ class KVCache(TokenCache):
         dtype: mx.Dtype,
         value_dim: int | None = None,
         window: int | None = None,
-        read_by_model: bool = False,
         token_storage: TokenStorageFactory,
     ):
-        if value_dim is None:
-            value_dim = key_dim
-        storage = token_storage(
-            rows={
-                "keys": ShapeDtype((num_heads, key_dim), dtype=dtype),
-                "values": ShapeDtype((num_heads, value_dim), dtype=dtype),
-            },
+        storage = _keys_and_values_storage(
+            num_heads=num_heads,
+            key_dim=key_dim,
+            value_dim=value_dim,
+            dtype=dtype,
             window=window,
+            token_storage=token_storage,
         )
-        policy = storage.encoding_policy
-        if read_by_model and policy.encoding != IdentityEncoding():
-            raise ValueError(
-                "A layer that reads its keys and values itself keeps them as "
-                f"written; it can't follow {policy}."
-            )
-
         super().__init__(window=window, storage=storage)
 
     def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> KVCacheHandle:
         return KVCacheHandle(
+            self._storage, window=self._window, starts=starts, num_tokens=num_tokens
+        )
+
+
+class RawKVCacheHandle(TokenCacheHandle):
+    """A forward's view of a raw KV cache: the keys and values as written,
+    which the layer reads itself."""
+
+    # Read by layers that share this cache.
+    _fetched: tuple[mx.array, mx.array] | None = None
+
+    def update_and_fetch(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        rows = self._write({"keys": keys, "values": values})
+        # Rows kept as written are one array each.
+        (stored_keys,) = rows["keys"]
+        (stored_values,) = rows["values"]
+        self._fetched = stored_keys, stored_values
+        return self._fetched
+
+    def keys_and_values(self) -> tuple[mx.array, mx.array]:
+        if self._fetched is None:
+            raise ValueError("No keys and values were written in this forward yet.")
+        return self._fetched
+
+
+class RawKVCache(TokenCache):
+    """The keys and values of a layer that reads them itself, not through
+    ``attention``: kept raw, as written, so a storage that would encode them is
+    refused."""
+
+    def __init__(
+        self,
+        *,
+        num_heads: int,
+        key_dim: int,
+        dtype: mx.Dtype,
+        value_dim: int | None = None,
+        window: int | None = None,
+        token_storage: TokenStorageFactory,
+    ):
+        storage = _keys_and_values_storage(
+            num_heads=num_heads,
+            key_dim=key_dim,
+            value_dim=value_dim,
+            dtype=dtype,
+            window=window,
+            token_storage=token_storage,
+        )
+        policy = storage.encoding_policy
+        if policy.encoding != IdentityEncoding():
+            raise ValueError(
+                "A layer that reads its keys and values itself keeps them as "
+                f"written; it can't follow {policy}."
+            )
+        super().__init__(window=window, storage=storage)
+
+    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> RawKVCacheHandle:
+        return RawKVCacheHandle(
             self._storage, window=self._window, starts=starts, num_tokens=num_tokens
         )
 
@@ -210,7 +266,7 @@ class KeyCacheHandle(TokenCacheHandle):
     @property
     def num_keys(self) -> int:
         """How many keys each query sees: the last axis of ``scores``."""
-        _, _, num_keys, _ = leaves(self.keys)[0].shape
+        _, _, num_keys, _ = self.keys[0].shape
         return num_keys
 
     def scores(
@@ -224,25 +280,13 @@ class KeyCacheHandle(TokenCacheHandle):
         """``queries`` [sequences, query heads, tokens, key_dim] against the
         stored keys from ``start`` to ``stop``: [sequences, query heads, tokens,
         keys]."""
-        keys = tree_map(lambda array: array[:, :, start:stop], keys)
+        keys = tuple(array[:, :, start:stop] for array in keys)
         num_sequences, num_query_heads, num_tokens, key_dim = queries.shape
-        _, num_key_heads, _, _ = leaves(keys)[0].shape
+        _, num_key_heads, _, _ = keys[0].shape
         # One product per key head reads each key once; one per query head would make
         # 8-bit keys slower than bf16.
         grouped = queries.reshape(num_sequences, num_key_heads, -1, key_dim)
-
-        encoding = self._storage.encoding
-        if isinstance(encoding, QuantizedEncoding):
-            scores = mx.quantized_matmul(
-                grouped,
-                *keys,
-                transpose=True,
-                group_size=encoding.group_size,
-                bits=encoding.bits,
-            )
-        else:
-            keys = encoding.decode(keys).astype(queries.dtype)
-            scores = grouped @ keys.swapaxes(-1, -2)
+        scores = self._storage.encoding.scores(grouped, keys)
         return scores.reshape(num_sequences, num_query_heads, num_tokens, -1)
 
     def decode(self, keys: Encoded) -> mx.array:

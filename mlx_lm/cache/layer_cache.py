@@ -47,8 +47,8 @@ class LayerCacheHandle(abc.ABC):
     """A layer cache during one forward, as the model uses it."""
 
     @abc.abstractmethod
-    def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
-        """Evaluating the cache evaluates ``array`` (or each array of a tuple) too."""
+    def depends_on(self, *arrays: mx.array) -> None:
+        """Evaluating the cache evaluates ``arrays`` too."""
 
 
 class Storage(abc.ABC):

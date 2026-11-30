@@ -5,6 +5,8 @@ from mlx_lm.cache.kv.cache import (
     KeyCacheHandle,
     KVCache,
     KVCacheHandle,
+    RawKVCache,
+    RawKVCacheHandle,
     TokenCache,
     TokenCacheHandle,
 )
@@ -38,6 +40,8 @@ __all__ = [
     "TokenCache",
     "KVCacheHandle",
     "KVCache",
+    "RawKVCacheHandle",
+    "RawKVCache",
     "KeyCacheHandle",
     "KeyCache",
 ]

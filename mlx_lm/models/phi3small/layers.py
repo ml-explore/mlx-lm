@@ -6,7 +6,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, KVCacheHandle, TokenStorageFactory
+from mlx_lm.cache import RawKVCache, RawKVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.phi3small.config import ModelArgs
@@ -62,7 +62,7 @@ class Attention(nn.Module):
             self.block_sparse = False
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -83,7 +83,7 @@ class Attention(nn.Module):
         keys, values = cache.update_and_fetch(keys, values)
 
         if self.block_sparse:
-            if isinstance(cache, KVCacheHandle):
+            if isinstance(cache, RawKVCacheHandle):
                 query_positions, key_positions = cache.qk_positions()
             else:
                 # Legacy caches return every row in order; the batch cache
@@ -221,7 +221,7 @@ class TransformerBlock(nn.Module):
         self.args = args
 
     def __call__(
-        self, x: mx.array, *, mask: mx.array | None = None, cache: KVCacheHandle
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
@@ -231,11 +231,10 @@ class TransformerBlock(nn.Module):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> KVCache:
-        return KVCache(
+    ) -> RawKVCache:
+        return RawKVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,
             dtype=dtype,
-            read_by_model=True,
             token_storage=token_storage,
         )
