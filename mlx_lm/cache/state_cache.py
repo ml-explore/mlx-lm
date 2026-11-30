@@ -44,24 +44,6 @@ class StateStorage(Storage):
                 states.append(mx.concatenate([state, added]))
         self._states = states
 
-    def copy_sequences(
-        self,
-        *,
-        source: Storage,
-        sequences: tuple[int, ...],
-        lengths: tuple[int, ...],
-    ) -> None:
-        if not isinstance(source, StateStorage):
-            raise ValueError(
-                f"Cannot copy a {type(source).__name__} into a StateStorage."
-            )
-        first = self._num_sequences - len(sequences)
-        for target, (sequence, length) in enumerate(
-            zip(sequences, lengths, strict=True), start=first
-        ):
-            contents = source.read_sequence(sequence, length=length)
-            self.write_sequence(target, contents, length=length)
-
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         indices = mx.array(sequences, dtype=mx.int32)
         self._states = [state[indices] for state in self._states]
@@ -71,7 +53,7 @@ class StateStorage(Storage):
         return tuple(state[sequence : sequence + 1] for state in self._states)
 
     def write_sequence(
-        self, sequence: int, contents: tuple[mx.array, ...], *, length: int
+        self, sequence: int, *, contents: tuple[mx.array, ...], length: int
     ) -> None:
         del length
         if not isinstance(contents, tuple) or len(contents) != len(self._states):
@@ -80,7 +62,7 @@ class StateStorage(Storage):
             )
         for index, (state, part) in enumerate(zip(self._states, contents, strict=True)):
             shape = (1, *self._shapes[index])
-            check_array(f"state {index}", part, shape=shape, dtype=state.dtype)
+            check_array(part, name=f"state {index}", shape=shape, dtype=state.dtype)
             state[sequence : sequence + 1] = part
 
     @property
@@ -94,20 +76,16 @@ class StateStorage(Storage):
     def read(self, index: int) -> mx.array:
         return self._states[index]
 
-    def write(self, index: int, value: mx.array) -> None:
+    def write(self, index: int, *, value: mx.array) -> None:
         state = self._states[index]
         check_array(
-            f"state {index}", value, shape=tuple(state.shape), dtype=state.dtype
+            value, name=f"state {index}", shape=tuple(state.shape), dtype=state.dtype
         )
 
         self._states[index] = value
 
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         self._states[0] = mx.depends(self._states[0], array)
-
-    @property
-    def _num_sequences(self) -> int:
-        return self._states[0].shape[0]
 
 
 class StateCacheHandle(LayerCacheHandle):
@@ -128,21 +106,11 @@ class StateCacheHandle(LayerCacheHandle):
     def starts(self) -> tuple[int, ...]:
         return self._starts
 
-    def make_mask(
-        self,
-        num_queries: int,
-        *,
-        return_array: bool = False,
-        window_size: int | None = None,
-    ) -> None:
-        del num_queries, return_array, window_size
-        return None
-
     def __getitem__(self, index: int) -> mx.array:
         return self._storage.read(index)
 
     def __setitem__(self, index: int, value: mx.array) -> None:
-        self._storage.write(index, value)
+        self._storage.write(index, value=value)
 
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
         self._storage.depends_on(array)
@@ -157,8 +125,8 @@ class StateCache(LayerCache):
     def __init__(
         self,
         shapes: Sequence[tuple[int, ...]],
-        dtypes: Sequence[mx.Dtype],
         *,
+        dtypes: Sequence[mx.Dtype],
         allocator: "Allocator",
     ):
         super().__init__()

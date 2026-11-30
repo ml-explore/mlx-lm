@@ -199,7 +199,7 @@ class LinearAttentionDecoderLayer(nn.Module):
         recurrent_state = (mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim)
         return StateCache(
             (key_window, key_window, value_window, recurrent_state),
-            (dtype, dtype, dtype, mx.float32),
+            dtypes=(dtype, dtype, dtype, mx.float32),
             allocator=allocator,
         )
 

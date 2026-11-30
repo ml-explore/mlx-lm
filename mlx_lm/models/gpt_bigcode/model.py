@@ -31,11 +31,7 @@ class GPTBigCodeModel(nn.Module):
 
         hidden_states = self.wte(inputs)
 
-        offset = 0
-        if cache[0] is not None:
-            offset = cache[0].offset
-
-        offset = mx.array(offset)
+        offset = mx.array(cache[0].offset)
         position_ids = mx.arange(L) + offset[..., None]
 
         mask = create_attention_mask(hidden_states, cache[0])

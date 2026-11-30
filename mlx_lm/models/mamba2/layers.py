@@ -187,7 +187,7 @@ class ResidualBlock(nn.Module):
             self.mixer.ssm_state_size,
         )
         return StateCache(
-            (conv_window, ssm_state), (dtype, mx.float32), allocator=allocator
+            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
         )
 
 

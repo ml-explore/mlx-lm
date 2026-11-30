@@ -119,7 +119,7 @@ def layer_cache_logits(
     return logits
 
 
-class OneTupleEncoding(Encoding[tuple[mx.array, ...]]):
+class OneTupleEncoding(Encoding):
     """Each array as a tuple of one: lossless, and not an array, so that a model
     that reads cached rows itself fails, while the handles, which decode an
     encoding they have no kernel for, read it."""

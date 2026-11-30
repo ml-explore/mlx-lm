@@ -8,6 +8,7 @@ import mlx.nn as nn
 
 from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gear import checkpoint
@@ -65,8 +66,8 @@ class GearModel(nn.Module):
             else None
         )
         conv_mask = (
-            cache[self.conv_idx].make_mask(h.shape[1])
-            if self.conv_idx is not None and cache[self.conv_idx] is not None
+            create_ssm_mask(h, cache[self.conv_idx])
+            if self.conv_idx is not None
             else None
         )
 

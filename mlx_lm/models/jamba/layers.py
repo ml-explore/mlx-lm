@@ -252,4 +252,6 @@ class JambaDecoderLayer(nn.Module):
             )
         conv_window = (self.mamba.conv_kernel_size - 1, self.mamba.intermediate_size)
         ssm_state = (self.mamba.intermediate_size, self.mamba.ssm_state_size)
-        return StateCache((conv_window, ssm_state), (dtype, dtype), allocator=allocator)
+        return StateCache(
+            (conv_window, ssm_state), dtypes=(dtype, dtype), allocator=allocator
+        )

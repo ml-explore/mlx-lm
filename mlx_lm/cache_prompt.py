@@ -7,6 +7,7 @@ import time
 
 import mlx.core as mx
 
+from .cache import save_sequence
 from .generate import generate_step, make_allocator
 from .utils import load
 
@@ -145,7 +146,7 @@ def main():
     metadata = {}
     metadata["model"] = args.model
     metadata["tokenizer_config"] = json.dumps(tokenizer_config)
-    cache.save_sequence(args.prompt_cache_file, sequence=0, metadata=metadata)
+    save_sequence(cache, args.prompt_cache_file, sequence=0, metadata=metadata)
 
 
 if __name__ == "__main__":

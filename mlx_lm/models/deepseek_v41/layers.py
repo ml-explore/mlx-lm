@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import NoReturn, Optional
+import dataclasses
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -23,6 +24,7 @@ from mlx_lm.models.deepseek_v41.kernels import sinkhorn
 __all__ = [
     "Attention",
     "CompressedCache",
+    "CompressedSequence",
     "Compressor",
     "DecoderLayer",
     "DeepseekV41SwiGLU",
@@ -68,6 +70,18 @@ def append(cached: Optional[mx.array], new: mx.array) -> mx.array:
     return mx.concatenate([cached, new], axis=1)
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class CompressedSequence:
+    """What a CompressedCache keeps of its sequence."""
+
+    offset: int
+    window: mx.array | None
+    compress_kv: mx.array | None
+    index_k: mx.array | None
+    pending_kv: mx.array | None
+    pending_gate: mx.array | None
+
+
 class CompressedCache(LayerCache, LayerCacheHandle, Storage):
     """One sequence's cache for one decoder layer: the sliding window, the closed
     compressed groups and their index keys, and the rows of the group that is
@@ -95,36 +109,32 @@ class CompressedCache(LayerCache, LayerCacheHandle, Storage):
             raise ValueError("DeepSeek-V4.1's cache holds one sequence.")
         self._num_sequences += num_sequences
 
-    def copy_sequences(
-        self,
-        *,
-        source: Storage,
-        sequences: tuple[int, ...],
-        lengths: tuple[int, ...],
-    ) -> None:
-        del lengths
-        if not sequences:
-            return
-        if not isinstance(source, CompressedCache):
-            raise ValueError(
-                f"Cannot copy a {type(source).__name__} into a CompressedCache."
-            )
-        self.offset = source.offset
-        self.window = source.window
-        self.compress_kv = source.compress_kv
-        self.index_k = source.index_k
-        self.pending_kv = source.pending_kv
-        self.pending_gate = source.pending_gate
-
-    def read_sequence(self, sequence: int, *, length: int) -> NoReturn:
+    def read_sequence(self, sequence: int, *, length: int) -> CompressedSequence:
         del sequence, length
-        raise ValueError("A CompressedCache can't be saved or restored yet.")
+        return CompressedSequence(
+            offset=self.offset,
+            window=self.window,
+            compress_kv=self.compress_kv,
+            index_k=self.index_k,
+            pending_kv=self.pending_kv,
+            pending_gate=self.pending_gate,
+        )
 
     def write_sequence(
-        self, sequence: int, contents: object, *, length: int
-    ) -> NoReturn:
-        del sequence, contents, length
-        raise ValueError("A CompressedCache can't be saved or restored yet.")
+        self, sequence: int, *, contents: CompressedSequence, length: int
+    ) -> None:
+        del sequence, length
+        if not isinstance(contents, CompressedSequence):
+            raise ValueError(
+                "A CompressedCache takes a CompressedSequence, not "
+                f"{type(contents).__name__}."
+            )
+        self.offset = contents.offset
+        self.window = contents.window
+        self.compress_kv = contents.compress_kv
+        self.index_k = contents.index_k
+        self.pending_kv = contents.pending_kv
+        self.pending_gate = contents.pending_gate
 
     def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> "CompressedCache":
         del starts, num_tokens
@@ -162,16 +172,6 @@ class CompressedCache(LayerCache, LayerCacheHandle, Storage):
     def nbytes(self) -> int:
         # Its own storage: summing its storages would come back here.
         return sum(array.nbytes for array in self.state)
-
-    def make_mask(
-        self,
-        num_queries: int,
-        *,
-        return_array: bool = False,
-        window_size: int | None = None,
-    ) -> NoReturn:
-        del num_queries, return_array, window_size
-        raise NotImplementedError("DeepSeek-V4.1 builds its own masks.")
 
     def depends_on(self, array: mx.array) -> None:
         self.window = mx.depends(self.window, array)

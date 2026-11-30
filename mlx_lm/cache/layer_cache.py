@@ -24,7 +24,7 @@ def leaves(tree: Any) -> tuple[mx.array, ...]:
 
 
 def check_array(
-    name: str, array: mx.array, *, shape: tuple[int, ...], dtype: mx.Dtype
+    array: mx.array, *, name: str, shape: tuple[int, ...], dtype: mx.Dtype
 ) -> None:
     if (tuple(array.shape), array.dtype) != (shape, dtype):
         raise ValueError(
@@ -35,15 +35,6 @@ def check_array(
 
 class LayerCacheHandle(abc.ABC):
     """A layer cache during one forward, as the model uses it."""
-
-    @abc.abstractmethod
-    def make_mask(
-        self,
-        num_queries: int,
-        *,
-        return_array: bool = False,
-        window_size: int | None = None,
-    ) -> Mask | None: ...
 
     @abc.abstractmethod
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None:
@@ -58,17 +49,6 @@ class Storage(abc.ABC):
     def allocate_sequences(self, num_sequences: int) -> None: ...
 
     @abc.abstractmethod
-    def copy_sequences(
-        self,
-        *,
-        source: "Storage",
-        sequences: tuple[int, ...],
-        lengths: tuple[int, ...],
-    ) -> None:
-        """Copy ``source``'s ``sequences`` of ``lengths`` tokens into the last
-        ``len(sequences)`` sequences."""
-
-    @abc.abstractmethod
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         """Keep ``sequences``, in that order."""
 
@@ -77,7 +57,7 @@ class Storage(abc.ABC):
         """What the storage keeps of ``sequence``, which holds ``length`` tokens."""
 
     @abc.abstractmethod
-    def write_sequence(self, sequence: int, contents: Any, *, length: int) -> None:
+    def write_sequence(self, sequence: int, *, contents: Any, length: int) -> None:
         """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them."""
 
     @property

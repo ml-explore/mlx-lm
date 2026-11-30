@@ -26,14 +26,16 @@ from mlx_lm.cache import (
     LayerCacheHandle,
     LayerEntry,
     ModelCache,
-    ModelCacheHandle,
     PagedAllocator,
     PagedTokenStorage,
     QuantizedEncoding,
     StateCache,
     StateCacheHandle,
     TransientAllocator,
+    TransientTokenStorage,
+    load_sequence,
     read_metadata,
+    save_sequence,
 )
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
@@ -160,7 +162,9 @@ def qwen3_next_layers(
     for layer in model.layers:
         if layer.is_linear:
             layers.append(
-                StateCache((conv, state), (mx.float32, mx.float32), allocator=allocator)
+                StateCache(
+                    (conv, state), dtypes=(mx.float32, mx.float32), allocator=allocator
+                )
             )
         else:
             heads, dim = args.num_key_value_heads, args.head_dim
@@ -321,7 +325,7 @@ class CountCache(StateCache):
     """A plug-in's cache kind: a counter per sequence."""
 
     def __init__(self):
-        super().__init__([()], [mx.int32], allocator=DenseAllocator())
+        super().__init__([()], dtypes=[mx.int32], allocator=DenseAllocator())
 
     def handle(self, *, starts, num_tokens):
         handle = super().handle(starts=starts, num_tokens=num_tokens)
@@ -655,8 +659,8 @@ class TestCache(unittest.TestCase):
         self.assertEqual(keys.tolist(), [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
 
     def test_model_cache_handle(self):
-        # The handles, which models index, iterate and slice, with what they share.
-        state = StateCache(((2,),), (mx.float32,), allocator=DenseAllocator())
+        # The handles, a tuple that models index, iterate and slice.
+        state = StateCache(((2,),), dtypes=(mx.float32,), allocator=DenseAllocator())
         cache = ModelCache(
             [
                 KVCache(
@@ -670,20 +674,18 @@ class TestCache(unittest.TestCase):
         cache.allocate_sequence()
         forward = cache.allocate_tokens(num_tokens=2)
 
-        self.assertIsInstance(forward, ModelCacheHandle)
-        self.assertEqual((forward.starts, forward.num_tokens), ((3, 0), 2))
-        self.assertEqual(forward.offset.tolist(), [3, 0])
+        self.assertIsInstance(forward, tuple)
         keys_handle, state_handle = forward
         self.assertIsInstance(keys_handle, KVCacheHandle)
+        self.assertEqual(keys_handle.starts, (3, 0))
+        self.assertEqual(keys_handle.offset.tolist(), [3, 0])
         self.assertEqual(state_handle.starts, (3, 0))
         self.assertEqual(state_handle.offset.tolist(), [3, 0])
         self.assertEqual(forward[1:], (state_handle,))
-        with self.assertRaises(TypeError):
-            forward[0] = None  # read-only
 
-        # Evaluating the cache evaluates what the forward depends on.
+        # Evaluating the cache evaluates what a handle depends on.
         sent = mx.ones((2,)) * 2
-        forward.depends_on(sent)
+        keys_handle.depends_on(sent)
         self.assertGreater(graph_size([sent]), 0)
         mx.eval(cache.state)
         self.assertEqual(graph_size([sent]), 0)
@@ -760,7 +762,9 @@ class TestCache(unittest.TestCase):
         attention = KVCache(
             num_heads=1, key_dim=8, dtype=mx.float32, allocator=DenseAllocator()
         )
-        recurrent = StateCache(((4,),), (mx.float32,), allocator=DenseAllocator())
+        recurrent = StateCache(
+            ((4,),), dtypes=(mx.float32,), allocator=DenseAllocator()
+        )
         cache = ModelCache([(attention, recurrent)])
         for _ in range(3):
             cache.allocate_sequence()
@@ -781,7 +785,9 @@ class TestCache(unittest.TestCase):
 
     def test_writes_are_checked(self):
         state = StateCache(
-            ((2, 96), (2, 16, 16)), (mx.float32, mx.float32), allocator=DenseAllocator()
+            ((2, 96), (2, 16, 16)),
+            dtypes=(mx.float32, mx.float32),
+            allocator=DenseAllocator(),
         )
         cache = ModelCache(
             [
@@ -876,10 +882,14 @@ class TestCache(unittest.TestCase):
             )
             cache = ModelCache([layer])
             cache.allocate_sequence()
+            # Past the window, so that rollback room changes what is kept.
+            (handle,) = cache.allocate_tokens(num_tokens=6)
+            rows = mx.zeros((1, num_heads, 6, 4))
+            handle.update_and_fetch(rows, rows)
             return cache
 
         states = ModelCache(
-            [StateCache([(4,)], [mx.float32], allocator=DenseAllocator())]
+            [StateCache([(4,)], dtypes=[mx.float32], allocator=DenseAllocator())]
         )
         states.allocate_sequence()
 
@@ -947,10 +957,10 @@ class TestCache(unittest.TestCase):
                 saved.allocate_sequence()
                 prompt = mx.array(tokens(1, 9))
                 model(prompt, cache=saved.allocate_tokens(num_tokens=9))
-                saved.save_sequence(file_name, sequence=0, metadata={"model": name})
+                save_sequence(saved, file_name, sequence=0, metadata={"model": name})
 
                 loaded = ModelCache(loaded_layers())
-                self.assertEqual(loaded.load_sequence(file_name), 0)
+                self.assertEqual(load_sequence(loaded, file_name), 0)
                 self.assertEqual(loaded.lengths, (9,))
                 self.assertEqual(read_metadata(file_name), {"model": name})
 
@@ -966,12 +976,12 @@ class TestCache(unittest.TestCase):
             cache.allocate_sequence()
             prompt = mx.array(tokens(1, 6))
             self.llama(prompt, cache=cache.allocate_tokens(num_tokens=6))
-            cache.save_sequence(file_name, sequence=0)
+            save_sequence(cache, file_name, sequence=0)
 
             # Windows with rollback room keep other positions.
             other = ModelCache(llama_layers(self.llama, max_rollback=2))
             with self.assertRaises(ValueError):
-                other.load_sequence(file_name)
+                load_sequence(other, file_name)
             self.assertEqual(other.num_sequences, 0)
 
             # Not a saved sequence, as a prompt cache of an older mlx-lm is not.
@@ -980,7 +990,7 @@ class TestCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_metadata(other_file)
             with self.assertRaises(ValueError):
-                ModelCache(llama_layers(self.llama)).load_sequence(other_file)
+                load_sequence(ModelCache(llama_layers(self.llama)), other_file)
 
     def test_deep_copy(self):
         cache = ModelCache(qwen3_next_layers(self.qwen3_next))
@@ -1259,7 +1269,7 @@ class TestCache(unittest.TestCase):
             self.assertTrue(mx.allclose(decoded, all_keys, atol=keys_atol))
 
         # Keys in an encoding no kernel reads are decoded, then scored.
-        class Halves(Encoding[mx.array]):
+        class Halves(Encoding):
             def encode(self, array: mx.array) -> mx.array:
                 return array.astype(mx.float16)
 
@@ -1283,32 +1293,36 @@ class TestCache(unittest.TestCase):
         scores = handle.scores(queries, stored)
         self.assertTrue(mx.allclose(scores, expected, atol=1e-5))
 
-    def test_convert(self):
+    def test_policy_converts_stored_rows(self):
+        # The switch to 8 bits re-encodes the rows stored before it.
         q8 = QuantizedEncoding(bits=8, group_size=32)
-        layer = KVCache(
-            num_heads=1, key_dim=32, dtype=mx.float32, allocator=DenseAllocator()
-        )
-        (storage,) = layer.storages
+        allocator = DenseAllocator(encoding_policy=EncodingPolicy(q8, from_length=6))
+        layer = KVCache(num_heads=1, key_dim=32, dtype=mx.float32, allocator=allocator)
         cache = ModelCache([layer])
         cache.allocate_sequence()
         (handle,) = cache.allocate_tokens(num_tokens=5)
         keys = mx.random.normal((1, 1, 5, 32))
         handle.update_and_fetch(keys, keys)
+        self.assertEqual(layer.state[0].dtype, mx.float32)
 
-        storage.convert(q8)
-        self.assertEqual(storage.encoding, q8)
+        (handle,) = cache.allocate_tokens(num_tokens=1)
+        handle.update_and_fetch(keys[:, :, :1], keys[:, :, :1])
         self.assertEqual(layer.state[0].dtype, mx.uint32)
-        storage.convert(IdentityEncoding())
-        restored = layer.state[0][:, :, :5]
+        (stored,) = cache.read_sequence(0)
+        restored = q8.decode(stored.rows[0]["keys"])[:, :, :5]
         self.assertTrue(mx.allclose(restored, keys, atol=0.05))
 
         # Transient storage keeps rows as given.
-        transient = TransientAllocator().token_storage(
+        transient = TransientTokenStorage(
             shapes={"keys": (1, 32)},
             dtypes={"keys": mx.float32},
+            window=None,
+            encoding_policy=EncodingPolicy(q8),
         )
+        transient.allocate_sequences(1)
+        rows = {"keys": mx.zeros((1, 1, 1, 32))}
         with self.assertRaises(ValueError):
-            transient.convert(q8)
+            transient.write(rows, starts=(0,), num_tokens=1)
 
     def test_read_by_model_refuses_encodings(self):
         # A layer that reads its keys and values itself keeps them as written.

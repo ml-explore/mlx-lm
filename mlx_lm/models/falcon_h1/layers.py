@@ -341,7 +341,7 @@ class FalconH1DecoderLayer(nn.Module):
         conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
         ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
         mamba_cache = StateCache(
-            (conv_window, ssm_state), (dtype, mx.float32), allocator=allocator
+            (conv_window, ssm_state), dtypes=(dtype, mx.float32), allocator=allocator
         )
 
         attention = self.self_attn

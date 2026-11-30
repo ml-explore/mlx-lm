@@ -71,7 +71,7 @@ class NgramEmbedding(nn.Module):
         """The last tokens, which the embedding reads before the new ones."""
         del dtype
         context = (self.n - 1,)
-        return StateCache([context], [mx.int64], allocator=allocator)
+        return StateCache([context], dtypes=[mx.int64], allocator=allocator)
 
     def _shift_right(self, x: mx.array, n: int) -> mx.array:
         if n <= 0:

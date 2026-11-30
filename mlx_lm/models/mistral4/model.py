@@ -48,7 +48,7 @@ class Mistral4Model(DeepseekV3Model, PipelineMixin, nn.Module):
             else self.embed_tokens(inputs)
         )
 
-        offset = cache[0].offset if cache[0] is not None else 0
+        offset = cache[0].offset
         # "causal" suits prefill; at L == 1 it is None, which decode wants.
         mask = create_attention_mask(h, cache[0])
 

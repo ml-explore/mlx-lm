@@ -2,14 +2,15 @@
 
 import dataclasses
 import json
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import mlx.core as mx
 
 from mlx_lm.cache.kv.encodings import Encoding, IdentityEncoding, QuantizedEncoding
 from mlx_lm.cache.kv.storage import StoredTokens
+from mlx_lm.cache.model_cache import ModelCache
 
-__all__ = ["SavedSequence", "read_metadata", "save", "load"]
+__all__ = ["read_metadata", "save_sequence", "load_sequence"]
 
 # The safetensors metadata key that holds the layout of the saved arrays.
 _LAYOUT_KEY = "mlx_lm.sequence"
@@ -17,14 +18,6 @@ _VERSION = 1
 _ENCODINGS = {
     encoding.__name__: encoding for encoding in (IdentityEncoding, QuantizedEncoding)
 }
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class SavedSequence:
-    """A saved sequence: what each storage keeps of it, and its length."""
-
-    contents: tuple[Any, ...]
-    length: int
 
 
 def read_metadata(file_name: str) -> dict[str, str]:
@@ -35,18 +28,21 @@ def read_metadata(file_name: str) -> dict[str, str]:
     return {key: value for key, value in metadata.items() if key != _LAYOUT_KEY}
 
 
-def save(
+def save_sequence(
+    cache: ModelCache,
     file_name: str,
-    contents: Sequence[Any],
     *,
-    length: int,
+    sequence: int,
     metadata: Mapping[str, str] | None = None,
 ) -> None:
-    """Save ``contents``, one per storage as ``Storage.read_sequence`` gives them,
-    of a sequence of ``length`` tokens."""
+    """Save what each of ``cache``'s storages keeps of ``sequence``, as stored."""
+    metadata = {} if metadata is None else metadata
+    if _LAYOUT_KEY in metadata:
+        raise ValueError(f"The metadata key {_LAYOUT_KEY} is the format's own.")
+
     arrays = {}
     storages = []
-    for index, part in enumerate(contents):
+    for index, part in enumerate(cache.read_sequence(sequence)):
         if isinstance(part, StoredTokens):
             storages.append(_rows_layout(part))
             for range_index, rows in enumerate(part.rows):
@@ -54,22 +50,30 @@ def save(
                     leaves = encoded if isinstance(encoded, tuple) else (encoded,)
                     for leaf, array in enumerate(leaves):
                         arrays[f"{index}.{range_index}.{name}.{leaf}"] = array
-        else:
+        elif isinstance(part, tuple) and all(
+            isinstance(array, mx.array) for array in part
+        ):
             storages.append({"states": len(part)})
             for state, array in enumerate(part):
                 arrays[f"{index}.{state}"] = array
+        else:
+            raise ValueError(
+                f"Storage {index} keeps a {type(part).__name__}, which this format "
+                "can't save."
+            )
 
-    layout = {"version": _VERSION, "length": length, "storages": storages}
-    metadata = {} if metadata is None else metadata
-    if _LAYOUT_KEY in metadata:
-        raise ValueError(f"The metadata key {_LAYOUT_KEY} is the format's own.")
+    layout = {
+        "version": _VERSION,
+        "length": cache.lengths[sequence],
+        "storages": storages,
+    }
     mx.save_safetensors(
         file_name, arrays, {**metadata, _LAYOUT_KEY: json.dumps(layout)}
     )
 
 
-def load(file_name: str) -> SavedSequence:
-    """The sequence saved in ``file_name``."""
+def load_sequence(cache: ModelCache, file_name: str) -> int:
+    """Add the sequence saved in ``file_name`` to ``cache``; returns its index."""
     arrays, metadata = mx.load(file_name, return_metadata=True)
     layout = _layout(metadata, file_name=file_name)
     try:
@@ -80,11 +84,16 @@ def load(file_name: str) -> SavedSequence:
                 contents.append(tuple(arrays[f"{index}.{state}"] for state in states))
             else:
                 contents.append(_rows(storage, arrays, index=index))
-        return SavedSequence(contents=tuple(contents), length=layout["length"])
+        length = layout["length"]
     except KeyError as error:
         raise ValueError(
             f"{file_name} has no {error}: it isn't a whole saved sequence."
         ) from error
+
+    sequence = cache.add_sequence(contents, length=length)
+    # Loading is lazy: read the file before it can change.
+    mx.eval(cache.state)
+    return sequence
 
 
 def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:
@@ -106,7 +115,7 @@ def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:
 def _rows_layout(part: StoredTokens) -> dict[str, Any]:
     """How a token storage's rows are saved: everything but the arrays."""
     encoding = part.encoding
-    if type(encoding).__name__ not in _ENCODINGS:
+    if type(encoding) not in _ENCODINGS.values():
         raise ValueError(f"Rows in {encoding} can't be saved.")
     first = part.rows[0] if part.rows else {}
     return {

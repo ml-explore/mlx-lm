@@ -378,7 +378,9 @@ class GraniteMoeHybridLayer(nn.Module):
             conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
             ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
             return StateCache(
-                (conv_window, ssm_state), (dtype, mx.float32), allocator=allocator
+                (conv_window, ssm_state),
+                dtypes=(dtype, mx.float32),
+                allocator=allocator,
             )
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,

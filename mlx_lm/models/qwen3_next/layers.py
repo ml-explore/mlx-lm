@@ -350,7 +350,9 @@ class Qwen3NextDecoderLayer(nn.Module):
             conv_window = (mixer.conv_kernel_size - 1, mixer.conv_dim)
             recurrent_state = (mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim)
             return StateCache(
-                (conv_window, recurrent_state), (dtype, mx.float32), allocator=allocator
+                (conv_window, recurrent_state),
+                dtypes=(dtype, mx.float32),
+                allocator=allocator,
             )
 
         attention = self.self_attn

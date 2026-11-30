@@ -3,14 +3,14 @@
 import abc
 import dataclasses
 import math
-from typing import Callable, Generic, Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import mlx.core as mx
 from mlx.utils import tree_map
 
 from mlx_lm.cache.kv.encoding_policy import EncodingPolicy
 from mlx_lm.cache.kv.encodings import Encoded, Encoding, IdentityEncoding
-from mlx_lm.cache.layer_cache import Storage, check_array, leaves
+from mlx_lm.cache.layer_cache import Mask, Storage, check_array, leaves
 
 __all__ = [
     "StoredTokens",
@@ -45,7 +45,7 @@ def _num_tokens(rows: dict[str, Encoded]) -> int:
     return _first_array(rows).shape[_TOKEN_AXIS]
 
 
-class TokenStorage(Storage, Generic[Encoded]):
+class TokenStorage(Storage):
     """Rows per sequence along a position axis: named arrays of [heads, width]
     per token, for every position or the last ``window`` plus ``max_rollback``
     (and the first ``num_sinks``). Before every write and copy it asks
@@ -83,6 +83,12 @@ class TokenStorage(Storage, Generic[Encoded]):
                 f"Shapes for {sorted(shapes)} but dtypes for {sorted(dtypes)}."
             )
 
+        # Rows as written, with no tokens: writes are checked against them.
+        # Arrays, since copy.deepcopy can't copy an mx.Dtype.
+        self._empty_rows = {
+            name: mx.zeros((0, heads, 0, width), dtypes[name])
+            for name, (heads, width) in shapes.items()
+        }
         self._window = window
         self._max_rollback = max_rollback
         self._num_sinks = num_sinks
@@ -90,14 +96,8 @@ class TokenStorage(Storage, Generic[Encoded]):
         # Nothing is stored yet: the first write or copy asks the policy.
         self._encoding: Encoding = IdentityEncoding()
 
-        # Encoding nothing gives arrays of the widths and dtypes to store.
-        self._empty = {
-            name: self._encoding.encode(mx.zeros((0, heads, 0, width), dtypes[name]))
-            for name, (heads, width) in shapes.items()
-        }
-
     @property
-    def encoding(self) -> Encoding[Encoded]:
+    def encoding(self) -> Encoding:
         """How the rows are stored now."""
         return self._encoding
 
@@ -109,39 +109,6 @@ class TokenStorage(Storage, Generic[Encoded]):
     def num_sinks(self) -> int:
         """The first positions kept besides the window."""
         return self._num_sinks
-
-    def convert(self, encoding: Encoding) -> None:
-        """Store the rows in ``encoding`` from now on, re-encoding those stored."""
-        if encoding == self._encoding:
-            return
-        old = self._encoding
-
-        def converted(stored: Encoded) -> Encoded:
-            decoded = old.decode(stored)
-            # On the GPU, MLX 0.32 crashes writing into what quantizing an
-            # empty array made by another op gives; fresh zeros are fine.
-            if decoded.size == 0:
-                decoded = mx.zeros(decoded.shape, decoded.dtype)
-            return encoding.encode(decoded)
-
-        self._convert_rows(converted)
-        self._empty = {name: converted(empty) for name, empty in self._empty.items()}
-        self._encoding = encoding
-
-    def copy_sequences(
-        self,
-        *,
-        source: Storage,
-        sequences: tuple[int, ...],
-        lengths: tuple[int, ...],
-    ) -> None:
-        self._check_source(source)
-        first = self._num_sequences - len(sequences)
-        for target, (sequence, length) in enumerate(
-            zip(sequences, lengths, strict=True), start=first
-        ):
-            contents = source.read_sequence(sequence, length=length)
-            self.write_sequence(target, contents, length=length)
 
     def read_sequence(self, sequence: int, *, length: int) -> StoredTokens:
         ranges = tuple(self._live_ranges(length))
@@ -155,7 +122,7 @@ class TokenStorage(Storage, Generic[Encoded]):
         )
 
     def write_sequence(
-        self, sequence: int, contents: StoredTokens, *, length: int
+        self, sequence: int, *, contents: StoredTokens, length: int
     ) -> None:
         if not isinstance(contents, StoredTokens):
             raise ValueError(
@@ -172,10 +139,10 @@ class TokenStorage(Storage, Generic[Encoded]):
             for rows in contents.rows
         ]
         for (start, stop), rows in zip(contents.ranges, decoded, strict=True):
-            self._check_written(rows, num_tokens=stop - start)
+            self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
 
         self._apply_policy(length)
-        for (start, stop), rows, decoded_rows in zip(
+        for (start, _), rows, decoded_rows in zip(
             contents.ranges, contents.rows, decoded, strict=True
         ):
             if contents.encoding != self._encoding:
@@ -183,7 +150,6 @@ class TokenStorage(Storage, Generic[Encoded]):
                     name: self._encoding.encode(array)
                     for name, array in decoded_rows.items()
                 }
-            self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
             self._place(sequence, start=start, rows=rows)
 
     def write(
@@ -195,10 +161,39 @@ class TokenStorage(Storage, Generic[Encoded]):
     ) -> dict[str, Encoded]:
         """Store a forward's rows; return those its queries attend to, laid out
         as ``key_positions`` says."""
+        self._check_rows(rows, num_sequences=len(starts), num_tokens=num_tokens)
         self._apply_policy(max(starts) + num_tokens)
         encoded = {name: self._encoding.encode(array) for name, array in rows.items()}
-        self._check_rows(encoded, num_sequences=len(starts), num_tokens=num_tokens)
         return self._write(encoded, starts=starts, num_tokens=num_tokens)
+
+    def mask(
+        self, *, starts: tuple[int, ...], num_tokens: int, return_array: bool = False
+    ) -> Mask | None:
+        """Which of the rows ``write`` returns each query of a forward of
+        ``num_tokens`` tokens from ``starts`` attends to: None for every row,
+        "causal", or [sequences, 1, queries, rows]."""
+        if num_tokens == 1 and self._returns_only_attended_rows(starts=starts):
+            return None
+        key_range = self._aligned_key_range(starts=starts, num_tokens=num_tokens)
+        if key_range is not None:
+            low, end = key_range
+            # Every key before a query is in its sinks or window.
+            if self._window is None or end - low <= self._window + self._num_sinks:
+                if num_tokens == 1:
+                    return None
+                if not return_array:
+                    return "causal"
+
+        query_positions = mx.array(starts)[:, None] + mx.arange(num_tokens)
+        queries = query_positions[:, :, None]
+        keys = self.key_positions(starts=starts, num_tokens=num_tokens)[:, None, :]
+        mask = (keys >= 0) & (keys <= queries)
+        if self._window is not None:
+            seen = keys > queries - self._window
+            if self._num_sinks:
+                seen = seen | (keys < self._num_sinks)
+            mask = mask & seen
+        return mask[:, None]
 
     @property
     def max_rollback(self) -> int | None:
@@ -206,19 +201,6 @@ class TokenStorage(Storage, Generic[Encoded]):
         if self._window is None:
             return None
         return self._max_rollback
-
-    def returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
-        """Whether ``write`` returns only rows that a forward of one token from
-        ``starts`` attends to, so that it needs no mask."""
-        del starts
-        return False
-
-    @abc.abstractmethod
-    def aligned_key_range(
-        self, *, starts: tuple[int, ...], num_tokens: int
-    ) -> tuple[int, int] | None:
-        """``(low, end)`` when every sequence's rows are positions ``low`` to
-        ``end - 1``, in order; otherwise None."""
 
     @abc.abstractmethod
     def read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
@@ -233,6 +215,19 @@ class TokenStorage(Storage, Generic[Encoded]):
     def depends_on(self, array: mx.array | tuple[mx.array, ...]) -> None: ...
 
     @abc.abstractmethod
+    def _aligned_key_range(
+        self, *, starts: tuple[int, ...], num_tokens: int
+    ) -> tuple[int, int] | None:
+        """``(low, end)`` when every sequence's rows are positions ``low`` to
+        ``end - 1``, in order; otherwise None."""
+
+    def _returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
+        """Whether ``write`` returns only rows that a forward of one token from
+        ``starts`` attends to."""
+        del starts
+        return False
+
+    @abc.abstractmethod
     def _convert_rows(self, converted: Callable[[Encoded], Encoded]) -> None:
         """Replace every stored array with what ``converted`` makes of it."""
 
@@ -240,47 +235,32 @@ class TokenStorage(Storage, Generic[Encoded]):
     def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
         """Make ``rows`` the positions of ``sequence`` from ``start``."""
 
-    @property
-    @abc.abstractmethod
-    def _num_sequences(self) -> int: ...
-
     @abc.abstractmethod
     def _write(
         self, rows: dict[str, Encoded], *, starts: tuple[int, ...], num_tokens: int
     ) -> dict[str, Encoded]:
-        """``write``, after the rows are encoded and checked."""
-
-    def _check_source(self, source: Storage) -> None:
-        if not isinstance(source, TokenStorage):
-            raise ValueError(
-                f"Cannot copy a {type(source).__name__} into a TokenStorage."
-            )
-        if source._row_shapes() != self._row_shapes():
-            raise ValueError(
-                f"Cannot copy rows of {source._row_shapes()} into rows of "
-                f"{self._row_shapes()}."
-            )
-        # Rollback room only changes what a window keeps.
-        kept = (self._window, self.max_rollback, self._num_sinks)
-        source_kept = (source._window, source.max_rollback, source._num_sinks)
-        if source_kept != kept:
-            raise ValueError(
-                "Cannot copy rows kept for a window, rollback and sinks of "
-                f"{source_kept} into storage that keeps {kept}."
-            )
-
-    def _row_shapes(self) -> dict[str, tuple[int, int, mx.Dtype]]:
-        """The heads, width and dtype of each array, as written."""
-        shapes = {}
-        for name, empty in self._empty.items():
-            written = self._encoding.decode(empty)
-            _, num_heads, _, width = written.shape
-            shapes[name] = (num_heads, width, written.dtype)
-        return shapes
+        """``write``, after the rows are checked and encoded."""
 
     def _apply_policy(self, length: int) -> None:
         encoding = self._encoding_policy.next_encoding(self._encoding, length=length)
-        self.convert(encoding)
+        self._convert(encoding)
+
+    def _convert(self, encoding: Encoding) -> None:
+        """Store the rows in ``encoding`` from now on, re-encoding those stored."""
+        if encoding == self._encoding:
+            return
+        old = self._encoding
+
+        def converted(stored: Encoded) -> Encoded:
+            decoded = old.decode(stored)
+            # On the GPU, MLX 0.32 crashes writing into what quantizing an
+            # empty array made by another op gives; fresh zeros are fine.
+            if decoded.size == 0:
+                decoded = mx.zeros(decoded.shape, decoded.dtype)
+            return encoding.encode(decoded)
+
+        self._convert_rows(converted)
+        self._encoding = encoding
 
     def _live_ranges(self, length: int) -> list[tuple[int, int]]:
         """The positions a sequence of ``length`` tokens may still need: all of
@@ -292,36 +272,20 @@ class TokenStorage(Storage, Generic[Encoded]):
         ranges.append((max(self._num_sinks, recent, 0), length))
         return [(start, stop) for start, stop in ranges if stop > start]
 
-    def _check_written(self, rows: dict[str, mx.array], *, num_tokens: int) -> None:
-        """Raise unless ``rows`` holds a sequence's ``num_tokens`` rows of each
-        array, as written."""
-        shapes = self._row_shapes()
-        if rows.keys() != shapes.keys():
-            raise ValueError(f"Expected rows {sorted(shapes)}, not {sorted(rows)}.")
-        for name, array in rows.items():
-            num_heads, width, dtype = shapes[name]
-            shape = (1, num_heads, num_tokens, width)
-            check_array(name, array, shape=shape, dtype=dtype)
-
     def _check_rows(
-        self, rows: dict[str, Encoded], *, num_sequences: int, num_tokens: int
+        self, rows: Mapping[str, mx.array], *, num_sequences: int, num_tokens: int
     ) -> None:
-        """Raise unless ``rows`` holds ``num_sequences`` x ``num_tokens`` rows
-        of each array, encoded as stored."""
-        if rows.keys() != self._empty.keys():
+        """Raise unless ``rows`` holds ``num_sequences`` x ``num_tokens`` rows of
+        each array, as written."""
+        if rows.keys() != self._empty_rows.keys():
             raise ValueError(
-                f"Expected rows {sorted(self._empty)}, not {sorted(rows)}."
+                f"Expected rows {sorted(self._empty_rows)}, not {sorted(rows)}."
             )
-        for name, given in rows.items():
-            empty = self._empty[name]
-            given_arrays = given if isinstance(given, tuple) else (given,)
-            empty_arrays = empty if isinstance(empty, tuple) else (empty,)
-            for given_array, empty_array in zip(
-                given_arrays, empty_arrays, strict=True
-            ):
-                _, num_heads, _, width = empty_array.shape
-                shape = (num_sequences, num_heads, num_tokens, width)
-                check_array(name, given_array, shape=shape, dtype=empty_array.dtype)
+        for name, array in rows.items():
+            empty = self._empty_rows[name]
+            _, num_heads, _, width = empty.shape
+            shape = (num_sequences, num_heads, num_tokens, width)
+            check_array(array, name=name, shape=shape, dtype=empty.dtype)
 
 
 def _resized(stored: mx.array, *, num_sequences: int, num_slots: int) -> mx.array:
@@ -334,14 +298,6 @@ def _resized(stored: mx.array, *, num_sequences: int, num_slots: int) -> mx.arra
     return resized
 
 
-def _last_tokens(rows: dict[str, Encoded], num_tokens: int) -> dict[str, Encoded]:
-    return tree_map(lambda array: array[:, :, -num_tokens:], rows)
-
-
-def _first_tokens(rows: dict[str, Encoded], num_tokens: int) -> dict[str, Encoded]:
-    return tree_map(lambda array: array[:, :, :num_tokens], rows)
-
-
 def _concatenated_tokens(
     *, earlier: dict[str, Encoded], later: dict[str, Encoded]
 ) -> dict[str, Encoded]:
@@ -351,7 +307,7 @@ def _concatenated_tokens(
     return tree_map(concatenated, earlier, later)
 
 
-class DenseTokenStorage(TokenStorage[Encoded]):
+class DenseTokenStorage(TokenStorage):
     """A buffer per encoded array, [sequences, heads, slots, width]: every
     position, or a ring of the last ``window`` plus ``max_rollback`` after the
     first ``num_sinks``. With sinks it has a spare slot past the ring for rows a
@@ -375,7 +331,10 @@ class DenseTokenStorage(TokenStorage[Encoded]):
             num_sinks=num_sinks,
             encoding_policy=encoding_policy,
         )
-        self._rows = dict(self._empty)
+        self._rows = {
+            name: mx.zeros((0, heads, 0, width), dtypes[name])
+            for name, (heads, width) in shapes.items()
+        }
 
         self._ring_size: int | None = None
         if window is not None:
@@ -387,7 +346,7 @@ class DenseTokenStorage(TokenStorage[Encoded]):
             num_slots=self._num_slots,
         )
 
-    def aligned_key_range(
+    def _aligned_key_range(
         self, *, starts: tuple[int, ...], num_tokens: int
     ) -> tuple[int, int] | None:
         if len(set(starts)) > 1:
@@ -404,7 +363,7 @@ class DenseTokenStorage(TokenStorage[Encoded]):
             return None
         return 0, end
 
-    def returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
+    def _returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
         # A full ring of exactly the window holds only what the newest query
         # sees, besides the sinks.
         return (
@@ -484,7 +443,8 @@ class DenseTokenStorage(TokenStorage[Encoded]):
 
         if not self._is_ordered(num_tokens):
             self._store(rows, starts=starts, num_tokens=num_tokens)
-            return _first_tokens(self._rows, self._slots_in_use(end))
+            slots = self._slots_in_use(end)
+            return tree_map(lambda array: array[:, :, :slots], self._rows)
 
         # Read the history before storing, which overwrites part of it.
         history = self._history(starts)
@@ -611,7 +571,7 @@ class DenseTokenStorage(TokenStorage[Encoded]):
         if too_long and not self._num_sinks:
             # Only the newest tokens fit in the ring.
             newest = self._ring_size
-            rows = _last_tokens(rows, newest)
+            rows = tree_map(lambda array: array[:, :, -newest:], rows)
             starts = tuple(start + num_tokens - newest for start in starts)
 
         def write(stored: mx.array, new: mx.array) -> mx.array:
@@ -656,12 +616,6 @@ class DenseTokenStorage(TokenStorage[Encoded]):
         return tree_map(gathered, self._rows)
 
 
-def _empty_pool(empty: mx.array) -> mx.array:
-    """A pool [slots, heads, width] for arrays like ``empty``."""
-    _, num_heads, _, width = empty.shape
-    return mx.zeros((0, num_heads, width), empty.dtype)
-
-
 @dataclasses.dataclass(frozen=True)
 class _Table:
     """A sequence's blocks: ``blocks[i]`` holds the positions from
@@ -688,7 +642,7 @@ def _scattered(pool: mx.array, *, slots: mx.array, new: mx.array) -> mx.array:
     return pool
 
 
-class PagedTokenStorage(TokenStorage[Encoded]):
+class PagedTokenStorage(TokenStorage):
     """A pool per encoded array, [blocks * block_size, heads, width], and a
     table of block ids per sequence. A sequence holds only the blocks it needs;
     the pool shrinks once more than half of it is free."""
@@ -716,7 +670,10 @@ class PagedTokenStorage(TokenStorage[Encoded]):
             raise ValueError(f"A block holds at least 1 position, not {block_size}.")
         if num_sinks:
             raise ValueError("Paged storage doesn't keep sink positions yet.")
-        self._rows = tree_map(_empty_pool, self._empty)
+        self._rows = {
+            name: mx.zeros((0, heads, width), dtypes[name])
+            for name, (heads, width) in shapes.items()
+        }
         self._block_size = block_size
 
         self._tables: list[_Table] = []
@@ -725,7 +682,7 @@ class PagedTokenStorage(TokenStorage[Encoded]):
     def allocate_sequences(self, num_sequences: int) -> None:
         self._tables.extend(_Table() for _ in range(num_sequences))
 
-    def aligned_key_range(
+    def _aligned_key_range(
         self, *, starts: tuple[int, ...], num_tokens: int
     ) -> tuple[int, int] | None:
         lows, ends = self._key_bounds(starts=starts, num_tokens=num_tokens)
@@ -833,10 +790,6 @@ class PagedTokenStorage(TokenStorage[Encoded]):
         self._free.extend(range(num_blocks, num_blocks + added))
 
     @property
-    def _num_sequences(self) -> int:
-        return len(self._tables)
-
-    @property
     def _num_blocks(self) -> int:
         return _first_array(self._rows).shape[0] // self._block_size
 
@@ -910,7 +863,7 @@ class PagedTokenStorage(TokenStorage[Encoded]):
         self._free = []
 
 
-class TransientTokenStorage(TokenStorage[Encoded]):
+class TransientTokenStorage(TokenStorage):
     """The rows of one forward from position 0, returned as given and not kept."""
 
     def __init__(
@@ -928,22 +881,11 @@ class TransientTokenStorage(TokenStorage[Encoded]):
             max_rollback=0,
             encoding_policy=encoding_policy,
         )
-        self._count = 0
 
     def allocate_sequences(self, num_sequences: int) -> None:
-        self._count += num_sequences
+        del num_sequences
 
-    def copy_sequences(
-        self,
-        *,
-        source: Storage,
-        sequences: tuple[int, ...],
-        lengths: tuple[int, ...],
-    ) -> None:
-        del source, sequences, lengths
-        raise ValueError("A transient storage holds one forward; it takes no copies.")
-
-    def aligned_key_range(
+    def _aligned_key_range(
         self, *, starts: tuple[int, ...], num_tokens: int
     ) -> tuple[int, int] | None:
         self._check_from_start(starts)
@@ -953,7 +895,7 @@ class TransientTokenStorage(TokenStorage[Encoded]):
         del array
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
-        self._count = len(sequences)
+        del sequences
 
     @property
     def state(self) -> tuple[mx.array, ...]:
@@ -974,10 +916,6 @@ class TransientTokenStorage(TokenStorage[Encoded]):
     def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
         del sequence, start, rows
         raise ValueError("A transient storage holds one forward; it takes no copies.")
-
-    @property
-    def _num_sequences(self) -> int:
-        return self._count
 
     def _write(
         self, rows: dict[str, Encoded], *, starts: tuple[int, ...], num_tokens: int

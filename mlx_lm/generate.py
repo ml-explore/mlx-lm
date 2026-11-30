@@ -34,6 +34,7 @@ from .cache import (
     ModelCache,
     ModelCacheHandle,
     QuantizedEncoding,
+    load_sequence,
     read_metadata,
 )
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
@@ -2364,7 +2365,7 @@ def main():
         )
         with mx.stream(generation_stream):
             prompt_cache = model.create_cache(allocator=allocator)
-            prompt_cache.load_sequence(args.prompt_cache_file)
+            load_sequence(prompt_cache, args.prompt_cache_file)
 
     response = generate(
         model,

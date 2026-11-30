@@ -345,5 +345,5 @@ class DecoderLayer(nn.Module):
             )
         conv_window = (self.local_mixer.L_cache - 1, self.local_mixer.kv_dim)
         return StateCache(
-            (conv_window, conv_window), (dtype, dtype), allocator=allocator
+            (conv_window, conv_window), dtypes=(dtype, dtype), allocator=allocator
         )

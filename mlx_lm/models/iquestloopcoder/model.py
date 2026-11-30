@@ -58,11 +58,8 @@ class IQuestLoopCoderModel(nn.Module):
         loop1_kv = []
         for layer, c in zip(self.layers, cache):
             h_norm = layer.input_layernorm(h)
-            offset = c.offset if c is not None else 0
-            q1, k1, v1 = layer.self_attn.get_qkv(h_norm, offset)
-
-            if c is not None:
-                k1, v1 = c.update_and_fetch(k1, v1)
+            q1, k1, v1 = layer.self_attn.get_qkv(h_norm, c.offset)
+            k1, v1 = c.update_and_fetch(k1, v1)
             loop1_kv.append((k1, v1, c))
 
             out = layer.self_attn.attention(q1, k1, v1, mask, cache=c)
@@ -75,13 +72,11 @@ class IQuestLoopCoderModel(nn.Module):
             self.layers, self.gate_projections, cache[len(self.layers) :], loop1_kv
         ):
             h_norm = layer.input_layernorm(h)
-            offset = c.offset if c is not None else 0
-            q2, k2, v2 = layer.self_attn.get_qkv(h_norm, offset)
+            q2, k2, v2 = layer.self_attn.get_qkv(h_norm, c.offset)
             gate = gate_proj(q2)
             attn_global = layer.self_attn.attention(q2, k1, v1, mask, cache=c1)
 
-            if c is not None:
-                k2, v2 = c.update_and_fetch(k2, v2)
+            k2, v2 = c.update_and_fetch(k2, v2)
             attn_local = layer.self_attn.attention(
                 q2,
                 k2,
