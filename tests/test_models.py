@@ -881,6 +881,14 @@ class TestModels(unittest.TestCase):
         )
         model = qwen4_exp.Model(args)
 
+        # transformers saves the QSA layers as `indexed_attention`.
+        layer_types = ["linear_attention"] * 3 + ["indexed_attention"]
+        hf_args = qwen4_exp.ModelArgs(
+            model_type="qwen4_exp",
+            text_config={**args.text_config, "layer_types": layer_types},
+        )
+        self.assertEqual(hf_args.text.layer_types, args.text.layer_types)
+
         # Each checkpoint layout (split block inject, n-gram row shards, norms as `w`
         # for HF and mlx-vlm) must sanitize to the model weights.
         ref = copy.deepcopy(model)
