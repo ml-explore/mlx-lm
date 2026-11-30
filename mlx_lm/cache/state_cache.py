@@ -78,9 +78,7 @@ class StateStorage(Storage):
 
     def write(self, index: int, *, value: mx.array) -> None:
         state = self._states[index]
-        check_array(
-            value, name=f"state {index}", shape=tuple(state.shape), dtype=state.dtype
-        )
+        check_array(value, name="state", shape=state.shape, dtype=state.dtype)
 
         self._states[index] = value
 

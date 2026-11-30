@@ -3,7 +3,7 @@
 from typing import Any, Sequence
 
 import mlx.core as mx
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten
 
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Storage
 
@@ -128,17 +128,24 @@ class ModelCache:
             raise ValueError("The cache has no sequences.")
 
         starts = self._lengths
-        handles = tree_map(
-            lambda cache: cache.handle(starts=starts, num_tokens=num_tokens),
-            self._layers,
-        )
+        handles = []
+        for entry in self._layers:
+            if isinstance(entry, tuple):
+                handles.append(
+                    tuple(
+                        cache.handle(starts=starts, num_tokens=num_tokens)
+                        for cache in entry
+                    )
+                )
+            else:
+                handles.append(entry.handle(starts=starts, num_tokens=num_tokens))
 
         self._lengths = tuple(length + num_tokens for length in self._lengths)
         self._longest = tuple(
             max(most, length)
             for most, length in zip(self._longest, self._lengths, strict=True)
         )
-        return handles
+        return tuple(handles)
 
     def rollback(self, num_tokens: Sequence[int]) -> None:
         """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every
