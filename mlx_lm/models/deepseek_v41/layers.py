@@ -1,6 +1,5 @@
 # Copyright © 2026 Apple Inc.
 
-import dataclasses
 from typing import Optional
 
 import mlx.core as mx
@@ -9,23 +8,23 @@ from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
     IdentityEncoding,
-    LayerCache,
-    LayerCacheHandle,
     PagedTokenStorage,
     ShapeDtype,
-    Storage,
     TokenStorageFactory,
 )
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
+from mlx_lm.models.deepseek_v41.cache import (
+    CompressedCache,
+    CompressedCacheHandle,
+    append,
+)
 from mlx_lm.models.deepseek_v41.config import ModelArgs
 from mlx_lm.models.deepseek_v41.kernels import sinkhorn
 
 __all__ = [
     "Attention",
-    "CompressedCache",
-    "CompressedSequence",
     "Compressor",
     "DecoderLayer",
     "DeepseekV41SwiGLU",
@@ -35,7 +34,6 @@ __all__ = [
     "MoE",
     "Router",
     "SharedMLP",
-    "append",
     "collapse",
 ]
 
@@ -65,133 +63,6 @@ def _apply_rope(
     return mx.concatenate([head, tail.astype(x.dtype)], axis=-1)
 
 
-def append(cached: Optional[mx.array], new: mx.array) -> mx.array:
-    if cached is None:
-        return new
-    return mx.concatenate([cached, new], axis=1)
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class CompressedSequence:
-    """What a CompressedCache keeps of its sequence."""
-
-    offset: int
-    window: mx.array | None
-    compress_kv: mx.array | None
-    index_k: mx.array | None
-    pending_kv: mx.array | None
-    pending_gate: mx.array | None
-
-
-class CompressedCache(LayerCache, LayerCacheHandle, Storage):
-    """One sequence's cache for one decoder layer: the sliding window, the closed
-    compressed groups and their index keys, and the rows of the group that is
-    still open. The layer reads and writes it directly, so it is its own handle
-    and its own storage, until a storage kind for compressed groups exists. It
-    can't roll back: evicted window rows and closed groups are gone."""
-
-    def __init__(self, *, window_size: int):
-        super().__init__()
-        self.window_size = window_size
-        self._num_sequences = 0
-        self.offset = 0
-        self.window: mx.array | None = None
-        self.compress_kv: mx.array | None = None
-        self.index_k: mx.array | None = None
-        self.pending_kv: mx.array | None = None
-        self.pending_gate: mx.array | None = None
-
-    @property
-    def storages(self) -> tuple[Storage, ...]:
-        return (self,)
-
-    def allocate_sequences(self, num_sequences: int) -> None:
-        if self._num_sequences + num_sequences > 1:
-            raise ValueError("DeepSeek-V4.1's cache holds one sequence.")
-        self._num_sequences += num_sequences
-
-    def read_sequence(self, sequence: int, *, length: int) -> CompressedSequence:
-        del sequence, length
-        return CompressedSequence(
-            offset=self.offset,
-            window=self.window,
-            compress_kv=self.compress_kv,
-            index_k=self.index_k,
-            pending_kv=self.pending_kv,
-            pending_gate=self.pending_gate,
-        )
-
-    def write_sequence(
-        self, sequence: int, *, contents: CompressedSequence, length: int
-    ) -> None:
-        del sequence, length
-        if not isinstance(contents, CompressedSequence):
-            raise ValueError(
-                "A CompressedCache takes a CompressedSequence, not "
-                f"{type(contents).__name__}."
-            )
-        self.offset = contents.offset
-        self.window = contents.window
-        self.compress_kv = contents.compress_kv
-        self.index_k = contents.index_k
-        self.pending_kv = contents.pending_kv
-        self.pending_gate = contents.pending_gate
-
-    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> "CompressedCache":
-        del starts, num_tokens
-        return self
-
-    @property
-    def max_rollback(self) -> int:
-        return 0
-
-    def keep_sequences(self, sequences: tuple[int, ...]) -> None:
-        if sequences:
-            return
-
-        # The sequence was freed.
-        self._num_sequences = 0
-        self.offset = 0
-        self.window = None
-        self.compress_kv = None
-        self.index_k = None
-        self.pending_kv = None
-        self.pending_gate = None
-
-    @property
-    def state(self) -> tuple[mx.array, ...]:
-        arrays = (
-            self.window,
-            self.compress_kv,
-            self.index_k,
-            self.pending_kv,
-            self.pending_gate,
-        )
-        return tuple(array for array in arrays if array is not None)
-
-    @property
-    def nbytes(self) -> int:
-        # Its own storage: summing its storages would come back here.
-        return sum(array.nbytes for array in self.state)
-
-    def depends_on(self, array: mx.array) -> None:
-        self.window = mx.depends(self.window, array)
-
-    def update_window(self, kv: mx.array) -> mx.array:
-        """Return the window with kv appended, and keep its last rows."""
-        window = append(self.window, kv)
-        self.window = window[:, -self.window_size :]
-        self.offset += kv.shape[1]
-        return window
-
-    # For the legacy caches' callers.
-    def is_trimmable(self) -> bool:
-        return False
-
-    def empty(self) -> bool:
-        return self.offset == 0
-
-
 class DeepseekV41SwiGLU(nn.Module):
     """DeepSeek-V4.1's clamped SwiGLU activation."""
 
@@ -219,7 +90,7 @@ class Compressor(nn.Module):
         self.kv_norm = nn.RMSNorm(args.head_dim, eps=args.rms_norm_eps)
 
     def __call__(
-        self, x: mx.array, start_pos: int, cache: CompressedCache
+        self, x: mx.array, start_pos: int, cache: CompressedCacheHandle
     ) -> tuple[Optional[mx.array], int]:
         """Pool each full group of ratio tokens into one latent. Return the
         latents, or None if no group is full, and the index of the first one."""
@@ -227,12 +98,12 @@ class Compressor(nn.Module):
             return self.kv_norm(self.kv_proj(x)), start_pos
 
         h = x.astype(mx.float32)
-        pending = 0 if cache.pending_kv is None else cache.pending_kv.shape[1]
-        kv = append(cache.pending_kv, self.kv_proj(h))
-        gate = append(cache.pending_gate, self.gate_proj(h))
+        pending_kv, pending_gate = cache.open_group
+        pending = 0 if pending_kv is None else pending_kv.shape[1]
+        kv = append(pending_kv, self.kv_proj(h))
+        gate = append(pending_gate, self.gate_proj(h))
         full = kv.shape[1] - kv.shape[1] % self.ratio
-        cache.pending_kv = kv[:, full:]
-        cache.pending_gate = gate[:, full:]
+        cache.keep_open_group(kv[:, full:], gate[:, full:])
         # A group takes the position of its first token, and the RoPE scale
         # multiplies the offset by the ratio, so return the group index.
         first = (start_pos - pending) // self.ratio
@@ -473,7 +344,7 @@ class Attention(nn.Module):
         *,
         start_pos: int,
         window_idx: mx.array,
-        cache: CompressedCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> mx.array:
         batch, length, _ = x.shape
@@ -524,7 +395,7 @@ class Attention(nn.Module):
         x: mx.array,
         *,
         start_pos: int,
-        cache: CompressedCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> None:
         """Add the new compressed KV and index keys to the cache, and share them."""
@@ -538,7 +409,7 @@ class Attention(nn.Module):
                 scale=self.ratio,
             )
             kv = _fake_quant_fp4(kv, block_size=16, e4m3_scale=True)
-            cache.compress_kv = append(cache.compress_kv, kv)
+            cache.add_compress_kv(kv)
             if self.is_index_source:
                 k = self.indexer.k_norm(self.indexer.k_proj(latent))
                 k = _apply_rope(
@@ -549,7 +420,7 @@ class Attention(nn.Module):
                     scale=self.ratio,
                 )
                 k = _fake_quant_fp4(k, block_size=32)
-                cache.index_k = append(cache.index_k, k)
+                cache.add_index_k(k)
         shared["compress_kv"] = cache.compress_kv
         if self.is_index_source:
             shared["index_k"] = cache.index_k
@@ -708,7 +579,7 @@ class DecoderLayer(nn.Module):
         *,
         start_pos: int,
         window_idx: mx.array,
-        cache: CompressedCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> tuple[mx.array, mx.array]:
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)

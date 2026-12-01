@@ -1,68 +1,285 @@
 # Copyright © 2026 Apple Inc.
 
-import array
 import collections
 import dataclasses
-import hashlib
+import itertools
 from typing import Any, Sequence
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.storage import StoredTokens
 from mlx_lm.cache.model_cache import ModelCache
 
 __all__ = ["PrefixCache"]
 
-# What a block or a snapshot keeps of each storage of a cache.
-_Contents = tuple[Any, ...]
 
+class PrefixCache:
+    """Copies of sequences, by their tokens, to start a prompt from its longest
+    kept prefix. Past ``max_sequences`` or ``max_bytes``, the oldest go first,
+    from the earliest kind in ``eviction_order`` that holds at least as many as
+    the next. A copy counts at its largest size over ``group``, so that every
+    rank evicts the same."""
 
-def _chained_key(parent: bytes, tokens: Sequence[int]) -> bytes:
-    """The key of ``tokens`` after the prefix that ``parent`` names."""
-    # Token ids as int64: media ids are negative.
-    data = parent + array.array("q", tokens).tobytes()
-    return hashlib.blake2b(data, digest_size=16).digest()
+    def __init__(
+        self,
+        *,
+        max_sequences: int = 10,
+        max_bytes: int | None = None,
+        eviction_order: Sequence[str] = ("assistant", "user", "system"),
+        group: mx.distributed.Group | None = None,
+    ):
+        self._max_sequences = max_sequences
+        self._max_bytes = max_bytes
+        self._group = group
+        self._trie = TokenTrie()
+        self._order = EvictionOrder(eviction_order)
+        self._nbytes = 0
 
+    def restore(self, tokens: Sequence[int], *, cache: ModelCache) -> tuple[int, int]:
+        """Add a sequence holding the longest kept prefix of ``tokens`` to
+        ``cache``; return its index and the prefix's length. A longer kept
+        sequence serves too, rolled back, if the cache can roll it back that
+        far. Leave out a prompt's last token to have one to forward."""
+        tokens = tuple(tokens)
+        match = self._trie.search(tokens)
+        kept, length = match.prefix, len(match.prefix)
+        if match.longer is not None:
+            longest = self._trie[match.longer].longest
+            limit = cache.max_rollback
+            if limit is None or longest - match.common <= limit:
+                kept, length = match.longer, match.common
+        if length == 0:
+            return cache.allocate_sequence(), 0
 
-def _block_keys(tokens: Sequence[int], *, block_size: int) -> list[bytes]:
-    """The keys of the full blocks of ``tokens``, each chained on the last."""
-    keys = []
-    parent = b""
-    for start in range(0, len(tokens) - block_size + 1, block_size):
-        parent = _chained_key(parent, tokens[start : start + block_size])
-        keys.append(parent)
-    return keys
+        entry = self._trie[kept]
+        sequence = cache.add_sequence(
+            entry.contents, length=len(kept), longest=entry.longest
+        )
+        if length < len(kept):
+            counts = [0] * cache.num_sequences
+            counts[sequence] = len(kept) - length
+            cache.rollback(counts)
+        return sequence, length
 
+    def keep(
+        self,
+        tokens: Sequence[int],
+        *,
+        cache: ModelCache,
+        sequence: int,
+        kind: str = "assistant",
+    ) -> None:
+        """Keep a copy of ``sequence``, which holds ``tokens``, as a sequence of
+        ``kind``."""
+        tokens = tuple(tokens)
+        if cache.lengths[sequence] != len(tokens):
+            raise ValueError(
+                f"Sequence {sequence} holds {cache.lengths[sequence]} tokens, not "
+                f"{len(tokens)}."
+            )
+        if kind not in self._order.kinds:
+            raise ValueError(f"Kinds are {self._order.kinds}, not {kind!r}.")
 
-def _snapshot_key(
-    tokens: Sequence[int], *, block_keys: Sequence[bytes], block_size: int
-) -> bytes:
-    """The key of a snapshot of ``tokens``, chained on its last full block."""
-    num_blocks = len(tokens) // block_size
-    parent = block_keys[num_blocks - 1] if num_blocks else b""
-    return _chained_key(parent, tokens[num_blocks * block_size :])
+        contents = cache.read_sequence(sequence)
+        entry = CacheEntry(
+            contents=contents,
+            longest=cache.longest[sequence],
+            nbytes=self._agreed_size(contents),
+            kind=kind,
+        )
+        replaced = self._trie.add(tokens, entry)
+        if replaced is not None:
+            self._forget(tokens, replaced)
+        self._order.add(tokens, kind=kind)
+        self._nbytes += entry.nbytes
 
+        # A sequence the cache rolls back freely serves all its prefixes.
+        if cache.max_rollback is None:
+            for prefix, prefix_entry in self._trie.pop_prefixes(tokens):
+                self._forget(prefix, prefix_entry)
+        self._evict()
 
-def _concatenated(pieces: Sequence[StoredTokens]) -> StoredTokens:
-    """Pieces of one storage's positions, in order, as one; empty ones left out."""
-    ranges, rows, encodings = [], [], []
-    for piece in pieces:
-        for span, span_rows, encoding in zip(
-            piece.ranges, piece.rows, piece.encodings, strict=True
+        # Evaluated, the copies don't hold the cache they came from.
+        mx.async_eval(_arrays(contents))
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    @property
+    def nbytes(self) -> int:
+        return self._nbytes
+
+    def _agreed_size(self, contents: tuple[Any, ...]) -> int:
+        """The bytes of ``contents``, the largest over the group: a pipeline rank
+        holds only its own layers."""
+        nbytes = sum(array.nbytes for array in _arrays(contents))
+        if self._group is None:
+            return nbytes
+
+        # On the CPU, so as not to wait for the work queued on the GPU.
+        agreed = mx.distributed.all_max(
+            mx.array(nbytes, dtype=mx.int64), group=self._group, stream=mx.cpu
+        )
+        return agreed.item()
+
+    def _forget(self, tokens: tuple[int, ...], entry: "CacheEntry") -> None:
+        self._order.remove(tokens, kind=entry.kind)
+        self._nbytes -= entry.nbytes
+
+    def _evict(self) -> None:
+        while len(self._order) > self._max_sequences or (
+            self._max_bytes is not None and self._nbytes > self._max_bytes
         ):
-            start, stop = span
-            if start < stop:
-                ranges.append(span)
-                rows.append(span_rows)
-                encodings.append(encoding)
-    return StoredTokens(
-        ranges=tuple(ranges), rows=tuple(rows), encodings=tuple(encodings)
-    )
+            tokens = self._order.pop()
+            self._nbytes -= self._trie.pop(tokens).nbytes
+
+
+@dataclasses.dataclass(frozen=True)
+class CacheEntry:
+    """A kept copy: what each storage keeps of the sequence, the longest the
+    sequence had been, which bounds its rollbacks, its size and its kind."""
+
+    contents: tuple[Any, ...]
+    longest: int
+    nbytes: int
+    kind: str
+
+
+class EvictionOrder:
+    """The kept token sequences of each kind, oldest first."""
+
+    def __init__(self, kinds: Sequence[str]):
+        self._kept: dict[str, collections.OrderedDict[tuple[int, ...], None]] = {
+            kind: collections.OrderedDict() for kind in kinds
+        }
+
+    def add(self, tokens: tuple[int, ...], *, kind: str) -> None:
+        self._kept[kind][tokens] = None
+
+    def remove(self, tokens: tuple[int, ...], *, kind: str) -> None:
+        del self._kept[kind][tokens]
+
+    def pop(self) -> tuple[int, ...]:
+        """Take out the oldest of the earliest kind that holds at least as many
+        as the next, or of the last kind."""
+        kinds = list(self._kept.values())
+        chosen = kinds[-1]
+        for kept, next_kept in itertools.pairwise(kinds):
+            if kept and len(kept) >= len(next_kept):
+                chosen = kept
+                break
+
+        tokens, _ = chosen.popitem(last=False)
+        return tokens
+
+    def __len__(self) -> int:
+        return sum(len(kept) for kept in self._kept.values())
+
+    @property
+    def kinds(self) -> tuple[str, ...]:
+        return tuple(self._kept)
+
+
+class TokenTrie:
+    """Values kept by token sequences, a node per token."""
+
+    def __init__(self):
+        self._root = TrieNode()
+
+    def __getitem__(self, tokens: tuple[int, ...]) -> Any:
+        node = self._root
+        for token in tokens:
+            node = node.children[token]
+        return node.value
+
+    def add(self, tokens: tuple[int, ...], value: Any) -> Any | None:
+        """Keep ``value`` at ``tokens``; return the value it replaces, if any."""
+        node = self._root
+        for token in tokens:
+            node = node.children.setdefault(token, TrieNode())
+
+        replaced = node.value
+        node.value = value
+        return replaced
+
+    def pop(self, tokens: tuple[int, ...]) -> Any:
+        """Take out the value at ``tokens``, and the nodes that led only to it."""
+        path = [self._root]
+        for token in tokens:
+            path.append(path[-1].children[token])
+        value = path[-1].value
+        path[-1].value = None
+
+        for depth in range(len(tokens), 0, -1):
+            node = path[depth]
+            if node.value is not None or node.children:
+                break
+            del path[depth - 1].children[tokens[depth - 1]]
+        return value
+
+    def pop_prefixes(
+        self, tokens: tuple[int, ...]
+    ) -> list[tuple[tuple[int, ...], Any]]:
+        """Take out the values at the shorter prefixes of ``tokens``, each with
+        its prefix."""
+        popped = []
+        node = self._root
+        for depth, token in enumerate(tokens):
+            if node.value is not None:
+                popped.append((tokens[:depth], node.value))
+                node.value = None
+            node = node.children[token]
+        return popped
+
+    def search(self, tokens: tuple[int, ...]) -> "TrieMatch":
+        """How ``tokens`` meet the kept sequences."""
+        node = self._root
+        prefix = 0
+        common = 0
+        while True:
+            if node.value is not None:
+                prefix = common
+            if common == len(tokens) or tokens[common] not in node.children:
+                break
+            node = node.children[tokens[common]]
+            common += 1
+
+        longer = None
+        if common > prefix:
+            longer = tokens[:common] + _shortest_extension(node)
+        return TrieMatch(prefix=tokens[:prefix], common=common, longer=longer)
+
+
+@dataclasses.dataclass
+class TrieNode:
+    children: dict[int, "TrieNode"] = dataclasses.field(default_factory=dict)
+    value: Any = None
+
+
+@dataclasses.dataclass(frozen=True)
+class TrieMatch:
+    """The longest kept prefix of the tokens, how many of them the trie holds,
+    and the shortest kept sequence through those, if it goes past the prefix."""
+
+    prefix: tuple[int, ...]
+    common: int
+    longer: tuple[int, ...] | None
+
+
+def _shortest_extension(node: TrieNode) -> tuple[int, ...]:
+    """The fewest tokens from ``node`` to a kept value."""
+    queue = collections.deque([(node, ())])
+    while queue:
+        current, extension = queue.popleft()
+        if current.value is not None:
+            return extension
+        for token, child in current.children.items():
+            queue.append((child, extension + (token,)))
+    raise ValueError("A node that leads to no value.")
 
 
 def _arrays(value: Any) -> list[mx.array]:
-    """The arrays in what storages read: dataclasses, dicts, lists and tuples of
-    them, at any depth."""
+    """The arrays in what storages read: in dataclasses, dicts, lists and
+    tuples, at any depth."""
     if isinstance(value, mx.array):
         return [value]
     if dataclasses.is_dataclass(value):
@@ -73,265 +290,5 @@ def _arrays(value: Any) -> list[mx.array]:
         parts = list(value)
     else:
         return []
+
     return [array for part in parts for array in _arrays(part)]
-
-
-@dataclasses.dataclass(frozen=True)
-class _Snapshot:
-    """Where a kept snapshot ends, and the longest its sequence had been, which
-    bounds the rollbacks of a restore."""
-
-    length: int
-    longest: int
-
-
-class _LeastRecentlyUsed:
-    """Values and their sizes by key, dropped least recently used first once
-    their sizes pass a budget."""
-
-    def __init__(self, *, max_bytes: int):
-        self._max_bytes = max_bytes
-        # Each value with its size, the least recently used first.
-        self._items: collections.OrderedDict[bytes, tuple[Any, int]] = (
-            collections.OrderedDict()
-        )
-        self._nbytes = 0
-
-    def __contains__(self, key: bytes) -> bool:
-        return key in self._items
-
-    def __getitem__(self, key: bytes) -> Any:
-        value, _ = self._items[key]
-        return value
-
-    def add(self, key: bytes, value: Any, *, nbytes: int) -> None:
-        self._items[key] = (value, nbytes)
-        self._nbytes += nbytes
-
-    def use(self, keys: Sequence[bytes]) -> None:
-        """Mark those of ``keys`` that are kept used, the last of them most
-        recently."""
-        for key in keys:
-            if key in self._items:
-                self._items.move_to_end(key)
-
-    def evict(self) -> list[bytes]:
-        """Drop the least recently used values until the budget holds; return
-        their keys."""
-        evicted = []
-        while self._nbytes > self._max_bytes:
-            key, (_, nbytes) = self._items.popitem(last=False)
-            self._nbytes -= nbytes
-            evicted.append(key)
-        return evicted
-
-    @property
-    def nbytes(self) -> int:
-        return self._nbytes
-
-
-class PrefixCache:
-    """Kept prefixes of sequences' caches, found by their tokens. A block holds
-    the positions of the storages that keep every position, shared by every
-    prompt that starts with it; a snapshot holds the rest at a sequence's end.
-    One byte budget: the least recently used go first. Every decision uses
-    sizes the ranks of ``group`` agree on, so that they keep the same."""
-
-    def __init__(
-        self,
-        *,
-        max_bytes: int,
-        block_size: int = 256,
-        group: mx.distributed.Group | None = None,
-    ):
-        if max_bytes < 0:
-            raise ValueError(f"max_bytes can't be negative, but is {max_bytes}.")
-        if block_size < 1:
-            raise ValueError(f"A block holds at least 1 token, not {block_size}.")
-        self._block_size = block_size
-        self._group = group
-        self._entries = _LeastRecentlyUsed(max_bytes=max_bytes)
-        self._snapshots: dict[bytes, _Snapshot] = {}
-
-    def restore(self, tokens: Sequence[int], *, cache: ModelCache) -> tuple[int, int]:
-        """Add a sequence holding the longest kept prefix of ``tokens`` to
-        ``cache``; return its index and the prefix's length, 0 for an empty
-        sequence. The prefix can be all of ``tokens``: leave out a prompt's last
-        token to have one to forward."""
-        block_keys = _block_keys(tokens, block_size=self._block_size)
-        blocks = self._kept_blocks(block_keys)
-        snapshot = self._longest_snapshot(tokens, block_keys=block_keys)
-        length = 0 if snapshot is None else self._snapshots[snapshot].length
-        # Blocks alone resume a prefix when they keep every storage.
-        resumable = bool(blocks) and all(
-            part is not None for part in self._entries[blocks[-1]]
-        )
-        if resumable and len(blocks) * self._block_size > length:
-            snapshot, length = None, len(blocks) * self._block_size
-        if length == 0:
-            return cache.allocate_sequence(), 0
-
-        blocks = blocks[: length // self._block_size]
-        contents = self._contents(cache, blocks=blocks, snapshot=snapshot)
-        # A snapshot's sequence may have rolled back: the restore rolls back no
-        # further than it could.
-        longest = length if snapshot is None else self._snapshots[snapshot].longest
-        sequence = cache.add_sequence(contents, length=length, longest=longest)
-        self._use(blocks, snapshot=snapshot)
-        return sequence, length
-
-    def keep_blocks(
-        self, tokens: Sequence[int], *, cache: ModelCache, sequence: int
-    ) -> None:
-        """Keep the full blocks of ``tokens`` that ``sequence`` holds and that
-        aren't kept yet."""
-        if cache.lengths[sequence] < len(tokens):
-            raise ValueError(
-                f"Sequence {sequence} holds {cache.lengths[sequence]} tokens, not "
-                f"{len(tokens)}."
-            )
-        block_keys = _block_keys(tokens, block_size=self._block_size)
-        self._add_blocks(block_keys, cache=cache, sequence=sequence)
-        self._use(block_keys, snapshot=None)
-        self._evict()
-
-    def keep_snapshot(
-        self, tokens: Sequence[int], *, cache: ModelCache, sequence: int
-    ) -> None:
-        """Keep, at the end of ``tokens``, what blocks can't hold, and the blocks
-        before it; ``sequence`` holds exactly ``tokens``."""
-        length = len(tokens)
-        if cache.lengths[sequence] != length:
-            raise ValueError(
-                f"A snapshot keeps a sequence's end: sequence {sequence} holds "
-                f"{cache.lengths[sequence]} tokens, not {length}."
-            )
-        block_keys = _block_keys(tokens, block_size=self._block_size)
-        self._add_blocks(block_keys, cache=cache, sequence=sequence)
-        key = _snapshot_key(tokens, block_keys=block_keys, block_size=self._block_size)
-        if key not in self._entries:
-            snapshot = _Snapshot(length=length, longest=cache.longest[sequence])
-            self._add_snapshot(key, snapshot, cache=cache, sequence=sequence)
-        # Evicting only now leaves every key this keeps to mark used.
-        self._use(block_keys, snapshot=key)
-        self._evict()
-
-    @property
-    def nbytes(self) -> int:
-        return self._entries.nbytes
-
-    def _kept_blocks(self, block_keys: Sequence[bytes]) -> list[bytes]:
-        """The leading keys of ``block_keys`` that are kept."""
-        kept = []
-        for key in block_keys:
-            if key not in self._entries:
-                break
-            kept.append(key)
-        return kept
-
-    def _longest_snapshot(
-        self, tokens: Sequence[int], *, block_keys: Sequence[bytes]
-    ) -> bytes | None:
-        """The key of the longest kept snapshot of a prefix of ``tokens``, whose
-        full blocks have ``block_keys``; None if there is none. Its blocks are
-        kept too, if they hold anything: a snapshot is marked used before its
-        blocks, so it goes first."""
-        lengths = {snapshot.length for snapshot in self._snapshots.values()}
-        for length in sorted(lengths, reverse=True):
-            if length > len(tokens):
-                continue
-            key = _snapshot_key(
-                tokens[:length], block_keys=block_keys, block_size=self._block_size
-            )
-            if key in self._snapshots:
-                return key
-        return None
-
-    def _contents(
-        self, cache: ModelCache, *, blocks: Sequence[bytes], snapshot: bytes | None
-    ) -> list[Any]:
-        """What a restore from ``blocks`` and ``snapshot`` writes to each storage
-        of ``cache``."""
-        contents = []
-        for index in range(len(cache.storages)):
-            parts = [self._entries[block][index] for block in blocks]
-            if snapshot is not None:
-                parts.append(self._entries[snapshot][index])
-            # The snapshot's part alone: there are no blocks, or they keep
-            # nothing of this storage.
-            if len(parts) == 1 or parts[0] is None:
-                contents.append(parts[-1])
-            else:
-                contents.append(_concatenated(parts))
-        return contents
-
-    def _add_blocks(
-        self, block_keys: Sequence[bytes], *, cache: ModelCache, sequence: int
-    ) -> None:
-        """Keep the blocks of ``block_keys`` of ``sequence`` that aren't kept
-        yet: what the storages that keep every position hold of them."""
-        new = {}
-        for index, key in enumerate(block_keys):
-            if key not in self._entries:
-                start = index * self._block_size
-                stop = start + self._block_size
-                new[key] = tuple(
-                    storage.read_positions(sequence, start=start, stop=stop)
-                    for storage in cache.storages
-                )
-        self._add(new)
-
-    def _add_snapshot(
-        self, key: bytes, snapshot: _Snapshot, *, cache: ModelCache, sequence: int
-    ) -> None:
-        """Keep ``snapshot`` of ``sequence``: its positions after its full blocks
-        in the storages that keep every position, and all the others keep."""
-        length = snapshot.length
-        start = length // self._block_size * self._block_size
-        contents = []
-        for storage in cache.storages:
-            part = storage.read_positions(sequence, start=start, stop=length)
-            if part is None:
-                part = storage.read_sequence(sequence, length=length)
-            contents.append(part)
-        self._add({key: tuple(contents)})
-        # A snapshot of no bytes isn't kept.
-        if key in self._entries:
-            self._snapshots[key] = snapshot
-
-    def _add(self, new: dict[bytes, _Contents]) -> None:
-        """Keep ``new`` entries, at sizes every rank agrees on; those of no bytes
-        hold nothing a restore needs."""
-        if not new:
-            return
-        sizes = self._agreed_sizes(
-            [sum(array.nbytes for array in _arrays(entry)) for entry in new.values()]
-        )
-        kept = []
-        for (key, entry), size in zip(new.items(), sizes, strict=True):
-            if size > 0:
-                self._entries.add(key, entry, nbytes=size)
-                kept.append(entry)
-        # Copies: once evaluated, they don't hold the caches they came from.
-        mx.async_eval(_arrays(kept))
-
-    def _agreed_sizes(self, sizes: list[int]) -> list[int]:
-        """The largest of each size over the group: a pipeline rank holds only
-        its own layers, and every rank must evict the same."""
-        if self._group is None:
-            return sizes
-        agreed = mx.distributed.all_max(
-            mx.array(sizes, dtype=mx.int64), group=self._group
-        )
-        return agreed.tolist()
-
-    def _use(self, blocks: Sequence[bytes], *, snapshot: bytes | None) -> None:
-        """Mark a snapshot and its blocks used: the snapshot first, then the
-        blocks from the last, so that a prefix is evicted after what extends it."""
-        if snapshot is not None:
-            self._entries.use([snapshot])
-        self._entries.use(list(reversed(blocks)))
-
-    def _evict(self) -> None:
-        for key in self._entries.evict():
-            self._snapshots.pop(key, None)

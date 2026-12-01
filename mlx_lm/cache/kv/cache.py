@@ -4,13 +4,7 @@ import mlx.core as mx
 
 from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding
 from mlx_lm.cache.kv.storage import TokenStorage, TokenStorageFactory
-from mlx_lm.cache.layer_cache import (
-    LayerCache,
-    LayerCacheHandle,
-    Mask,
-    ShapeDtype,
-    Storage,
-)
+from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Mask, ShapeDtype
 
 __all__ = [
     "TokenCacheHandle",
@@ -35,21 +29,16 @@ class TokenCacheHandle(LayerCacheHandle):
         window: int | None,
         starts: tuple[int, ...],
         num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
     ):
         super().__init__()
         self._storage = storage
         self._window = window
         self._starts = starts
         self._num_tokens = num_tokens
-        self._offset = mx.array(starts)
-
-    @property
-    def offset(self) -> mx.array:
-        return self._offset
-
-    @property
-    def starts(self) -> tuple[int, ...]:
-        return self._starts
+        self._offset = offset
+        self._positions = positions
 
     def make_mask(
         self,
@@ -66,24 +55,38 @@ class TokenCacheHandle(LayerCacheHandle):
             raise ValueError(
                 f"The model's window is {window_size}, the cache's {self._window}."
             )
+
         return self._storage.mask(
-            starts=self._starts, num_tokens=self._num_tokens, return_array=return_array
+            starts=self._starts,
+            num_tokens=self._num_tokens,
+            positions=self._positions,
+            return_array=return_array,
         )
 
     def qk_positions(self) -> tuple[mx.array, mx.array]:
         """Query positions [sequences, tokens] and key positions [sequences, keys]."""
-        query_positions = self._offset[:, None] + mx.arange(self._num_tokens)
         key_positions = self._storage.key_positions(
-            starts=self._starts, num_tokens=self._num_tokens
+            starts=self._starts, num_tokens=self._num_tokens, positions=self._positions
         )
-        return query_positions, key_positions
+        return self._positions, key_positions
 
     def depends_on(self, *arrays: mx.array) -> None:
         self._storage.depends_on(*arrays)
 
+    @property
+    def offset(self) -> mx.array:
+        return self._offset
+
+    @property
+    def starts(self) -> tuple[int, ...]:
+        return self._starts
+
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
         return self._storage.write(
-            rows, starts=self._starts, num_tokens=self._num_tokens
+            rows,
+            starts=self._starts,
+            num_tokens=self._num_tokens,
+            positions=self._positions,
         )
 
 
@@ -97,28 +100,8 @@ class TokenCache(LayerCache):
         self._storage = storage
 
     @property
-    def storages(self) -> tuple[Storage, ...]:
-        return (self._storage,)
-
-
-def _keys_and_values_storage(
-    *,
-    num_heads: int,
-    key_dim: int,
-    value_dim: int | None,
-    dtype: mx.Dtype,
-    window: int | None,
-    token_storage: TokenStorageFactory,
-) -> TokenStorage:
-    if value_dim is None:
-        value_dim = key_dim
-    return token_storage(
-        rows={
-            "keys": ShapeDtype((num_heads, key_dim), dtype=dtype),
-            "values": ShapeDtype((num_heads, value_dim), dtype=dtype),
-        },
-        window=window,
-    )
+    def storage(self) -> TokenStorage:
+        return self._storage
 
 
 class KVCacheHandle(TokenCacheHandle):
@@ -179,9 +162,21 @@ class KVCache(TokenCache):
         )
         super().__init__(window=window, storage=storage)
 
-    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> KVCacheHandle:
+    def handle(
+        self,
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
+    ) -> KVCacheHandle:
         return KVCacheHandle(
-            self._storage, window=self._window, starts=starts, num_tokens=num_tokens
+            self._storage,
+            window=self._window,
+            starts=starts,
+            num_tokens=num_tokens,
+            offset=offset,
+            positions=positions,
         )
 
 
@@ -231,17 +226,31 @@ class RawKVCache(TokenCache):
             window=window,
             token_storage=token_storage,
         )
+
         policy = storage.encoding_policy
         if policy.encoding != IdentityEncoding():
             raise ValueError(
                 "A layer that reads its keys and values itself keeps them as "
                 f"written; it can't follow {policy}."
             )
+
         super().__init__(window=window, storage=storage)
 
-    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> RawKVCacheHandle:
+    def handle(
+        self,
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
+    ) -> RawKVCacheHandle:
         return RawKVCacheHandle(
-            self._storage, window=self._window, starts=starts, num_tokens=num_tokens
+            self._storage,
+            window=self._window,
+            starts=starts,
+            num_tokens=num_tokens,
+            offset=offset,
+            positions=positions,
         )
 
 
@@ -255,19 +264,6 @@ class KeyCacheHandle(TokenCacheHandle):
         queries see, as stored."""
         self._fetched = self._write({"keys": keys})["keys"]
         return self._fetched
-
-    @property
-    def keys(self) -> Encoded:
-        """What ``update_and_fetch`` returned in this forward, for ties."""
-        if self._fetched is None:
-            raise ValueError("No keys were written in this forward yet.")
-        return self._fetched
-
-    @property
-    def num_keys(self) -> int:
-        """How many keys each query sees: the last axis of ``scores``."""
-        _, _, num_keys, _ = self.keys[0].shape
-        return num_keys
 
     def scores(
         self,
@@ -293,6 +289,19 @@ class KeyCacheHandle(TokenCacheHandle):
         """``keys`` as one array, for reads ``scores`` doesn't cover."""
         return self._storage.encoding.decode(keys)
 
+    @property
+    def keys(self) -> Encoded:
+        """What ``update_and_fetch`` returned in this forward, for ties."""
+        if self._fetched is None:
+            raise ValueError("No keys were written in this forward yet.")
+        return self._fetched
+
+    @property
+    def num_keys(self) -> int:
+        """How many keys each query sees: the last axis of ``scores``."""
+        _, _, num_keys, _ = self.keys[0].shape
+        return num_keys
+
 
 class KeyCache(TokenCache):
     """The keys a layer reads itself, such as a sparse indexer's, without values."""
@@ -310,7 +319,39 @@ class KeyCache(TokenCache):
         )
         super().__init__(window=None, storage=storage)
 
-    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> KeyCacheHandle:
+    def handle(
+        self,
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
+    ) -> KeyCacheHandle:
         return KeyCacheHandle(
-            self._storage, window=self._window, starts=starts, num_tokens=num_tokens
+            self._storage,
+            window=self._window,
+            starts=starts,
+            num_tokens=num_tokens,
+            offset=offset,
+            positions=positions,
         )
+
+
+def _keys_and_values_storage(
+    *,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int | None,
+    dtype: mx.Dtype,
+    window: int | None,
+    token_storage: TokenStorageFactory,
+) -> TokenStorage:
+    if value_dim is None:
+        value_dim = key_dim
+    return token_storage(
+        rows={
+            "keys": ShapeDtype((num_heads, key_dim), dtype=dtype),
+            "values": ShapeDtype((num_heads, value_dim), dtype=dtype),
+        },
+        window=window,
+    )

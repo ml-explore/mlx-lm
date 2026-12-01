@@ -20,46 +20,12 @@ _ENCODINGS = {
 }
 
 
-def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:
-    """The layout of a saved sequence's arrays, in this version of the format."""
-    if _LAYOUT_KEY not in metadata:
-        raise ValueError(
-            f"{file_name} holds no saved sequence. A prompt cache saved by an older "
-            "mlx-lm must be saved again with mlx_lm.cache_prompt."
-        )
-    layout = json.loads(metadata[_LAYOUT_KEY])
-    if layout.get("version") != _VERSION:
-        raise ValueError(
-            f"{file_name} has version {layout.get('version')!r} of the format, "
-            f"not {_VERSION}."
-        )
-    return layout
-
-
 def read_metadata(file_name: str) -> dict[str, str]:
     """The caller's metadata of a saved sequence, without reading its arrays."""
     # Loading is lazy: it reads only the header.
     _, metadata = mx.load(file_name, return_metadata=True)
     _layout(metadata, file_name=file_name)
     return {key: value for key, value in metadata.items() if key != _LAYOUT_KEY}
-
-
-def _encoding_layout(encoding: Encoding) -> list[Any]:
-    """How an encoding is saved: its class name and fields."""
-    if type(encoding) not in _ENCODINGS.values():
-        raise ValueError(f"Rows in {encoding} can't be saved.")
-    return [type(encoding).__name__, dataclasses.asdict(encoding)]
-
-
-def _rows_layout(part: StoredTokens) -> dict[str, Any]:
-    """How a token storage's rows are saved: everything but the arrays."""
-    return {
-        "ranges": [list(span) for span in part.ranges],
-        "encodings": [_encoding_layout(encoding) for encoding in part.encodings],
-        "leaves": [
-            {name: len(encoded) for name, encoded in rows.items()} for rows in part.rows
-        ],
-    }
 
 
 def save_sequence(
@@ -106,6 +72,66 @@ def save_sequence(
     )
 
 
+def load_sequence(cache: ModelCache, file_name: str) -> int:
+    """Add the sequence saved in ``file_name`` to ``cache``; returns its index."""
+    arrays, metadata = mx.load(file_name, return_metadata=True)
+    layout = _layout(metadata, file_name=file_name)
+    try:
+        contents = []
+        for index, storage in enumerate(layout["storages"]):
+            if "states" in storage:
+                states = range(storage["states"])
+                contents.append(tuple(arrays[f"{index}.{state}"] for state in states))
+            else:
+                contents.append(_rows(storage, arrays, index=index))
+        length = layout["length"]
+        longest = layout["longest"]
+    except KeyError as error:
+        raise ValueError(
+            f"{file_name} has no {error}: it isn't a whole saved sequence."
+        ) from error
+
+    sequence = cache.add_sequence(contents, length=length, longest=longest)
+    # Loading is lazy: read the file before it can change.
+    mx.eval(cache.state)
+    return sequence
+
+
+def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:
+    """The layout of a saved sequence's arrays, in this version of the format."""
+    if _LAYOUT_KEY not in metadata:
+        raise ValueError(
+            f"{file_name} holds no saved sequence. A prompt cache saved by an older "
+            "mlx-lm must be saved again with mlx_lm.cache_prompt."
+        )
+
+    layout = json.loads(metadata[_LAYOUT_KEY])
+    if layout.get("version") != _VERSION:
+        raise ValueError(
+            f"{file_name} has version {layout.get('version')!r} of the format, "
+            f"not {_VERSION}."
+        )
+    return layout
+
+
+def _encoding_layout(encoding: Encoding) -> list[Any]:
+    """How an encoding is saved: its class name and fields."""
+    if type(encoding) not in _ENCODINGS.values():
+        raise ValueError(f"Rows in {encoding} can't be saved.")
+    return [type(encoding).__name__, dataclasses.asdict(encoding)]
+
+
+def _rows_layout(part: StoredTokens) -> dict[str, Any]:
+    """How a token storage's rows are saved: everything but the arrays."""
+    return {
+        "ranges": [list(span) for span in part.ranges],
+        "encoding": _encoding_layout(part.encoding),
+        "leaves": [
+            {name: len(encoded) for name, encoded in rows.items()} for rows in part.rows
+        ],
+    }
+
+
 def _encoding(name: str, fields: dict[str, Any]) -> Encoding:
     """The encoding ``_encoding_layout`` saved."""
     if name not in _ENCODINGS:
@@ -130,32 +156,5 @@ def _rows(
     return StoredTokens(
         ranges=tuple((start, stop) for start, stop in storage["ranges"]),
         rows=tuple(rows),
-        encodings=tuple(
-            _encoding(name, fields) for name, fields in storage["encodings"]
-        ),
+        encoding=_encoding(*storage["encoding"]),
     )
-
-
-def load_sequence(cache: ModelCache, file_name: str) -> int:
-    """Add the sequence saved in ``file_name`` to ``cache``; returns its index."""
-    arrays, metadata = mx.load(file_name, return_metadata=True)
-    layout = _layout(metadata, file_name=file_name)
-    try:
-        contents = []
-        for index, storage in enumerate(layout["storages"]):
-            if "states" in storage:
-                states = range(storage["states"])
-                contents.append(tuple(arrays[f"{index}.{state}"] for state in states))
-            else:
-                contents.append(_rows(storage, arrays, index=index))
-        length = layout["length"]
-        longest = layout["longest"]
-    except KeyError as error:
-        raise ValueError(
-            f"{file_name} has no {error}: it isn't a whole saved sequence."
-        ) from error
-
-    sequence = cache.add_sequence(contents, length=length, longest=longest)
-    # Loading is lazy: read the file before it can change.
-    mx.eval(cache.state)
-    return sequence

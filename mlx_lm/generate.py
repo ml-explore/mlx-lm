@@ -477,6 +477,13 @@ def generate_step(
                 )
         if isinstance(prompt_cache, ModelCache):
             _continue_one_sequence(prompt_cache)
+            num_prompt = (
+                len(input_embeddings) if input_embeddings is not None else len(prompt)
+            )
+            # Room for the prompt and every new token: no forward grows the storages.
+            prompt_cache.reserve(
+                prompt_cache.lengths[0] + num_prompt + max(max_tokens, 0)
+            )
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -668,6 +675,8 @@ def speculative_generate_step(
                 (model_cache, num_draft_tokens),
                 (draft_cache, num_draft_tokens - 1),
             )
+            # Room for the prompt, every new token and the drafts past them.
+            num_new = len(prompt) + max(max_tokens, 0) + num_draft_tokens
             for cache, needed in needs:
                 _continue_one_sequence(cache)
                 limit = cache.max_rollback
@@ -676,6 +685,7 @@ def speculative_generate_step(
                         f"Speculative decoding rolls back up to {needed} tokens, "
                         f"but the cache rolls back at most {limit}."
                     )
+                cache.reserve(cache.lengths[0] + num_new)
         elif drafter_cache is not None:
             raise ValueError(
                 "A drafter_cache goes with a ModelCache for the model: a list of "
