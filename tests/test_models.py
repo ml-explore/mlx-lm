@@ -4035,6 +4035,46 @@ class TestModels(unittest.TestCase):
         sanitized = model.sanitize(weights)
         self.assertNotIn("lm_head.weight", sanitized)
 
+    def test_granitemoehybrid_time_step_limit_default(self):
+        # Regression for #2123: configs that omit time_step_limit should get
+        # (0.0, inf), matching transformers' GraniteMoeHybridConfig, not the
+        # old mlx-lm default of (0.001, 100.0).
+        import math
+
+        from mlx_lm.models import granitemoehybrid
+
+        config_without = {
+            "model_type": "granitemoehybrid",
+            "vocab_size": 1000,
+            "hidden_size": 128,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "max_position_embeddings": 1000,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "attention_bias": False,
+            "embedding_multiplier": 1.0,
+            "attention_multiplier": 1.0,
+            "logits_scaling": 1.0,
+            "residual_multiplier": 1.0,
+            "mamba_n_heads": 8,
+            "mamba_d_head": 16,
+            "mamba_proj_bias": False,
+            "mamba_d_state": 128,
+            "mamba_d_conv": 4,
+            "mamba_n_groups": 1,
+            "mamba_conv_bias": False,
+            "layer_types": ["mamba", "attention"],
+            "rms_norm_eps": 1e-5,
+        }
+        args = granitemoehybrid.ModelArgs.from_dict(config_without)
+        self.assertEqual(args.time_step_limit[0], 0.0)
+        self.assertTrue(math.isinf(args.time_step_limit[1]))
+
+        config_explicit = dict(config_without, time_step_limit=[0.001, 100.0])
+        args_explicit = granitemoehybrid.ModelArgs.from_dict(config_explicit)
+        self.assertEqual(list(args_explicit.time_step_limit), [0.001, 100.0])
+
     def test_granitemoehybrid_padded_batch(self):
         from mlx_lm.generate import BatchGenerator, generate_step
         from mlx_lm.models import granitemoehybrid
