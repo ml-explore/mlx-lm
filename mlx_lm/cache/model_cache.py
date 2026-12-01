@@ -27,12 +27,9 @@ class ModelCache:
                 caches.append(entry)
         if not all(isinstance(cache, LayerCache) for cache in caches):
             raise ValueError("A layer entry is a layer cache or a tuple of them.")
-        self._caches: tuple[LayerCache, ...] = tuple(caches)
-        if len({id(cache) for cache in self._caches}) != len(self._caches):
+        if len({id(cache) for cache in caches}) != len(caches):
             raise ValueError("A layer cache is in more than one entry.")
-        self._storages: tuple[Storage, ...] = tuple(
-            cache.storage for cache in self._caches
-        )
+        self._storages: tuple[Storage, ...] = tuple(cache.storage for cache in caches)
         if len({id(storage) for storage in self._storages}) != len(self._storages):
             raise ValueError("A storage belongs to more than one layer cache.")
 
