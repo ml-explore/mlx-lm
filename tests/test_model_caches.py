@@ -5,6 +5,7 @@ sequence without a cache: for one sequence, a token at a time after the prompt,
 and for requests that join and leave a decoding batch. Every model reads its
 cached keys and values through the handles, or refuses an encoding."""
 
+import dataclasses
 import functools
 import pkgutil
 import types
@@ -18,7 +19,7 @@ import mlx_lm.models
 from mlx_lm.cache import (
     DenseTokenStorage,
     EncodingPolicy,
-    QuantizedEncoding,
+    IdentityEncoding,
     TokenStorageFactory,
 )
 from tests.test_cache import Request, decode_batch, reference_log_probabilities
@@ -131,6 +132,11 @@ def scheduled_requests() -> tuple[Request, ...]:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class RenamedIdentity(IdentityEncoding):
+    """Rows as written, under an encoding that isn't the identity."""
+
+
 class TestModelCaches(unittest.TestCase):
     def check_group(self, group: types.ModuleType) -> None:
         for package, build in group.TINY_MODELS.items():
@@ -218,11 +224,9 @@ class TestModelCaches(unittest.TestCase):
 
     def test_packages_that_read_their_rows_refuse_encodings(self) -> None:
         # Every other package reads its rows through the handles, which follow
-        # any encoding. The policy starts after the lengths these tests write, so
-        # the tiny heads needn't fit its groups.
+        # any encoding: here one without groups for the tiny heads to fit.
         token_storage = functools.partial(
-            DenseTokenStorage,
-            encoding_policy=EncodingPolicy(QuantizedEncoding(), from_length=1000),
+            DenseTokenStorage, encoding_policy=EncodingPolicy(RenamedIdentity())
         )
         for group in GROUPS:
             for package, build in group.TINY_MODELS.items():

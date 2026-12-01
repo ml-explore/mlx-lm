@@ -597,9 +597,10 @@ class DecoderLayer(nn.Module):
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> CompressedCache:
         # The stopgap keeps its own arrays: it can't cap or encode them, as the
-        # storage of keys without a window shows.
+        # storage of keys without a window shows. Any quantization group divides
+        # its 128.
         probe = token_storage(
-            rows={"keys": ShapeDtype((1, 1), dtype=dtype)}, window=None
+            rows={"keys": ShapeDtype((1, 128), dtype=dtype)}, window=None
         )
         if (
             probe.window is not None

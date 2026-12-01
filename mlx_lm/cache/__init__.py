@@ -14,9 +14,6 @@ from mlx_lm.cache.kv import (
     RawKVCache,
     RawKVCacheHandle,
     StoredTokens,
-    TokenCache,
-    TokenCacheHandle,
-    TokenStorage,
     TokenStorageFactory,
     TransientTokenStorage,
     make_token_storage,
@@ -35,7 +32,7 @@ from mlx_lm.cache.model_cache import (
     ModelCacheHandle,
 )
 from mlx_lm.cache.prefix_cache import PrefixCache
-from mlx_lm.cache.state_cache import StateCache, StateCacheHandle, StateStorage
+from mlx_lm.cache.state_cache import StateCache, StateCacheHandle
 
 __all__ = [
     "Mask",
@@ -48,20 +45,16 @@ __all__ = [
     "QuantizedEncoding",
     "EncodingPolicy",
     "StoredTokens",
-    "TokenStorage",
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",
     "make_token_storage",
-    "TokenCacheHandle",
-    "TokenCache",
     "KVCacheHandle",
     "KVCache",
     "RawKVCacheHandle",
     "RawKVCache",
     "KeyCacheHandle",
     "KeyCache",
-    "StateStorage",
     "StateCacheHandle",
     "StateCache",
     "LayerEntry",

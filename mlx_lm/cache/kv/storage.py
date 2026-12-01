@@ -19,7 +19,6 @@ from mlx_lm.cache.layer_cache import Mask, ShapeDtype, Storage, check_array
 
 __all__ = [
     "StoredTokens",
-    "TokenStorage",
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",
@@ -110,6 +109,16 @@ class TokenStorage(Storage):
             raise ValueError(
                 f"A window of {window} can't roll back {max_rollback} tokens."
             )
+        # Found now, not once the policy first quantizes.
+        encoding = encoding_policy.encoding
+        if isinstance(encoding, QuantizedEncoding):
+            for name, row in rows.items():
+                _, width = row.shape
+                if width % encoding.group_size:
+                    raise ValueError(
+                        f"Groups of {encoding.group_size} don't divide {name} of "
+                        f"width {width}."
+                    )
 
         # Arrays, since copy.deepcopy can't copy an mx.Dtype.
         self._empty_rows = {}

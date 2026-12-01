@@ -9,8 +9,6 @@ from mlx_lm.cache.kv.storage import TokenStorage, TokenStorageFactory
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Mask, ShapeDtype
 
 __all__ = [
-    "TokenCacheHandle",
-    "TokenCache",
     "KVCacheHandle",
     "KVCache",
     "RawKVCacheHandle",

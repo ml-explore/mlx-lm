@@ -947,6 +947,13 @@ class TestCache(unittest.TestCase):
             StateCache(())
         with self.assertRaises(ValueError):
             DenseTokenStorage(rows={}, window=None)
+        q4 = QuantizedEncoding(bits=4, group_size=64)
+        with self.assertRaises(ValueError):
+            DenseTokenStorage(
+                rows={"keys": ShapeDtype((1, 96), dtype=mx.float32)},
+                window=None,
+                encoding_policy=EncodingPolicy(q4, from_length=5000),
+            )
 
     def test_copy_refusals(self):
         def windowed(*, num_heads: int = 1, max_rollback: int = 0) -> ModelCache:
