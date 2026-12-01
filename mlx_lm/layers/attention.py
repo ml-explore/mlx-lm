@@ -71,7 +71,8 @@ def quantized_scaled_dot_product_attention(
     )
 
     if n_repeats > 1:
-        out = mx.reshape(out, (B, n_q_heads, L, D))
+        # The values' width can differ from the keys'.
+        out = mx.reshape(out, (B, n_q_heads, L, -1))
 
     return out
 

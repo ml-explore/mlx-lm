@@ -32,6 +32,7 @@ from mlx_lm.cache import (
     ShapeDtype,
     StateCache,
     StateCacheHandle,
+    StoredTokens,
     TokenStorageFactory,
     TransientTokenStorage,
     load_sequence,
@@ -1516,6 +1517,25 @@ class TestCache(unittest.TestCase):
                 queries, rows, rows, scale=1.0, mask=None, sinks=mx.zeros((1,))
             )
 
+    def test_quantized_grouped_query_attention(self):
+        # Two query heads per key head; values wider than keys.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        queries = mx.random.normal((1, 4, 3, 32))
+        keys = q8.encode(mx.random.normal((1, 2, 3, 32)))
+        values = q8.encode(mx.random.normal((1, 2, 3, 64)))
+        output = q8.attention(
+            queries, keys, values, scale=1.0, mask="causal", sinks=None
+        )
+
+        expected = mx.fast.scaled_dot_product_attention(
+            queries,
+            mx.repeat(q8.decode(keys), 2, axis=1),
+            mx.repeat(q8.decode(values), 2, axis=1),
+            scale=1.0,
+            mask="causal",
+        )
+        self.assertTrue(mx.allclose(output, expected, atol=1e-4))
+
     def test_storage_arguments_are_checked(self):
         rows = {"keys": ShapeDtype((1, 4), dtype=mx.float32)}
         refused = (
@@ -1543,6 +1563,15 @@ class TestCache(unittest.TestCase):
         )
         storage = layer.storage
         self.assertEqual((storage.window, storage.num_sinks), (3, 0))
+
+    def test_stored_prefix_bounds(self):
+        rows = {"keys": (mx.zeros((1, 1, 5, 4)),)}
+        stored = StoredTokens(
+            ranges=((0, 5),), rows=(rows,), encoding=IdentityEncoding()
+        )
+        for length in (-1, 6):
+            with self.subTest(length=length), self.assertRaises(ValueError):
+                stored.prefix(length)
 
     def test_storage_grows_and_shrinks(self):
         layer = KVCache(
@@ -1601,6 +1630,18 @@ class TestCache(unittest.TestCase):
         self.assertEqual(layer.state[0].shape, (1, 1, 1024, 4))
         # A window holds its ring at decode, whatever the reservation.
         self.assertEqual(ring.state[0].shape, (1, 1, 8, 4))
+
+    def test_freeing_all_sequences_frees_slots(self):
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        write_zeros(cache, 1000)
+        cache.free_sequences((0,))
+
+        cache.allocate_sequences(num_sequences=2)
+        self.assertEqual(layer.state[0].shape, (2, 1, 0, 4))
 
     def test_rings_grow_and_shrink(self):
         model = self.wide_llama  # windows of 600
@@ -1961,16 +2002,17 @@ class TestPrefixCache(unittest.TestCase):
         next_logits(model, cache, prompt)
         return cache
 
-    def kept_zeros(
+    def keep_tokens(
         self, store: PrefixCache, tokens: Sequence[int], *, kind: str = "assistant"
     ) -> None:
-        """Keep a sequence of ``tokens`` of a one-layer cache, its rows zeros."""
+        """Keep ``tokens`` in ``store``, from a one-layer cache of zeros."""
         layer = KVCache(
             num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
         )
         cache = ModelCache([layer])
         cache.allocate_sequence()
-        write_zeros(cache, len(tokens))
+        if tokens:
+            write_zeros(cache, len(tokens))
         store.keep(tokens, cache=cache, sequence=0, kind=kind)
 
     def restored_lengths(
@@ -2018,6 +2060,8 @@ class TestPrefixCache(unittest.TestCase):
                 self.assertEqual(
                     store.restore(prompt[:5], cache=restored), (1, expected)
                 )
+                # Only the prefix is written.
+                self.assertEqual(restored.longest, (11, expected))
 
         # The rolled-back sequence goes on as the cold one rolled back does.
         model = self.full_llama
@@ -2042,34 +2086,74 @@ class TestPrefixCache(unittest.TestCase):
                 store.keep(prompt, cache=cache, sequence=0)
                 self.assertEqual(len(store), expected)
 
+    def test_keeps_spare_prefixes_of_later_kinds(self):
+        store = PrefixCache()
+        self.keep_tokens(store, [1, 2], kind="system")
+        self.keep_tokens(store, [1, 2, 3])
+        self.assertEqual(len(store), 2)
+
+    def test_keeps_replace_prefixes_before_evicting(self):
+        store = PrefixCache(max_sequences=2)
+        for tokens in ([1, 2], [3, 4], [3, 4, 5]):
+            self.keep_tokens(store, tokens)
+        lengths = self.restored_lengths(store, [[1, 2], [3, 4, 5]])
+        self.assertEqual(lengths, [2, 3])
+
+    def test_evicted_keeps_leave_their_prefixes(self):
+        store = PrefixCache()
+        self.keep_tokens(store, [1, 2])
+        store = PrefixCache(max_bytes=3 * store.nbytes)
+        self.keep_tokens(store, [1, 2])
+        self.keep_tokens(store, [7, 8, 9, 10], kind="user")
+        self.keep_tokens(store, [1, 2, 3])  # evicted at once
+        self.assertEqual(self.restored_lengths(store, [[1, 2, 3]]), [2])
+
+    def test_keeping_again_keeps_the_later_kind(self):
+        store = PrefixCache(max_sequences=2)
+        self.keep_tokens(store, [1, 2], kind="system")
+        for tokens in ([1, 2], [5, 6], [7, 8]):
+            self.keep_tokens(store, tokens)
+        lengths = self.restored_lengths(store, [[1, 2], [5, 6]])
+        self.assertEqual(lengths, [2, 0])
+
     def test_eviction_order(self):
         store = PrefixCache(max_sequences=2)
         for tokens in ([1, 2], [2, 3], [3, 4]):
-            self.kept_zeros(store, tokens)
+            self.keep_tokens(store, tokens)
         lengths = self.restored_lengths(store, [[1, 2], [2, 3], [3, 4]])
         self.assertEqual(lengths, [0, 2, 2])
 
         # The oldest go first, from the earliest kind that holds at least as
         # many as the next: assistant sequences before user ones.
-        self.kept_zeros(store, [4, 5], kind="user")
+        self.keep_tokens(store, [4, 5], kind="user")
         lengths = self.restored_lengths(store, [[2, 3], [3, 4], [4, 5]])
         self.assertEqual(lengths, [0, 2, 2])
-        self.kept_zeros(store, [5, 6])
-        self.kept_zeros(store, [6, 7])
+        self.keep_tokens(store, [5, 6])
+        self.keep_tokens(store, [6, 7])
         lengths = self.restored_lengths(store, [[5, 6], [6, 7], [4, 5]])
         self.assertEqual(lengths, [0, 2, 2])
 
     def test_byte_budget(self):
         store = PrefixCache()
-        self.kept_zeros(store, [1, 2, 3, 4])
+        self.keep_tokens(store, [1, 2, 3, 4])
         nbytes = store.nbytes
 
         store = PrefixCache(max_bytes=nbytes)
-        self.kept_zeros(store, [1, 2, 3, 4])
-        self.kept_zeros(store, [5, 6, 7, 8])
+        self.keep_tokens(store, [1, 2, 3, 4])
+        self.keep_tokens(store, [5, 6, 7, 8])
         self.assertEqual((len(store), store.nbytes), (1, nbytes))
         lengths = self.restored_lengths(store, [[1, 2, 3, 4], [5, 6, 7, 8]])
         self.assertEqual(lengths, [0, 4])
+
+    def test_keeps_skip_empty_and_oversized_sequences(self):
+        store = PrefixCache()
+        self.keep_tokens(store, [])
+        self.assertEqual(len(store), 0)
+
+        self.keep_tokens(store, [1, 2])
+        store = PrefixCache(max_bytes=store.nbytes)
+        self.keep_tokens(store, [1, 2, 3])
+        self.assertEqual(len(store), 0)
 
     def test_restores_keep_the_rollback_room(self):
         # A sequence kept after a rollback restores no deeper rollback than it
@@ -2118,6 +2202,9 @@ class TestPrefixCache(unittest.TestCase):
             store.keep(prompt[:5], cache=cache, sequence=0)  # not what it holds
         with self.assertRaises(ValueError):
             store.keep(prompt, cache=cache, sequence=0, kind="tool")
+        for arguments in ({"max_sequences": -1}, {"max_bytes": -1}):
+            with self.subTest(**arguments), self.assertRaises(ValueError):
+                PrefixCache(**arguments)
 
 
 if __name__ == "__main__":

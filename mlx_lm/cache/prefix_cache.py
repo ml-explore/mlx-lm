@@ -7,17 +7,21 @@ from typing import Any, Sequence
 
 import mlx.core as mx
 
+from mlx_lm.cache.kv.storage import StoredTokens
 from mlx_lm.cache.model_cache import ModelCache
 
 __all__ = ["PrefixCache"]
 
+# Stands for no rollback limit when the ranks agree on one.
+_NO_ROLLBACK_LIMIT = 2**62
+
 
 class PrefixCache:
-    """Copies of sequences, by their tokens, to start a prompt from its longest
+    """Copies of sequences by their tokens, to start a prompt from its longest
     kept prefix. Past ``max_sequences`` or ``max_bytes``, the oldest go first,
     from the earliest kind in ``eviction_order`` that holds at least as many as
-    the next. A copy counts at its largest size over ``group``, so that every
-    rank evicts the same."""
+    the next. Over ``group`` the ranks agree on sizes and rollback limits, so
+    that they keep the same."""
 
     def __init__(
         self,
@@ -27,37 +31,53 @@ class PrefixCache:
         eviction_order: Sequence[str] = ("assistant", "user", "system"),
         group: mx.distributed.Group | None = None,
     ):
+        if max_sequences < 0:
+            raise ValueError(
+                f"max_sequences can't be negative, but is {max_sequences}."
+            )
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError(f"max_bytes can't be negative, but is {max_bytes}.")
         self._max_sequences = max_sequences
         self._max_bytes = max_bytes
         self._group = group
         self._trie = TokenTrie()
         self._order = EvictionOrder(eviction_order)
         self._nbytes = 0
+        # How far the kept copies roll back, agreed as they're kept.
+        self._max_rollback: int | None = 0
 
     def restore(self, tokens: Sequence[int], *, cache: ModelCache) -> tuple[int, int]:
         """Add a sequence holding the longest kept prefix of ``tokens`` to
-        ``cache``; return its index and the prefix's length. A longer kept
-        sequence serves too, rolled back, if the cache can roll it back that
-        far. Leave out a prompt's last token to have one to forward."""
+        ``cache``, a longer kept sequence's too if it rolls back that far; return
+        its index and length. Leave out a prompt's last token to forward it."""
         tokens = tuple(tokens)
-        match = self._trie.search(tokens)
+        limit = self._max_rollback
+        match = self._trie.search(tokens, max_extension=limit)
         kept, length = match.prefix, len(match.prefix)
         if match.longer is not None:
-            longest = self._trie[match.longer].longest
-            limit = cache.max_rollback
+            longest = self._trie.get(match.longer).longest
             if limit is None or longest - match.common <= limit:
                 kept, length = match.longer, match.common
         if length == 0:
             return cache.allocate_sequence(), 0
 
-        entry = self._trie[kept]
-        sequence = cache.add_sequence(
-            entry.contents, length=len(kept), longest=entry.longest
-        )
-        if length < len(kept):
-            counts = [0] * cache.num_sequences
-            counts[sequence] = len(kept) - length
-            cache.rollback(counts)
+        entry = self._trie.get(kept)
+        if length == len(kept):
+            sequence = cache.add_sequence(
+                entry.contents, length=length, longest=entry.longest
+            )
+            return sequence, length
+
+        # Rolling back freely, the prefix's rows alone make the sequence.
+        contents = entry.contents
+        if limit is None and all(isinstance(part, StoredTokens) for part in contents):
+            prefix = tuple(part.prefix(length) for part in contents)
+            return cache.add_sequence(prefix, length=length), length
+
+        sequence = cache.add_sequence(contents, length=len(kept), longest=entry.longest)
+        counts = [0] * cache.num_sequences
+        counts[sequence] = len(kept) - length
+        cache.rollback(counts)
         return sequence, length
 
     def keep(
@@ -69,34 +89,58 @@ class PrefixCache:
         kind: str = "assistant",
     ) -> None:
         """Keep a copy of ``sequence``, which holds ``tokens``, as a sequence of
-        ``kind``."""
+        ``kind``, if it can serve a prompt and fits."""
         tokens = tuple(tokens)
+        kinds = self._order.kinds
         if cache.lengths[sequence] != len(tokens):
             raise ValueError(
                 f"Sequence {sequence} holds {cache.lengths[sequence]} tokens, not "
                 f"{len(tokens)}."
             )
-        if kind not in self._order.kinds:
-            raise ValueError(f"Kinds are {self._order.kinds}, not {kind!r}.")
+        if kind not in kinds:
+            raise ValueError(f"Kinds are {kinds}, not {kind!r}.")
+        if not tokens or self._max_sequences == 0:
+            return
 
         contents = cache.read_sequence(sequence)
+        nbytes = _agreed_size(contents, group=self._group)
+        if self._max_bytes is not None and nbytes > self._max_bytes:
+            return
+        self._max_rollback = _agreed_max_rollback(cache, group=self._group)
+
+        # Kept again, it keeps the kind that goes later.
+        replaced = self._trie.get(tokens)
+        if replaced is not None and kinds.index(replaced.kind) > kinds.index(kind):
+            kind = replaced.kind
         entry = CacheEntry(
-            contents=contents,
-            longest=cache.longest[sequence],
-            nbytes=self._agreed_size(contents),
-            kind=kind,
+            contents=contents, longest=cache.longest[sequence], nbytes=nbytes, kind=kind
         )
-        replaced = self._trie.add(tokens, entry)
+        self._trie.add(tokens, entry)
+        superseded = []
         if replaced is not None:
+            superseded.append((tokens, replaced))
             self._forget(tokens, replaced)
         self._order.add(tokens, kind=kind)
-        self._nbytes += entry.nbytes
+        self._nbytes += nbytes
 
-        # A sequence the cache rolls back freely serves all its prefixes.
-        if cache.max_rollback is None:
-            for prefix, prefix_entry in self._trie.pop_prefixes(tokens):
-                self._forget(prefix, prefix_entry)
+        # Rolling back freely, it serves its prefixes: those of kinds that go no
+        # later make way before anything is evicted.
+        if self._max_rollback is None:
+            rank = kinds.index(kind)
+            for prefix, prefix_entry in self._trie.prefixes(tokens):
+                if kinds.index(prefix_entry.kind) <= rank:
+                    superseded.append((prefix, prefix_entry))
+                    self._trie.pop(prefix)
+                    self._forget(prefix, prefix_entry)
         self._evict()
+
+        # Evicted after all, it gives back what it superseded.
+        if self._trie.get(tokens) is not entry:
+            for superseded_tokens, superseded_entry in superseded:
+                self._trie.add(superseded_tokens, superseded_entry)
+                self._order.add(superseded_tokens, kind=superseded_entry.kind)
+                self._nbytes += superseded_entry.nbytes
+            return
 
         # Evaluated, the copies don't hold the cache they came from.
         mx.async_eval(_arrays(contents))
@@ -107,19 +151,6 @@ class PrefixCache:
     @property
     def nbytes(self) -> int:
         return self._nbytes
-
-    def _agreed_size(self, contents: tuple[Any, ...]) -> int:
-        """The bytes of ``contents``, the largest over the group: a pipeline rank
-        holds only its own layers."""
-        nbytes = sum(array.nbytes for array in _arrays(contents))
-        if self._group is None:
-            return nbytes
-
-        # On the CPU, so as not to wait for the work queued on the GPU.
-        agreed = mx.distributed.all_max(
-            mx.array(nbytes, dtype=mx.int64), group=self._group, stream=mx.cpu
-        )
-        return agreed.item()
 
     def _forget(self, tokens: tuple[int, ...], entry: "CacheEntry") -> None:
         self._order.remove(tokens, kind=entry.kind)
@@ -185,10 +216,13 @@ class TokenTrie:
     def __init__(self):
         self._root = TrieNode()
 
-    def __getitem__(self, tokens: tuple[int, ...]) -> Any:
+    def get(self, tokens: tuple[int, ...]) -> Any | None:
+        """The value kept at ``tokens``, if any."""
         node = self._root
         for token in tokens:
-            node = node.children[token]
+            node = node.children.get(token)
+            if node is None:
+                return None
         return node.value
 
     def add(self, tokens: tuple[int, ...], value: Any) -> Any | None:
@@ -198,6 +232,7 @@ class TokenTrie:
             node = node.children.setdefault(token, TrieNode())
 
         replaced = node.value
+        node.tokens = tokens
         node.value = value
         return replaced
 
@@ -207,6 +242,7 @@ class TokenTrie:
         for token in tokens:
             path.append(path[-1].children[token])
         value = path[-1].value
+        path[-1].tokens = ()
         path[-1].value = None
 
         for depth in range(len(tokens), 0, -1):
@@ -216,22 +252,22 @@ class TokenTrie:
             del path[depth - 1].children[tokens[depth - 1]]
         return value
 
-    def pop_prefixes(
-        self, tokens: tuple[int, ...]
-    ) -> list[tuple[tuple[int, ...], Any]]:
-        """Take out the values at the shorter prefixes of ``tokens``, each with
-        its prefix."""
-        popped = []
+    def prefixes(self, tokens: tuple[int, ...]) -> list[tuple[tuple[int, ...], Any]]:
+        """The values kept at the shorter prefixes of ``tokens``, each with its
+        prefix."""
+        found = []
         node = self._root
-        for depth, token in enumerate(tokens):
+        for token in tokens:
             if node.value is not None:
-                popped.append((tokens[:depth], node.value))
-                node.value = None
+                found.append((node.tokens, node.value))
             node = node.children[token]
-        return popped
+        return found
 
-    def search(self, tokens: tuple[int, ...]) -> "TrieMatch":
-        """How ``tokens`` meet the kept sequences."""
+    def search(
+        self, tokens: tuple[int, ...], *, max_extension: int | None
+    ) -> "TrieMatch":
+        """How ``tokens`` meet the kept sequences; a longer one counts at most
+        ``max_extension`` tokens past those it shares with them, any with None."""
         node = self._root
         prefix = 0
         common = 0
@@ -244,37 +280,77 @@ class TokenTrie:
             common += 1
 
         longer = None
-        if common > prefix:
-            longer = tokens[:common] + _shortest_extension(node)
+        if common > prefix and (max_extension is None or max_extension > 0):
+            longer = _nearest_tokens(node, max_depth=max_extension)
         return TrieMatch(prefix=tokens[:prefix], common=common, longer=longer)
 
 
 @dataclasses.dataclass
 class TrieNode:
     children: dict[int, "TrieNode"] = dataclasses.field(default_factory=dict)
+    # With a value, the tokens that lead here.
+    tokens: tuple[int, ...] = ()
     value: Any = None
 
 
 @dataclasses.dataclass(frozen=True)
 class TrieMatch:
     """The longest kept prefix of the tokens, how many of them the trie holds,
-    and the shortest kept sequence through those, if it goes past the prefix."""
+    and the nearest kept sequence through those, if one goes past the prefix
+    within reach."""
 
     prefix: tuple[int, ...]
     common: int
     longer: tuple[int, ...] | None
 
 
-def _shortest_extension(node: TrieNode) -> tuple[int, ...]:
-    """The fewest tokens from ``node`` to a kept value."""
-    queue = collections.deque([(node, ())])
-    while queue:
-        current, extension = queue.popleft()
-        if current.value is not None:
-            return extension
-        for token, child in current.children.items():
-            queue.append((child, extension + (token,)))
-    raise ValueError("A node that leads to no value.")
+def _agreed_size(
+    contents: tuple[Any, ...], *, group: mx.distributed.Group | None
+) -> int:
+    """The bytes of ``contents``, the most over ``group``: a pipeline rank holds
+    only its own layers."""
+    nbytes = sum(array.nbytes for array in _arrays(contents))
+    if group is None:
+        return nbytes
+
+    # On the CPU, so as not to wait for the work queued on the GPU.
+    agreed = mx.distributed.all_max(
+        mx.array(nbytes, dtype=mx.int64), group=group, stream=mx.cpu
+    )
+    return agreed.item()
+
+
+def _agreed_max_rollback(
+    cache: ModelCache, *, group: mx.distributed.Group | None
+) -> int | None:
+    """How far ``cache`` rolls back on the most limited rank of ``group``; None
+    for no limit."""
+    limit = cache.max_rollback
+    if group is None:
+        return limit
+
+    offered = _NO_ROLLBACK_LIMIT if limit is None else limit
+    # On the CPU, so as not to wait for the work queued on the GPU.
+    agreed = mx.distributed.all_min(
+        mx.array(offered, dtype=mx.int64), group=group, stream=mx.cpu
+    ).item()
+    return None if agreed == _NO_ROLLBACK_LIMIT else agreed
+
+
+def _nearest_tokens(node: TrieNode, *, max_depth: int | None) -> tuple[int, ...] | None:
+    """The tokens of the kept value nearest below ``node``, at most ``max_depth``
+    tokens below it, any with None."""
+    level = [node]
+    depth = 0
+    while level and (max_depth is None or depth <= max_depth):
+        next_level = []
+        for current in level:
+            if current.value is not None:
+                return current.tokens
+            next_level.extend(current.children.values())
+        level = next_level
+        depth += 1
+    return None
 
 
 def _arrays(value: Any) -> list[mx.array]:
