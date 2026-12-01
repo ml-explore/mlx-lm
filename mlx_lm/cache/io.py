@@ -2,6 +2,8 @@
 
 import dataclasses
 import json
+import os
+import tempfile
 from typing import Any, Mapping
 
 import mlx.core as mx
@@ -67,9 +69,18 @@ def save_sequence(
         "longest": cache.longest[sequence],
         "storages": storages,
     }
-    mx.save_safetensors(
-        file_name, arrays, {**metadata, _LAYOUT_KEY: json.dumps(layout)}
-    )
+    # The name mx.save_safetensors would give the file.
+    if not file_name.endswith(".safetensors"):
+        file_name += ".safetensors"
+    # Written aside and moved in place: a reader sees the old file or the new
+    # one, whole.
+    parent = os.path.dirname(os.path.abspath(file_name))
+    with tempfile.TemporaryDirectory(dir=parent) as directory:
+        written = os.path.join(directory, os.path.basename(file_name))
+        mx.save_safetensors(
+            written, arrays, {**metadata, _LAYOUT_KEY: json.dumps(layout)}
+        )
+        os.replace(written, file_name)
 
 
 def load_sequence(cache: ModelCache, file_name: str) -> int:

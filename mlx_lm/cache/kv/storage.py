@@ -81,6 +81,8 @@ class TokenStorage(Storage):
             raise ValueError(f"max_rollback can't be negative, but is {max_rollback}.")
         if num_sinks < 0:
             raise ValueError(f"num_sinks can't be negative, but is {num_sinks}.")
+        if max_kv_size is not None and max_kv_size < 1:
+            raise ValueError(f"max_kv_size can't be less than 1, but is {max_kv_size}.")
         if max_kv_size is not None and num_sinks >= max_kv_size:
             raise ValueError(
                 f"A layer capped at {max_kv_size} positions keeps fewer sinks "
@@ -323,7 +325,7 @@ class TokenStorage(Storage):
 
     def _apply_policy(self, length: int) -> None:
         # Rows in the policy's encoding stay in it.
-        if self._encoding is self._encoding_policy.encoding:
+        if self._encoding == self._encoding_policy.encoding:
             return
         encoding = self._encoding_policy.next_encoding(self._encoding, length=length)
         self._convert(encoding)

@@ -1,5 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
+from typing import Any
+
 import mlx.core as mx
 
 from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding
@@ -39,6 +41,8 @@ class TokenCacheHandle(LayerCacheHandle):
         self._num_tokens = num_tokens
         self._offset = offset
         self._positions = positions
+        # What the forward wrote, read by layers that share this cache.
+        self._fetched: Any = None
 
     def make_mask(
         self,
@@ -107,9 +111,6 @@ class TokenCache(LayerCache):
 class KVCacheHandle(TokenCacheHandle):
     """A forward's view of a KV cache: the keys and values as stored, which
     ``attention`` reads."""
-
-    # Read by layers that share this cache.
-    _fetched: tuple[Encoded, Encoded] | None = None
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
@@ -184,9 +185,6 @@ class RawKVCacheHandle(TokenCacheHandle):
     """A forward's view of a raw KV cache: the keys and values as written,
     which the layer reads itself."""
 
-    # Read by layers that share this cache.
-    _fetched: tuple[mx.array, mx.array] | None = None
-
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[mx.array, mx.array]:
@@ -256,8 +254,6 @@ class RawKVCache(TokenCache):
 
 class KeyCacheHandle(TokenCacheHandle):
     """A forward's view of a key cache."""
-
-    _fetched: Encoded | None = None
 
     def update_and_fetch(self, keys: mx.array) -> Encoded:
         """Store keys [sequences, heads, tokens, key_dim]; return those the

@@ -300,7 +300,7 @@ class DeepseekV32Attention(nn.Module):
             v = self.unembed_out(kv_latent)
 
         output = scaled_dot_product_attention(
-            q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
+            q_nope, k, v, cache=cache[0], scale=self.scale, mask=pe_scores
         )
         if L == 1:
             output = self.unembed_out(output)
