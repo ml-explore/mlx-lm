@@ -22,6 +22,7 @@ from mlx_lm.cache.kv.storage import (
     TokenStorage,
     TokenStorageFactory,
     TransientTokenStorage,
+    make_token_storage,
 )
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",
+    "make_token_storage",
     "TokenCacheHandle",
     "TokenCache",
     "KVCacheHandle",

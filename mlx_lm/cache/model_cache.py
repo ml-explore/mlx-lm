@@ -244,9 +244,9 @@ class ModelCache:
     def max_rollback(self) -> int | None:
         """The least of the storages' limits; None for no limit."""
         limits = [
-            storage.max_rollback
+            limit
             for storage in self._storages
-            if storage.max_rollback is not None
+            if (limit := storage.max_rollback) is not None
         ]
         if not limits:
             return None

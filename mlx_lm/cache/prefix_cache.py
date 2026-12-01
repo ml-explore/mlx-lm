@@ -3,7 +3,7 @@
 import collections
 import dataclasses
 import itertools
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 
 import mlx.core as mx
 
@@ -54,20 +54,12 @@ class PrefixCache:
 
         tokens = tuple(tokens)
         limit = _agreed_max_rollback(cache, group=self._group)
-
-        def restorable(entry: "CacheEntry", common: int) -> bool:
-            # A longer copy rolls back to the tokens it shares.
-            return limit is None or entry.longest - common <= limit
-
-        match = self._trie.search(tokens, max_extension=limit, restorable=restorable)
-        kept, length = match.prefix, len(match.prefix)
-        if match.longer is not None:
-            kept, length = match.longer, match.common
-        if length == 0:
+        match = self._trie.search(tokens, max_rollback=limit)
+        if match is None:
             return cache.allocate_sequence(), 0
 
-        entry = self._trie.get(kept)
-        if length == len(kept):
+        entry, kept, length = match.entry, len(match.tokens), match.length
+        if length == kept:
             sequence = cache.add_sequence(
                 entry.contents, length=length, longest=entry.longest
             )
@@ -79,9 +71,9 @@ class PrefixCache:
             prefix = tuple(part.prefix(length) for part in contents)
             return cache.add_sequence(prefix, length=length), length
 
-        sequence = cache.add_sequence(contents, length=len(kept), longest=entry.longest)
+        sequence = cache.add_sequence(contents, length=kept, longest=entry.longest)
         counts = [0] * cache.num_sequences
-        counts[sequence] = len(kept) - length
+        counts[sequence] = kept - length
         cache.rollback(counts)
         return sequence, length
 
@@ -236,106 +228,98 @@ class EvictionOrder:
 
 
 class TokenTrie:
-    """Values kept by token sequences, a node per token."""
+    """Kept copies by their tokens, a node per token."""
 
     def __init__(self):
         self._root = TrieNode()
 
-    def get(self, tokens: tuple[int, ...]) -> Any | None:
-        """The value kept at ``tokens``, if any."""
+    def get(self, tokens: tuple[int, ...]) -> CacheEntry | None:
+        """The copy kept at ``tokens``, if any."""
         node = self._root
         for token in tokens:
             node = node.children.get(token)
             if node is None:
                 return None
-        return node.value
+        return node.entry
 
-    def add(self, tokens: tuple[int, ...], value: Any) -> Any | None:
-        """Keep ``value`` at ``tokens``; return the value it replaces, if any."""
+    def add(self, tokens: tuple[int, ...], entry: CacheEntry) -> None:
+        """Keep ``entry`` at ``tokens``, in place of any kept there."""
         node = self._root
         for token in tokens:
             node = node.children.setdefault(token, TrieNode())
-
-        replaced = node.value
         node.tokens = tokens
-        node.value = value
-        return replaced
+        node.entry = entry
 
-    def pop(self, tokens: tuple[int, ...]) -> Any:
-        """Take out the value at ``tokens``, and the nodes that led only to it."""
+    def pop(self, tokens: tuple[int, ...]) -> CacheEntry:
+        """Take out the copy at ``tokens``, and the nodes that led only to it."""
         path = [self._root]
         for token in tokens:
             path.append(path[-1].children[token])
-        value = path[-1].value
+        entry = path[-1].entry
         path[-1].tokens = ()
-        path[-1].value = None
+        path[-1].entry = None
 
         for depth in range(len(tokens), 0, -1):
             node = path[depth]
-            if node.value is not None or node.children:
+            if node.entry is not None or node.children:
                 break
             del path[depth - 1].children[tokens[depth - 1]]
-        return value
+        return entry
 
-    def prefixes(self, tokens: tuple[int, ...]) -> list[tuple[tuple[int, ...], Any]]:
-        """The values kept at the shorter prefixes of ``tokens``, each with its
+    def prefixes(
+        self, tokens: tuple[int, ...]
+    ) -> list[tuple[tuple[int, ...], CacheEntry]]:
+        """The copies kept at the shorter prefixes of ``tokens``, each with its
         prefix."""
         found = []
         node = self._root
         for token in tokens:
-            if node.value is not None:
-                found.append((node.tokens, node.value))
+            if node.entry is not None:
+                found.append((node.tokens, node.entry))
             node = node.children[token]
         return found
 
     def search(
-        self,
-        tokens: tuple[int, ...],
-        *,
-        max_extension: int | None,
-        restorable: Callable[[Any, int], bool],
-    ) -> "TrieMatch":
-        """How ``tokens`` meet the kept sequences; a longer one counts at most
-        ``max_extension`` tokens past those it shares with them, any with None,
-        and if ``restorable`` takes its value and the number shared."""
+        self, tokens: tuple[int, ...], *, max_rollback: int | None
+    ) -> "TrieMatch | None":
+        """The kept copy that serves the most of ``tokens``: the longest kept
+        prefix of them, or a longer copy through more of them that rolls back to
+        those within ``max_rollback`` tokens, any with None."""
         node = self._root
-        prefix = 0
+        match = None
         common = 0
         while True:
-            if node.value is not None:
-                prefix = common
+            if node.entry is not None:
+                match = TrieMatch(tokens=node.tokens, entry=node.entry, length=common)
             if common == len(tokens) or tokens[common] not in node.children:
                 break
             node = node.children[tokens[common]]
             common += 1
 
-        longer = None
-        if common > prefix and (max_extension is None or max_extension > 0):
-            longer = _nearest_tokens(
-                node,
-                max_depth=max_extension,
-                accept=lambda value: restorable(value, common),
-            )
-        return TrieMatch(prefix=tokens[:prefix], common=common, longer=longer)
+        served = match.length if match is not None else 0
+        if common > served and (max_rollback is None or max_rollback > 0):
+            longer = _nearest(node, common=common, max_rollback=max_rollback)
+            if longer is not None:
+                return longer
+        return match
 
 
 @dataclasses.dataclass
 class TrieNode:
     children: dict[int, "TrieNode"] = dataclasses.field(default_factory=dict)
-    # With a value, the tokens that lead here.
+    # With an entry, the tokens that lead here.
     tokens: tuple[int, ...] = ()
-    value: Any = None
+    entry: CacheEntry | None = None
 
 
 @dataclasses.dataclass(frozen=True)
 class TrieMatch:
-    """The longest kept prefix of the tokens, how many of them the trie holds,
-    and the nearest kept sequence through those, if one goes past the prefix
-    within reach."""
+    """A kept copy that serves a prompt: its tokens, the copy, and how many of
+    the prompt's tokens it serves."""
 
-    prefix: tuple[int, ...]
-    common: int
-    longer: tuple[int, ...] | None
+    tokens: tuple[int, ...]
+    entry: CacheEntry
+    length: int
 
 
 def _agreed_size(
@@ -371,18 +355,22 @@ def _agreed_max_rollback(
     return None if agreed == _NO_ROLLBACK_LIMIT else agreed
 
 
-def _nearest_tokens(
-    node: TrieNode, *, max_depth: int | None, accept: Callable[[Any], bool]
-) -> tuple[int, ...] | None:
-    """The tokens of the nearest kept value below ``node`` that ``accept`` takes,
-    at most ``max_depth`` tokens below it, any with None."""
+def _nearest(
+    node: TrieNode, *, common: int, max_rollback: int | None
+) -> TrieMatch | None:
+    """The nearest copy kept below ``node``, ``common`` tokens deep, that rolls
+    back to those within ``max_rollback`` tokens, any with None."""
     level = [node]
     depth = 0
-    while level and (max_depth is None or depth <= max_depth):
+    # A copy deeper than the limit rolls back further.
+    while level and (max_rollback is None or depth <= max_rollback):
         next_level = []
         for current in level:
-            if current.value is not None and accept(current.value):
-                return current.tokens
+            entry = current.entry
+            if entry is not None and (
+                max_rollback is None or entry.longest - common <= max_rollback
+            ):
+                return TrieMatch(tokens=current.tokens, entry=entry, length=common)
             next_level.extend(current.children.values())
         level = next_level
         depth += 1
