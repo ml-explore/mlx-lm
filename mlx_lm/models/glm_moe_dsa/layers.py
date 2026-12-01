@@ -5,8 +5,8 @@ import mlx.core as mx
 from mlx_lm.cache import (
     KeyCache,
     KeyCacheHandle,
-    KVCache,
-    KVCacheHandle,
+    RawKVCache,
+    RawKVCacheHandle,
     TokenStorageFactory,
 )
 from mlx_lm.layers.attention import (
@@ -45,7 +45,7 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: tuple[KVCacheHandle, KeyCacheHandle] | tuple[KVCacheHandle],
+        cache: tuple[RawKVCacheHandle, KeyCacheHandle] | tuple[RawKVCacheHandle],
         prev_topk_indices: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         B, L, D = x.shape
@@ -140,7 +140,7 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
             v = self.unembed_out(kv_latent)
 
         output = scaled_dot_product_attention(
-            q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
+            q_nope, k, v, cache=cache[0], scale=self.scale, mask=pe_scores
         )
         if L == 1:
             output = self.unembed_out(output)
@@ -159,7 +159,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
         x: mx.array,
         *,
         mask: mx.array | None = None,
-        cache: tuple[KVCacheHandle, KeyCacheHandle] | tuple[KVCacheHandle],
+        cache: tuple[RawKVCacheHandle, KeyCacheHandle] | tuple[RawKVCacheHandle],
         prev_topk_indices: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         r, topk_indices = self.self_attn(
@@ -174,7 +174,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
-    ) -> tuple[KVCache, KeyCache] | tuple[KVCache]:
+    ) -> tuple[RawKVCache, KeyCache] | tuple[RawKVCache]:
         """A shared layer runs no indexer: it keeps only the latent and rope
         keys."""
         attention = self.self_attn

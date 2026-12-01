@@ -360,7 +360,7 @@ def _arrays(value: Any) -> list[mx.array]:
     tuples, at any depth."""
     if isinstance(value, mx.array):
         return [value]
-    if dataclasses.is_dataclass(value):
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
         parts = [getattr(value, field.name) for field in dataclasses.fields(value)]
     elif isinstance(value, dict):
         parts = list(value.values())

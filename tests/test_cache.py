@@ -1040,6 +1040,7 @@ class TestCache(unittest.TestCase):
                 prompt = mx.array(tokens(1, 9))
                 model(prompt, cache=saved.allocate_tokens(num_tokens=9))
                 save_sequence(saved, file_name, sequence=0, metadata={"model": name})
+                self.assertEqual(os.listdir(directory), ["sequence.safetensors"])
 
                 loaded = ModelCache(loaded_layers())
                 self.assertEqual(load_sequence(loaded, file_name), 0)
