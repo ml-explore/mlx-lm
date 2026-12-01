@@ -5,6 +5,7 @@ import unittest
 
 import mlx.core as mx
 
+from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models import (
     gemma4,
     gemma4_text,
@@ -14,8 +15,7 @@ from mlx_lm.models import (
     qwen3_next,
 )
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
-from mlx_lm.models.pipeline import PipelineMixin
-from mlx_lm.utils import quantize_model
+from mlx_lm.utils import model_package, quantize_model
 
 MUSE_SPARK_OPEN = {
     "model_type": "muse_spark",
@@ -211,7 +211,7 @@ class TestModelParallel(unittest.TestCase):
         for config in test_configs:
             model_type = config["model_type"]
             with self.subTest(f"Testing {model_type}", model_type=model_type):
-                arch = importlib.import_module(f"mlx_lm.models.{model_type}")
+                arch = importlib.import_module(f"mlx_lm.models.{model_package(config)}")
                 args = arch.ModelArgs.from_dict(config)
                 model = arch.Model(args)
                 vocab_size = args.vocab_size
@@ -311,7 +311,7 @@ class TestModelParallel(unittest.TestCase):
         for config in test_configs:
             model_type = config["model_type"]
             with self.subTest(f"Testing {model_type}", model_type=model_type):
-                arch = importlib.import_module(f"mlx_lm.models.{model_type}")
+                arch = importlib.import_module(f"mlx_lm.models.{model_package(config)}")
                 args = arch.ModelArgs.from_dict(config)
                 model = arch.Model(args)
                 vocab_size = args.vocab_size
@@ -408,7 +408,8 @@ class TestModelParallel(unittest.TestCase):
         }
         args = gemma4.ModelArgs.from_dict(config)
         model = gemma4.Model(args)
-        self.assertIs(model.model, model.language_model.model)
+        # sharded_load needs these on model.model.
+        self.assertTrue(hasattr(model.model, "pipeline"))
         self.assertEqual(len(model.layers), 6)
         for rank, expected in ((0, [3, 4, 5]), (1, [0, 1, 2])):
             with self.subTest(rank=rank):
@@ -418,7 +419,9 @@ class TestModelParallel(unittest.TestCase):
                 self.assertEqual(
                     [l.self_attn.layer_idx for l in model.layers], expected
                 )
-                self.assertIs(model.model, model.language_model.model)
+                language_model = model.model.language_model
+                self.assertEqual(model.model.start_idx, language_model.start_idx)
+                self.assertEqual(model.model.end_idx, language_model.end_idx)
                 self.assertEqual(len(model.make_cache()), 3)
 
     def test_gemma4_shard(self):
