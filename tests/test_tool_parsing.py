@@ -1,7 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
 import unittest
+from types import SimpleNamespace
 
+from mlx_lm.generate import TextStateMachine
 from mlx_lm.tool_parsers import (
     function_gemma,
     gemma4,
@@ -649,7 +651,7 @@ class TestToolParsing(unittest.TestCase):
             },
         ]
         test_cases = [
-            # Markers stripped, as the server passes it.
+            # A caller can pass the text between the function markers.
             (
                 '"f"><param name="city">Paris</param><param name="days">3</param>'
                 '<param name="metric">true</param>',
@@ -664,10 +666,10 @@ class TestToolParsing(unittest.TestCase):
                 '<param name="city"><![CDATA[a\n<b>&</b>\n]]></param></function>',
                 {"days": 3, "city": "a\n<b>&</b>\n"},
             ),
-            # Truncated: complete params survive.
+            # A stripped call may omit the final parameter's end tag.
             (
                 '"f"><param name="city">Paris</param><param name="days">3',
-                {"city": "Paris"},
+                {"city": "Paris", "days": 3},
             ),
             ('<function name="f"><param name="city"></param></function>', {"city": ""}),
             # Nullable keeps its value; "None" stays a string.
@@ -695,12 +697,218 @@ class TestToolParsing(unittest.TestCase):
             [
                 {"name": "f", "arguments": {"days": 3}},
                 {"name": "g", "arguments": {"nums": [1, 2]}},
-                {"name": "h", "arguments": {}},
             ],
         )
 
         with self.assertRaises(ValueError):
             minicpm5.parse_tool_call("no call here", tools)
+
+    def test_minicpm5_response_modes(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            },
+        ]
+        parser = minicpm5.MiniCPM5ToolParser(tools)
+        call = '<function name="f"><param name="city">Paris</param></function>'
+        opening = '<function name="f"><param name="city"><![CDATA['
+        cdata = (
+            'a</function>b]]></param><param name="city">ignored</param>'
+            '<param name="extra">1</param></function>'
+        )
+        cdata_call = {"name": "f", "arguments": {"city": "a</function>b"}}
+        paris = {"name": "f", "arguments": {"city": "Paris"}}
+        self.assertEqual(
+            parser.parse("before " + opening + cdata + call + " after"),
+            ("before  after", [cdata_call, paris]),
+        )
+        self.assertEqual(parser.feed("before <func"), ("before ", []))
+        self.assertEqual(
+            parser.feed(opening[len("<func") :] + "a</function>"), ("", [])
+        )
+        self.assertEqual(
+            parser.finish(cdata[len("a</function>") :] + call + " after"),
+            (" after", [cdata_call, paris]),
+        )
+        self.assertEqual(parser.feed(call + call), ("", [paris, paris]))
+        self.assertEqual(parser.feed(" between "), (" between ", []))
+        self.assertEqual(parser.finish(call + " tail"), (" tail", [paris]))
+
+    def test_minicpm5_literal_and_incomplete_markup(self):
+        tools = [{"function": {"name": "f"}}]
+        call = '<function name="f"></function>'
+        expected = [{"name": "f", "arguments": {}}]
+        parser = minicpm5.MiniCPM5ToolParser(tools)
+        self.assertEqual(
+            parser.parse("use <function> then " + call),
+            ("use <function> then ", expected),
+        )
+        self.assertEqual(
+            parser.feed("use <function> then "), ("use <function> then ", [])
+        )
+        self.assertEqual(parser.feed(call + "Hello <func"), ("Hello ", expected))
+        self.assertEqual(parser.finish(), ("<func", []))
+        unfinished = '<function name="f">some unclosed text'
+        self.assertEqual(parser.feed(unfinished), ("", []))
+        self.assertEqual(parser.finish(), (unfinished, []))
+
+    def test_minicpm5_cdata_and_composed_types(self):
+        tools = [
+            {
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "properties": {
+                            "city": {"type": "string"},
+                            "n": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        },
+                    },
+                }
+            }
+        ]
+        parser = minicpm5.MiniCPM5ToolParser(tools)
+        for raw, value in (("5", 5), ("null", None)):
+            with self.subTest(raw=raw):
+                text = (
+                    '<function name="f"><param name="city"> <![CDATA[ Paris ]]>'
+                    f'\n</param><param name="n">{raw}</param></function>'
+                )
+                self.assertEqual(
+                    parser.parse(text),
+                    ("", [{"name": "f", "arguments": {"city": " Paris ", "n": value}}]),
+                )
+
+    def test_minicpm5_schema_types(self):
+        cases = [
+            ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5", 5),
+            ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "5", "5"),
+            ({"type": ["string", "null"]}, "5", "5"),
+            ({"oneOf": [{"type": "boolean"}, {"type": "null"}]}, "true", True),
+            ({"allOf": [{"type": "integer"}, {"minimum": 0}]}, "5", 5),
+            ({"items": {"type": "integer"}}, "[1,2]", [1, 2]),
+            ({"anyOf": [{"properties": {}}, {"type": "null"}]}, '{"k":5}', {"k": 5}),
+        ]
+        for spec, raw, value in cases:
+            with self.subTest(spec=spec):
+                schema = {"properties": {"v": spec}}
+                tools = [{"function": {"name": "f", "parameters": schema}}]
+                parser = minicpm5.MiniCPM5ToolParser(tools)
+                text = f'<function name="f"><param name="v">{raw}</param></function>'
+                expected = ("", [{"name": "f", "arguments": {"v": value}}])
+                self.assertEqual(parser.parse(text), expected)
+                self.assertEqual(parser.feed(text), expected)
+
+    def test_minicpm5_cdata_boundaries(self):
+        tools = [{"function": {"name": "weather"}}]
+
+        def weather(city):
+            return (
+                f'<function name="weather"><param name="city">{city}</param></function>'
+            )
+
+        tokyo = weather("<![CDATA[Tokyo]]>")
+        cases = {
+            "closed_cdata": (
+                weather("<![CDATA[Paris]]>") + tokyo,
+                "",
+                ["Paris", "Tokyo"],
+            ),
+            "missing_terminator_at_eof": (weather("<![CDATA[Paris"), "", ["Paris"]),
+        }
+        for gap in ("", " Continuing. ", weather("Berlin")):
+            literal = (
+                f'Paris</param></function>{gap}<function name="weather">'
+                '<param name="city"><![CDATA[Tokyo'
+            )
+            cases["literal " + gap] = (
+                weather(f"<![CDATA[{literal}]]>") + tokyo,
+                "",
+                [literal, "Tokyo"],
+            )
+        for name, (text, content, cities) in cases.items():
+            calls = [
+                {"name": "weather", "arguments": {"city": city}} for city in cities
+            ]
+            with self.subTest(case=name, stream=False):
+                parser = minicpm5.MiniCPM5ToolParser(tools)
+                self.assertEqual(parser.parse(text), (content, calls))
+            with self.subTest(case=name, stream=True):
+                parser = minicpm5.MiniCPM5ToolParser(tools)
+                deltas = [parser.feed(character) for character in text]
+                deltas.append(parser.finish())
+                self.assertEqual("".join(part for part, _ in deltas), content)
+                self.assertEqual(
+                    [call for _, chunk_calls in deltas for call in chunk_calls], calls
+                )
+
+    def test_minicpm5_invalid_arguments_do_not_discard_other_calls(self):
+        tools = [
+            {
+                "function": {
+                    "name": "f",
+                    "parameters": {"properties": {"items": {"type": "array"}}},
+                },
+            }
+        ]
+        good = '<function name="f"></function>'
+        bad = '<function name="f"><param name="items">{1, 2}</param></function>'
+        valid = {"name": "f", "arguments": {}}
+        parser = minicpm5.MiniCPM5ToolParser(tools)
+        self.assertEqual(parser.parse(good + bad + good), (bad, [valid, valid]))
+        self.assertEqual(parser.finish(good + bad + good), (bad, [valid, valid]))
+        for empty_tools in (None, []):
+            with self.subTest(tools=empty_tools):
+                parser = minicpm5.MiniCPM5ToolParser(empty_tools)
+                self.assertEqual(parser.feed(good), (good, []))
+
+    def test_minicpm5_reader_preserves_tokenizer_markers(self):
+        tokenizer = SimpleNamespace(
+            has_thinking=True,
+            think_start="<analysis>",
+            think_end="</analysis>",
+            has_tool_calling=True,
+            tool_call_start="<function name=",
+            tool_call_end="</function>",
+            structural_markers=("<separator>",),
+            response_transitions={"normal": [("<extra_analysis>", "reasoning")]},
+        )
+        machine = TextStateMachine.from_tokenizer(tokenizer, include_tool_calls=False)
+        tools = [{"function": {"name": "f"}}]
+        example = '<function name="f"><param name="city">Paris</param></function>'
+        real = (
+            '<function name="f"><param name="city">'
+            "<![CDATA[<analysis><separator>Tokyo</analysis>]]></param></function>"
+        )
+        output = (
+            "<separator><analysis>example " + example + "</analysis>"
+            "<extra_analysis>another thought</analysis>Answer<"
+            + real
+            + "analysis> tail"
+        )
+        expected = TextStateMachine.Delta(
+            content="Answer<analysis> tail",
+            reasoning="example " + example + "another thought",
+            tool_calls=(
+                {
+                    "name": "f",
+                    "arguments": {"city": "<analysis><separator>Tokyo</analysis>"},
+                },
+            ),
+        )
+        reader = minicpm5.MiniCPM5Reader(machine.reader(), tools)
+        self.assertEqual(reader.finish(output), expected)
+        reader = minicpm5.MiniCPM5Reader(machine.reader(), tools)
+        delta = TextStateMachine.Delta()
+        for character in output:
+            delta += reader.feed(character)
+        self.assertEqual(delta + reader.finish(), expected)
 
     def test_minimax_m2(self):
         test_case = (
