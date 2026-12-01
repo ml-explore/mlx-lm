@@ -5,7 +5,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.layers.attention import create_attention_mask, create_sliding_window_mask
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gemma3_text import checkpoint
@@ -53,19 +53,21 @@ class Gemma3TextModel(nn.Module):
         global_mask = create_attention_mask(h, cache[self.sliding_window_pattern - 1])
 
         if self.sliding_window_pattern > 1:
-            sliding_window_mask = create_attention_mask(
+            sliding_window_mask, swa_window = create_sliding_window_mask(
                 h,
                 cache[0],
                 window_size=self.window_size,
             )
         else:
-            sliding_window_mask = None
+            sliding_window_mask, swa_window = None, None
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             is_global = (
                 i % self.sliding_window_pattern == self.sliding_window_pattern - 1
             )
-            mask = global_mask if is_global else sliding_window_mask
-            h = layer(h, mask, c)
+            if is_global:
+                h = layer(h, global_mask, c)
+            else:
+                h = layer(h, sliding_window_mask, c, window_size=swa_window)
 
         return self.norm(h)
 
