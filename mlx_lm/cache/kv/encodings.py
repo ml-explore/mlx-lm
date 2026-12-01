@@ -19,6 +19,10 @@ class Encoding(abc.ABC):
     """How rows are stored: encoded from what a layer writes, decoded back, and
     read by the kernels as stored."""
 
+    def check_width(self, width: int, *, name: str) -> None:
+        """Raise unless rows of ``name``, ``width`` wide, can be stored so."""
+        del width, name
+
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
         """``array`` [sequences, heads, tokens, width] as stored."""
@@ -88,6 +92,12 @@ class QuantizedEncoding(Encoding):
 
     bits: int = 8
     group_size: int = 64
+
+    def check_width(self, width: int, *, name: str) -> None:
+        if width % self.group_size:
+            raise ValueError(
+                f"Groups of {self.group_size} don't divide {name} of width {width}."
+            )
 
     def encode(self, array: mx.array) -> Encoded:
         return tuple(mx.quantize(array, group_size=self.group_size, bits=self.bits))

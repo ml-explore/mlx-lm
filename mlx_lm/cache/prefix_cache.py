@@ -3,7 +3,8 @@
 import collections
 import dataclasses
 import itertools
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import mlx.core as mx
 
@@ -116,9 +117,11 @@ class PrefixCache:
         entry = CacheEntry(
             contents=contents, longest=cache.longest[sequence], nbytes=nbytes, kind=kind
         )
+
         # What to go back to if the entry is evicted after all.
         order = self._order.copy()
         kept_bytes = self._nbytes
+
         self._trie.add(tokens, entry)
         superseded = []
         if replaced is not None:
@@ -137,6 +140,7 @@ class PrefixCache:
                     superseded.append((prefix, prefix_entry))
                     self._trie.pop(prefix)
                     self._forget(prefix, prefix_entry)
+
         evicted = self._evict()
 
         # Evicted after all, it leaves the kept sequences as they were.
