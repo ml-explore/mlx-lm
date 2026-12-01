@@ -12,7 +12,7 @@ from mlx_lm.cache.layer_cache import (
     check_array,
 )
 
-__all__ = ["StateStorage", "StateCacheHandle", "StateCache"]
+__all__ = ["StateCacheHandle", "StateCache"]
 
 
 class StateStorage(Storage):
