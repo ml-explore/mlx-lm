@@ -19,18 +19,21 @@ tool_call_start = "<|content_invoke_tool_json|>"
 tool_call_end = "<|end_message|>"
 
 RESPONSE_FORMAT = {
-    "initial_state": "header",
+    "initial_state": "normal",
     "transitions": {
+        "normal": [
+            ("<|message_model|>", "header"),
+            ("<|end_message|>", "normal"),
+            ("<|content_model_end_sampling|>", "normal"),
+        ],
         "header": [
             ("<|content_thinking|>", "reasoning"),
             ("<|content_text|>", "normal"),
+            ("<|content_tool_error|>", "normal"),
+            ("<|content_invoke_tool_text|>", "normal"),
             ("<|content_invoke_tool_json|>", "tool"),
         ],
-        "reasoning": [("<|end_message|>", "header")],
-        "normal": [
-            ("<|end_message|>", "header"),
-            ("<|content_model_end_sampling|>", "normal"),
-        ],
+        "reasoning": [("<|end_message|>", "normal")],
     },
 }
 

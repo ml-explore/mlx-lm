@@ -1017,6 +1017,30 @@ class TestToolParsing(unittest.TestCase):
                     ],
                 )
 
+        # Plain text without <|message_model|> is preserved
+        plain_reader = sm.reader(state=inkling2.RESPONSE_FORMAT["initial_state"])
+        plain_delta = plain_reader.feed("Plain answer.") + plain_reader.finish()
+        self.assertEqual(plain_delta.content, "Plain answer.")
+        self.assertEqual(plain_delta.reasoning, "")
+        self.assertEqual(plain_delta.tool_calls, ())
+
+        # <|content_tool_error|> and <|content_invoke_tool_text|> route to content
+        extra_stream = (
+            "<|message_model|><|content_tool_error|>tool failed<|end_message|>"
+            "<|message_model|><|content_invoke_tool_text|>raw call<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+        for step in (1, 5, len(extra_stream)):
+            with self.subTest(extra_step=step):
+                r = sm.reader(state=inkling2.RESPONSE_FORMAT["initial_state"])
+                d = TextStateMachine.Delta()
+                for i in range(0, len(extra_stream), step):
+                    d += r.feed(extra_stream[i : i + step])
+                d += r.finish()
+                self.assertEqual(d.content, "tool failedraw call")
+                self.assertEqual(d.reasoning, "")
+                self.assertEqual(d.tool_calls, ())
+
 
 if __name__ == "__main__":
     unittest.main()
