@@ -8,7 +8,6 @@ from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
     IdentityEncoding,
-    PagedTokenStorage,
     ShapeDtype,
     TokenStorageFactory,
 )
@@ -597,14 +596,13 @@ class DecoderLayer(nn.Module):
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> CompressedCache:
-        # The stopgap keeps its own arrays: it can't cap, page or encode them,
-        # as the storage of keys without a window shows.
+        # The stopgap keeps its own arrays: it can't cap or encode them, as the
+        # storage of keys without a window shows.
         probe = token_storage(
             rows={"keys": ShapeDtype((1, 1), dtype=dtype)}, window=None
         )
         if (
-            isinstance(probe, PagedTokenStorage)
-            or probe.window is not None
+            probe.window is not None
             or probe.encoding_policy.encoding != IdentityEncoding()
         ):
             raise ValueError(

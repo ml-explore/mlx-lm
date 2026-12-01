@@ -4,7 +4,6 @@ import copy
 import dataclasses
 import functools
 import io
-import math
 import os
 import tempfile
 import unittest
@@ -25,7 +24,6 @@ from mlx_lm.cache import (
     LayerCacheHandle,
     LayerEntry,
     ModelCache,
-    PagedTokenStorage,
     PrefixCache,
     QuantizedEncoding,
     RawKVCache,
@@ -42,30 +40,15 @@ from mlx_lm.cache import (
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
 
-# Small blocks, so that tiny sequences cross block edges.
-BLOCK_SIZE = 4
-
 
 def token_storage_for(
-    *,
-    max_rollback: int = 0,
-    block_size: int | None = None,
-    encoding: Encoding = IdentityEncoding(),
+    *, max_rollback: int = 0, encoding: Encoding = IdentityEncoding()
 ) -> TokenStorageFactory:
-    """Dense storage, or paged storage when given a block size, with keys and
-    values in ``encoding``."""
-    encoding_policy = EncodingPolicy(encoding)
-    if block_size is None:
-        return functools.partial(
-            DenseTokenStorage,
-            max_rollback=max_rollback,
-            encoding_policy=encoding_policy,
-        )
+    """Dense storage, with keys and values in ``encoding``."""
     return functools.partial(
-        PagedTokenStorage,
-        block_size=block_size,
+        DenseTokenStorage,
         max_rollback=max_rollback,
-        encoding_policy=encoding_policy,
+        encoding_policy=EncodingPolicy(encoding),
     )
 
 
@@ -108,13 +91,11 @@ def llama_layers(
     model: nn.Module,
     *,
     max_rollback: int = 0,
-    block_size: int | None = None,
     encoding: Encoding = IdentityEncoding(),
 ) -> list[LayerEntry]:
-    """The caches of tiny_llama, with the storage and encoding a test asks for."""
-    token_storage = token_storage_for(
-        max_rollback=max_rollback, block_size=block_size, encoding=encoding
-    )
+    """The caches of tiny_llama, with the rollback room and encoding a test asks
+    for."""
+    token_storage = token_storage_for(max_rollback=max_rollback, encoding=encoding)
     layers: list[LayerEntry] = []
     for layer in model.layers:
         window = None
@@ -163,11 +144,9 @@ def tiny_qwen3_next():
     return qwen3_next.Model(args)
 
 
-def qwen3_next_layers(
-    model: nn.Module, *, max_rollback: int = 0, block_size: int | None = None
-) -> list[LayerEntry]:
-    """The caches of tiny_qwen3_next, with the storage a test asks for."""
-    token_storage = token_storage_for(max_rollback=max_rollback, block_size=block_size)
+def qwen3_next_layers(model: nn.Module, *, max_rollback: int = 0) -> list[LayerEntry]:
+    """The caches of tiny_qwen3_next, with the rollback room a test asks for."""
+    token_storage = token_storage_for(max_rollback=max_rollback)
     args = model.args
     key_dim = args.linear_num_key_heads * args.linear_key_head_dim
     value_dim = args.linear_num_value_heads * args.linear_value_head_dim
@@ -240,9 +219,9 @@ def tiny_gemma3n():
     return gemma3n.Model(args)
 
 
-def gemma3n_layers(*, block_size: int | None = None) -> list[LayerEntry]:
-    """The caches of tiny_gemma3n, with the storage a test asks for."""
-    token_storage = token_storage_for(block_size=block_size)
+def gemma3n_layers() -> list[LayerEntry]:
+    """The caches of tiny_gemma3n."""
+    token_storage = token_storage_for()
     return [
         KVCache(
             num_heads=1,
@@ -259,12 +238,10 @@ class Sequences:
     """Checks every sequence against the model run alone. Each prompt is
     prefilled in its own cache and then copied in."""
 
-    def __init__(
-        self, test, model, make_layers, make_prefill_layers=None, chunk=8, atol=1e-4
-    ):
+    def __init__(self, test, model, make_layers, chunk=8, atol=1e-4):
         self.test = test
         self.model = model
-        self.make_prefill_layers = make_prefill_layers or make_layers
+        self.make_layers = make_layers
         self.chunk = chunk
         self.atol = atol
         self.layers = make_layers()
@@ -321,7 +298,7 @@ class Sequences:
 
     def prefilled(self, prompt):
         """A cache of one sequence holding ``prompt``, prefilled in chunks."""
-        prefill = ModelCache(self.make_prefill_layers())
+        prefill = ModelCache(self.make_layers())
         prefill.allocate_sequence()
         for i in range(0, len(prompt), self.chunk):
             chunk = prompt[i : i + self.chunk]
@@ -334,28 +311,6 @@ class Sequences:
 
 def tokens(*shape):
     return mx.random.randint(0, 64, shape).tolist()
-
-
-def check_blocks(test, layers, lengths):
-    """Every block of a paged storage is free or in exactly one table, each
-    table holds exactly the blocks its sequence needs, and a window's no more
-    than it can reach."""
-    storages = [layer.storage for layer in layers]
-    for storage in storages:
-        if not isinstance(storage, PagedTokenStorage):
-            continue
-
-        used = [block for table in storage._tables for block in table.blocks]
-        all_blocks = list(range(storage._num_blocks))
-        test.assertEqual(sorted(used + storage._free), all_blocks)
-
-        block_size = storage._block_size
-        for table, length in zip(storage._tables, lengths, strict=True):
-            needed = math.ceil(length / block_size) - table.first
-            test.assertEqual(len(table.blocks), needed)
-            if storage._window is not None:
-                reach = storage._window + storage._max_rollback
-                test.assertLessEqual(len(table.blocks), reach // block_size + 2)
 
 
 def write_zeros(cache, num_tokens):
@@ -551,20 +506,13 @@ class TestCache(unittest.TestCase):
             cls.gemma3n.parameters(),
         )
 
-    def models(self, *, max_rollback: int = 0, block_size: int | None = None):
+    def models(self, *, max_rollback: int = 0):
         """Each test model, with a function that makes its layer caches."""
         return [
-            (
-                self.llama,
-                lambda: llama_layers(
-                    self.llama, max_rollback=max_rollback, block_size=block_size
-                ),
-            ),
+            (self.llama, lambda: llama_layers(self.llama, max_rollback=max_rollback)),
             (
                 self.qwen3_next,
-                lambda: qwen3_next_layers(
-                    self.qwen3_next, max_rollback=max_rollback, block_size=block_size
-                ),
+                lambda: qwen3_next_layers(self.qwen3_next, max_rollback=max_rollback),
             ),
         ]
 
@@ -827,14 +775,13 @@ class TestCache(unittest.TestCase):
 
     def test_replace_within_a_cache(self):
         # Each target gets its source as it was before the call.
-        for block_size in (None, BLOCK_SIZE):
-            for model, make_layers in self.models(block_size=block_size):
-                sequences = Sequences(self, model, make_layers)
-                for n in (5, 3, 7):
-                    sequences.add(tokens(n))
-                sequences.decode(tokens(3, 1))
-                sequences.copy_within((1, 2), sources=(0, 1))
-                sequences.decode(tokens(3, 1))
+        for model, make_layers in self.models():
+            sequences = Sequences(self, model, make_layers)
+            for n in (5, 3, 7):
+                sequences.add(tokens(n))
+            sequences.decode(tokens(3, 1))
+            sequences.copy_within((1, 2), sources=(0, 1))
+            sequences.decode(tokens(3, 1))
 
     def test_replace_refusals(self):
         def one_layer() -> ModelCache:
@@ -1065,12 +1012,6 @@ class TestCache(unittest.TestCase):
                 self.qwen3_next,
                 lambda: qwen3_next_layers(self.qwen3_next),
                 lambda: qwen3_next_layers(self.qwen3_next),
-                1e-5,
-            ),
-            "paged into dense": (
-                llama_model,
-                lambda: llama_layers(llama_model, block_size=BLOCK_SIZE),
-                lambda: llama_layers(llama_model),
                 1e-5,
             ),
             "8 bits into rows as written": (
@@ -1341,49 +1282,30 @@ class TestCache(unittest.TestCase):
                 self.check_attention(
                     token_storage, window=max_kv_size - num_sinks, num_sinks=num_sinks
                 )
-        # Paged storage caps without sinks.
-        paged = functools.partial(
-            PagedTokenStorage,
-            block_size=BLOCK_SIZE,
-            max_rollback=2,
-            max_kv_size=7,
-            num_sinks=0,
-        )
-        self.check_attention(paged, window=7, num_sinks=0)
 
     def test_encoding_policy(self):
         # As written until a sequence holds 6 tokens, then 8 bits.
         q8 = QuantizedEncoding(bits=8, group_size=32)
-        policy = EncodingPolicy(q8, from_length=6)
-        token_storages = (
-            functools.partial(
-                DenseTokenStorage, max_rollback=2, encoding_policy=policy
-            ),
-            functools.partial(
-                PagedTokenStorage,
-                block_size=BLOCK_SIZE,
-                max_rollback=2,
-                encoding_policy=policy,
-            ),
+        token_storage = functools.partial(
+            DenseTokenStorage,
+            max_rollback=2,
+            encoding_policy=EncodingPolicy(q8, from_length=6),
         )
+        layer = KVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
+        )
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        encodings = []
+        for _ in range(4):
+            (handle,) = cache.allocate_tokens(num_tokens=2)
+            x = mx.random.normal((1, 1, 2, 32))
+            handle.update_and_fetch(x, x)
+            encodings.append(layer.storage.encoding)
         identity = IdentityEncoding()
-        for token_storage in token_storages:
-            layer = KVCache(
-                num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
-            )
-            storage = layer.storage
-            cache = ModelCache([layer])
-            cache.allocate_sequence()
-            encodings = []
-            for _ in range(4):
-                (handle,) = cache.allocate_tokens(num_tokens=2)
-                x = mx.random.normal((1, 1, 2, 32))
-                handle.update_and_fetch(x, x)
-                encodings.append(storage.encoding)
-            self.assertEqual(encodings, [identity, identity, q8, q8])
+        self.assertEqual(encodings, [identity, identity, q8, q8])
 
         # Attention stays within 8-bit error, before and after the switch.
-        token_storage = token_storages[0]
         self.check_attention(token_storage, window=None, num_sinks=0, atol=0.1)
 
         # A copy of a sequence that long converts on its way in.
@@ -1555,14 +1477,6 @@ class TestCache(unittest.TestCase):
         for arguments in refused:
             with self.subTest(**arguments), self.assertRaises(ValueError):
                 DenseTokenStorage(rows=rows, window=None, **arguments)
-        refused = (
-            {"block_size": 0},
-            {"block_size": 4, "max_kv_size": 8, "num_sinks": 1},
-        )
-        for arguments in refused:
-            with self.subTest(**arguments), self.assertRaises(ValueError):
-                PagedTokenStorage(rows=rows, window=None, **arguments)
-        PagedTokenStorage(rows=rows, window=None, block_size=4, max_kv_size=8)
         with self.assertRaises(ValueError):
             EncodingPolicy(QuantizedEncoding(), from_length=-1)
 
@@ -1697,125 +1611,6 @@ class TestCache(unittest.TestCase):
 
         self.assertEqual(sequences.layers[0].state[0].shape, (2, 2, 256, 16))
 
-    def test_paged_matches_alone(self):
-        dense = self.models()
-        paged = self.models(block_size=BLOCK_SIZE)
-        for (model, make_layers), (_, make_prefill_layers) in zip(
-            paged, dense, strict=True
-        ):
-            sequences = Sequences(
-                self, model, make_layers, make_prefill_layers=make_prefill_layers
-            )
-            for n in (5, 3, 7, 2):
-                sequences.add(tokens(n))
-            for _ in range(10):  # the windows drop blocks
-                sequences.decode(tokens(4, 1))
-                check_blocks(self, sequences.layers, sequences.cache.lengths)
-
-            sequences.remove([1])
-            sequences.decode(tokens(3, 1))
-            sequences.add(tokens(6))
-            sequences.decode(tokens(4, 3))
-            sequences.remove([0, 3])
-            sequences.decode(tokens(2, 1))
-            check_blocks(self, sequences.layers, sequences.cache.lengths)
-
-    def test_paged_rollback(self):
-        model = self.llama
-        dense_storage = functools.partial(DenseTokenStorage, max_rollback=3)
-        sequences = Sequences(
-            self,
-            model,
-            lambda: llama_layers(model, max_rollback=3, block_size=BLOCK_SIZE),
-            make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, token_storage=dense_storage
-            ),
-        )
-        for n in (6, 2, 4):
-            sequences.add(tokens(n))
-        for _ in range(10):
-            sequences.decode(tokens(3, 1))
-
-        for drop in ([2, 0, 3], [0, 0, 0], [1, 3, 0]):
-            sequences.decode(tokens(3, 3))
-            sequences.rollback(drop)
-            sequences.decode(tokens(3, 1))
-            check_blocks(self, sequences.layers, sequences.cache.lengths)
-
-    def test_paged_shared_layers(self):
-        sequences = Sequences(
-            self,
-            self.gemma3n,
-            lambda: gemma3n_layers(block_size=BLOCK_SIZE),
-            make_prefill_layers=gemma3n_layers,
-        )
-        for n in (5, 3):
-            sequences.add(tokens(n))
-        for _ in range(10):
-            sequences.decode(tokens(2, 1))
-
-    def test_paged_copies_out(self):
-        model = self.llama
-        batch = Sequences(
-            self,
-            model,
-            lambda: llama_layers(model, block_size=BLOCK_SIZE),
-            make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, token_storage=DenseTokenStorage
-            ),
-        )
-        for n in (9, 4):
-            batch.add(tokens(n))
-        batch.decode(tokens(2, 3))
-
-        # A sequence copied out of the paged batch carries on in a dense cache.
-        alone = Sequences(
-            self,
-            model,
-            lambda: model.layer_caches(
-                dtype=mx.float32, token_storage=DenseTokenStorage
-            ),
-        )
-        alone.cache.copy_sequence_from(batch.cache, sequence=1)
-        alone.history.append(batch.history[1])
-        alone.decode(tokens(1, 2))
-
-    def test_paged_holds_only_what_is_needed(self):
-        layer = KVCache(
-            num_heads=1,
-            key_dim=4,
-            dtype=mx.float32,
-            token_storage=token_storage_for(block_size=16),
-        )
-        cache = ModelCache([layer])
-        for _ in range(8):
-            cache.allocate_sequence()
-        write_zeros(cache, 128)
-
-        bytes_per_token = 2 * 4 * 4  # keys and values of one head of 4 floats
-        self.assertEqual(layer.nbytes, 8 * 128 * bytes_per_token)
-
-        # Most of the pool is free once 7 leave: it shrinks to the one left.
-        cache.free_sequences(list(range(1, 8)))
-        self.assertEqual(layer.nbytes, 128 * bytes_per_token)
-
-    def test_paged_quantized(self):
-        model = self.quantizable_llama
-        encoding = QuantizedEncoding(bits=8, group_size=32)
-        sequences = Sequences(
-            self,
-            model,
-            lambda: llama_layers(model, block_size=BLOCK_SIZE, encoding=encoding),
-            make_prefill_layers=lambda: model.layer_caches(
-                dtype=mx.float32, token_storage=DenseTokenStorage
-            ),
-            atol=0.05,
-        )
-        for n in (5, 3, 7):
-            sequences.add(tokens(n))
-        for _ in range(6):
-            sequences.decode(tokens(3, 1))
-
     def test_requests_joining_a_decoding_batch(self):
         # The path of #1845: each request is prefilled in a cache of its own and
         # joins the decoding batch with its last prompt token, and only what the
@@ -1854,17 +1649,7 @@ class TestCache(unittest.TestCase):
         # Each model, with what makes its caches from it.
         cases = (
             ("qwen3_next", tiny_qwen3_next, own_layers),
-            (
-                "qwen3_next paged",
-                tiny_qwen3_next,
-                functools.partial(qwen3_next_layers, block_size=BLOCK_SIZE),
-            ),
             ("llama with windows", tiny_llama, own_layers),
-            (
-                "llama with windows, paged",
-                tiny_llama,
-                functools.partial(llama_layers, block_size=BLOCK_SIZE),
-            ),
         )
         for name, build, layers_of in cases:
             with self.subTest(name):
@@ -1929,28 +1714,26 @@ class TestCache(unittest.TestCase):
         prompt = mx.random.randint(0, 64, (1, 6))
         token = mx.random.randint(0, 64, (1, 1))
 
-        for name, block_size in (("dense", None), ("paged", BLOCK_SIZE)):
-            with self.subTest(name):
-                plain = ModelCache(qwen3_next_layers(model, block_size=block_size))
-                tied = ModelCache(qwen3_next_layers(model, block_size=block_size))
-                plain.allocate_sequence()
-                tied.allocate_sequence()
+        plain = ModelCache(qwen3_next_layers(model))
+        tied = ModelCache(qwen3_next_layers(model))
+        plain.allocate_sequence()
+        tied.allocate_sequence()
 
-                model(prompt, cache=plain.allocate_tokens(num_tokens=prompt.shape[1]))
-                handles = tied.allocate_tokens(num_tokens=prompt.shape[1])
-                model(prompt, cache=handles)
+        model(prompt, cache=plain.allocate_tokens(num_tokens=prompt.shape[1]))
+        handles = tied.allocate_tokens(num_tokens=prompt.shape[1])
+        model(prompt, cache=handles)
 
-                # A lazy array for each layer, gated delta and attention alike.
-                sent = [mx.ones((2,)) * index for index in range(len(handles))]
-                for handle, array in zip(handles, sent, strict=True):
-                    handle.depends_on(array)
-                self.assertGreater(graph_size(sent), 0)
-                mx.eval(tied.state)
-                self.assertEqual(graph_size(sent), 0)
+        # A lazy array for each layer, gated delta and attention alike.
+        sent = [mx.ones((2,)) * index for index in range(len(handles))]
+        for handle, array in zip(handles, sent, strict=True):
+            handle.depends_on(array)
+        self.assertGreater(graph_size(sent), 0)
+        mx.eval(tied.state)
+        self.assertEqual(graph_size(sent), 0)
 
-                want = model(token, cache=plain.allocate_tokens(num_tokens=1))
-                got = model(token, cache=tied.allocate_tokens(num_tokens=1))
-                self.assertTrue(mx.array_equal(want, got).item())
+        want = model(token, cache=plain.allocate_tokens(num_tokens=1))
+        got = model(token, cache=tied.allocate_tokens(num_tokens=1))
+        self.assertTrue(mx.array_equal(want, got).item())
 
     def test_legacy_depends_on(self):
         # The old caches have the same method until they go.
@@ -1996,11 +1779,10 @@ class TestPrefixCache(unittest.TestCase):
         ]
 
     def storages(self) -> list[tuple[str, TokenStorageFactory]]:
-        """Dense and paged storage, and dense storage capped past the prompts'
-        sinks and lengths, which keeps no positions on their own."""
+        """Dense storage, and dense storage capped past the prompts' sinks and
+        lengths, which keeps no positions on their own."""
         return [
             ("dense", DenseTokenStorage),
-            ("paged", functools.partial(PagedTokenStorage, block_size=4)),
             ("capped", functools.partial(DenseTokenStorage, max_kv_size=16)),
         ]
 
