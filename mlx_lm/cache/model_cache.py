@@ -194,15 +194,15 @@ class ModelCache:
         )
         return tuple(handles)
 
-    def rollback(self, num_tokens: Sequence[int]) -> None:
-        """Drop the last ``num_tokens[i]`` tokens of each sequence i, if every
+    def rollback(self, counts: Sequence[int]) -> None:
+        """Drop the last ``counts[i]`` tokens of each sequence i, if every
         layer allows it."""
-        if len(num_tokens) != self.num_sequences:
+        if len(counts) != self.num_sequences:
             raise ValueError(
                 f"Give one count for each of the {self.num_sequences} sequences."
             )
         for sequence, (count, length) in enumerate(
-            zip(num_tokens, self._lengths, strict=True)
+            zip(counts, self._lengths, strict=True)
         ):
             if not 0 <= count <= length:
                 raise ValueError(
@@ -210,8 +210,7 @@ class ModelCache:
                 )
 
         new_lengths = tuple(
-            length - count
-            for length, count in zip(self._lengths, num_tokens, strict=True)
+            length - count for length, count in zip(self._lengths, counts, strict=True)
         )
         limit = self.max_rollback
         if limit is not None:
@@ -249,10 +248,6 @@ class ModelCache:
         if not limits:
             return None
         return min(limits)
-
-    @property
-    def storages(self) -> tuple[Storage, ...]:
-        return self._storages
 
     @property
     def state(self) -> tuple[mx.array, ...]:

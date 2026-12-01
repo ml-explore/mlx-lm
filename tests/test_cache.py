@@ -31,13 +31,13 @@ from mlx_lm.cache import (
     ShapeDtype,
     StateCache,
     StateCacheHandle,
-    StoredTokens,
     TokenStorageFactory,
     TransientTokenStorage,
     load_sequence,
     read_metadata,
     save_sequence,
 )
+from mlx_lm.cache.kv.storage import StoredTokens
 from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models import gemma3n, llama, qwen3_next
 
@@ -2064,11 +2064,10 @@ class TestPrefixCache(unittest.TestCase):
         store.keep(prompt[:8], cache=cold, sequence=0)
         expected = next_logits(model, cold, prompt[8:])
 
-        restored = ModelCache(
-            model.layer_caches(dtype=mx.float32, token_storage=token_storage)
-        )
+        layers = model.layer_caches(dtype=mx.float32, token_storage=token_storage)
+        restored = ModelCache(layers)
         self.assertEqual(store.restore(prompt[:-1], cache=restored), (0, 8))
-        self.assertEqual(restored.storages[0].encoding, q8)
+        self.assertEqual(layers[0].storage.encoding, q8)
         logits = next_logits(model, restored, prompt[8:])
         self.assertTrue(mx.array_equal(logits, expected))
 

@@ -439,9 +439,9 @@ def generate_step(
         if prompt_cache is None:
             token_storage = make_token_storage(
                 max_kv_size=max_kv_size,
-                kv_bits=kv_bits,
-                kv_group_size=kv_group_size,
-                quantized_kv_start=quantized_kv_start,
+                bits=kv_bits,
+                group_size=kv_group_size,
+                quantize_from=quantized_kv_start,
             )
             prompt_cache = model.create_cache(token_storage=token_storage)
         elif isinstance(prompt_cache, ModelCache):
@@ -620,10 +620,9 @@ def speculative_generate_step(
 
     token_storage = make_token_storage(
         max_rollback=num_draft_tokens,
-        max_kv_size=None,
-        kv_bits=kv_bits,
-        kv_group_size=kv_group_size,
-        quantized_kv_start=quantized_kv_start,
+        bits=kv_bits,
+        group_size=kv_group_size,
+        quantize_from=quantized_kv_start,
     )
     # A first forward that reads arrays made on another stream is slower.
     with mx.stream(stream):
@@ -2251,12 +2250,13 @@ def main():
                 f"{args.prompt_cache_file} wasn't saved by mlx_lm.cache_prompt."
             )
         storage_options = json.loads(metadata["token_storage"])
-        for flag, name in (("--max-kv-size", "max_kv_size"), ("--kv-bits", "kv_bits")):
-            given = getattr(args, name)
-            if given is not None and given != storage_options[name]:
+        for flag, given, stored in (
+            ("--max-kv-size", args.max_kv_size, storage_options["max_kv_size"]),
+            ("--kv-bits", args.kv_bits, storage_options["bits"]),
+        ):
+            if given is not None and given != stored:
                 raise ValueError(
-                    f"The prompt cache was made with {flag} "
-                    f"{storage_options[name]}, not {given}."
+                    f"The prompt cache was made with {flag} {stored}, not {given}."
                 )
 
     # Building tokenizer_config
