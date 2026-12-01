@@ -68,6 +68,8 @@ DEFAULT_SEED = None
 DEFAULT_MODEL = "mlx-community/Llama-3.2-3B-Instruct-4bit"
 DEFAULT_QUANTIZED_KV_START = 5000
 DEFAULT_PREFILL_STEP_SIZE = 2048
+# The new tokens a generation reserves room for; longer outputs grow the caches.
+_RESERVED_NEW_TOKENS = 4096
 
 
 def str2bool(string):
@@ -480,10 +482,9 @@ def generate_step(
             num_prompt = (
                 len(input_embeddings) if input_embeddings is not None else len(prompt)
             )
-            # Room for the prompt and every new token: no forward grows the storages.
-            prompt_cache.reserve(
-                prompt_cache.lengths[0] + num_prompt + max(max_tokens, 0)
-            )
+            # Room for the prompt and the first new tokens.
+            num_new = min(max(max_tokens, 0), _RESERVED_NEW_TOKENS)
+            prompt_cache.reserve(prompt_cache.lengths[0] + num_prompt + num_new)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -675,8 +676,12 @@ def speculative_generate_step(
                 (model_cache, num_draft_tokens),
                 (draft_cache, num_draft_tokens - 1),
             )
-            # Room for the prompt, every new token and the drafts past them.
-            num_new = len(prompt) + max(max_tokens, 0) + num_draft_tokens
+            # Room for the prompt, the first new tokens and the drafts past them.
+            num_new = (
+                len(prompt)
+                + min(max(max_tokens, 0), _RESERVED_NEW_TOKENS)
+                + num_draft_tokens
+            )
             for cache, needed in needs:
                 _continue_one_sequence(cache)
                 limit = cache.max_rollback

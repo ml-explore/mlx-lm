@@ -860,12 +860,12 @@ class TestCache(unittest.TestCase):
                 cache.replace_sequences(targets, source=source, sequences=sequences)
         self.assertEqual(cache.num_sequences, 2)  # the refused ones changed nothing
 
-        # A copy that fails frees its target.
+        # Refused before any write, as the other refusals.
         states = ModelCache([StateCache((ShapeDtype((4,), dtype=mx.float32),))])
         states.allocate_sequence()
         with self.assertRaises(ValueError):
             cache.replace_sequences((1,), source=states, sequences=(0,))
-        self.assertEqual(cache.num_sequences, 1)
+        self.assertEqual(cache.num_sequences, 2)
 
     def test_shared_layers(self):
         sequences = Sequences(self, self.gemma3n, gemma3n_layers)
@@ -988,6 +988,13 @@ class TestCache(unittest.TestCase):
                 cache.free_sequences(sequences)
 
         self.assertEqual(cache.lengths, (2, 2))
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        with self.assertRaises(ValueError):
+            ModelCache([((layer,),)])  # entries are one level deep
+        with self.assertRaises(ValueError):
+            StateCache(())
 
     def test_copy_refusals(self):
         def windowed(*, num_heads: int = 1, max_rollback: int = 0) -> ModelCache:
@@ -1126,8 +1133,13 @@ class TestCache(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cache.rollback((1,))
 
-        with self.assertRaises(ValueError):
-            loaded.add_sequence(source.read_sequence(0), length=10, longest=9)
+        # A window keeps what a query can still attend: from 12 - 2 - 4 + 1.
+        contents = source.read_sequence(0)
+        self.assertEqual(contents[1].ranges, ((7, 10),))
+        for length, longest in ((10, 9), (10, 13), (-1, 12)):
+            with self.subTest(length=length, longest=longest):
+                with self.assertRaises(ValueError):
+                    loaded.add_sequence(contents, length=length, longest=longest)
 
     def test_saved_sequence_refusals(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1472,15 +1484,12 @@ class TestCache(unittest.TestCase):
         self.assertTrue(mx.allclose(restored, keys, atol=0.05))
 
         # Transient storage keeps rows as given.
-        transient = TransientTokenStorage(
-            rows={"keys": ShapeDtype((1, 32), dtype=mx.float32)},
-            window=None,
-            encoding_policy=EncodingPolicy(q8),
-        )
-        transient.allocate_sequences(1)
-        rows = {"keys": mx.zeros((1, 1, 1, 32))}
         with self.assertRaises(ValueError):
-            transient.write(rows, starts=(0,), num_tokens=1, positions=mx.zeros((1, 1)))
+            TransientTokenStorage(
+                rows={"keys": ShapeDtype((1, 32), dtype=mx.float32)},
+                window=None,
+                encoding_policy=EncodingPolicy(q8),
+            )
 
     def test_raw_cache_refuses_encodings(self):
         # A layer that reads its keys and values itself gets them as written.
@@ -1546,9 +1555,14 @@ class TestCache(unittest.TestCase):
         for arguments in refused:
             with self.subTest(**arguments), self.assertRaises(ValueError):
                 DenseTokenStorage(rows=rows, window=None, **arguments)
-        for arguments in ({"block_size": 0}, {"block_size": 4, "max_kv_size": 8}):
+        refused = (
+            {"block_size": 0},
+            {"block_size": 4, "max_kv_size": 8, "num_sinks": 1},
+        )
+        for arguments in refused:
             with self.subTest(**arguments), self.assertRaises(ValueError):
                 PagedTokenStorage(rows=rows, window=None, **arguments)
+        PagedTokenStorage(rows=rows, window=None, block_size=4, max_kv_size=8)
         with self.assertRaises(ValueError):
             EncodingPolicy(QuantizedEncoding(), from_length=-1)
 
@@ -1572,6 +1586,8 @@ class TestCache(unittest.TestCase):
         for length in (-1, 6):
             with self.subTest(length=length), self.assertRaises(ValueError):
                 stored.prefix(length)
+        with self.assertRaises(ValueError):
+            dataclasses.replace(stored, ranges=((4, 9),)).prefix(0)  # a window's
 
     def test_storage_grows_and_shrinks(self):
         layer = KVCache(

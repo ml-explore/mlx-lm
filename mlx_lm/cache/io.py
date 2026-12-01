@@ -93,7 +93,7 @@ def load_sequence(cache: ModelCache, file_name: str) -> int:
 
     sequence = cache.add_sequence(contents, length=length, longest=longest)
     # Loading is lazy: read the file before it can change.
-    mx.eval(cache.state)
+    mx.eval(arrays)
     return sequence
 
 
