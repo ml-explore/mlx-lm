@@ -38,12 +38,15 @@ class CompressedSequence:
 
 
 class CompressedStorage(Storage):
-    """One sequence's arrays for one layer, until a storage kind for compressed
-    groups exists. It can't roll back: evicted window rows and closed groups
-    are gone."""
+    """One sequence's arrays for one layer, with a window of ``window_size``
+    rows, until a storage kind for compressed groups exists. It can't roll
+    back: evicted window rows and closed groups are gone."""
 
-    def __init__(self):
+    def __init__(self, *, window_size: int):
         super().__init__()
+        if window_size < 1:
+            raise ValueError(f"A window holds at least 1 position, not {window_size}.")
+        self._window_size = window_size
         self._sequence: CompressedSequence | None = None
 
     def allocate_sequences(self, num_sequences: int) -> None:
@@ -86,6 +89,10 @@ class CompressedStorage(Storage):
 
     def depends_on(self, *arrays: mx.array) -> None:
         sequence = self.sequence
+        if sequence.window is None:
+            raise ValueError(
+                "Before a forward, the cache holds no window to tie the arrays to."
+            )
         sequence.window = mx.depends(sequence.window, list(arrays))
 
     @property
@@ -94,6 +101,10 @@ class CompressedStorage(Storage):
         if self._sequence is None:
             raise ValueError("The cache holds no sequence.")
         return self._sequence
+
+    @property
+    def window_size(self) -> int:
+        return self._window_size
 
     @property
     def max_rollback(self) -> int:
@@ -119,17 +130,16 @@ class CompressedCacheHandle(LayerCacheHandle):
     """A forward's view of a compressed storage: the window the queries attend
     to, and the groups the compressor pools."""
 
-    def __init__(self, storage: CompressedStorage, *, window_size: int):
+    def __init__(self, storage: CompressedStorage):
         super().__init__()
         self._storage = storage
-        self._window_size = window_size
 
     def update_window(self, kv: mx.array) -> mx.array:
         """The window the queries attend to: the kept rows, then ``kv``. Keeps
         the last ``window_size`` rows."""
         sequence = self._storage.sequence
         window = append(sequence.window, kv)
-        sequence.window = window[:, -self._window_size :]
+        sequence.window = window[:, -self._storage.window_size :]
         sequence.offset += kv.shape[1]
         return window
 
@@ -197,8 +207,7 @@ class CompressedCache(LayerCache):
 
     def __init__(self, *, window_size: int):
         super().__init__()
-        self._window_size = window_size
-        self._storage = CompressedStorage()
+        self._storage = CompressedStorage(window_size=window_size)
 
     def handle(
         self,
@@ -210,7 +219,7 @@ class CompressedCache(LayerCache):
     ) -> CompressedCacheHandle:
         # The storage counts its sequence's positions itself.
         del starts, num_tokens, offset, positions
-        return CompressedCacheHandle(self._storage, window_size=self._window_size)
+        return CompressedCacheHandle(self._storage)
 
     @property
     def storage(self) -> CompressedStorage:

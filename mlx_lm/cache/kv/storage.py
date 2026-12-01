@@ -647,6 +647,12 @@ class TransientTokenStorage(TokenStorage):
         del contents, length, longest
         raise ValueError("A transient storage holds one forward; it takes no copies.")
 
+    def write_sequence(
+        self, sequence: int, *, contents: StoredTokens, length: int, longest: int
+    ) -> None:
+        del sequence
+        self.check_sequence(contents, length=length, longest=longest)
+
     def key_positions(
         self, *, starts: tuple[int, ...], num_tokens: int, positions: mx.array
     ) -> mx.array:
