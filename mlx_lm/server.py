@@ -1611,7 +1611,6 @@ class APIHandler(BaseHTTPRequestHandler):
             self.end_headers()
             logging.debug("Starting stream:")
         else:
-            self._set_completion_headers(200)
             logging.debug("Starting completion:")
 
         # Tool call formatter
@@ -1707,9 +1706,27 @@ class APIHandler(BaseHTTPRequestHandler):
                     logging.debug(f"Outgoing Response: {response_debug}")
 
                 response_json = json.dumps(resp).encode()
+                self._set_completion_headers(200)
                 self.send_header("Content-Length", str(len(response_json)))
                 self.end_headers()
                 self.wfile.write(response_json)
+                self.wfile.flush()
+        except Exception as e:
+            if isinstance(e, ConnectionError):
+                # The client went away, so there is no one to tell.
+                raise
+            logging.error(f"Generation failed: {e}")
+            error = json.dumps({"error": str(e)})
+            if self.stream:
+                self.wfile.write(f"data: {error}\n\n".encode())
+                self.wfile.write("data: [DONE]\n\n".encode())
+                self.wfile.flush()
+            else:
+                error = error.encode()
+                self._set_completion_headers(500)
+                self.send_header("Content-Length", str(len(error)))
+                self.end_headers()
+                self.wfile.write(error)
                 self.wfile.flush()
         finally:
             ctx.stop()

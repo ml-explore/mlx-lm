@@ -16,7 +16,7 @@ import mlx.core as mx
 import requests
 from huggingface_hub.errors import CacheNotFound
 
-from mlx_lm.generate import TextStateMachine
+from mlx_lm.generate import BatchGenerator, TextStateMachine
 from mlx_lm.models.cache import KVCache, QuantizedKVCache
 from mlx_lm.server import (
     APIHandler,
@@ -1087,6 +1087,95 @@ class TestGenerationThreadDeath(unittest.TestCase):
         # waiting on it must give up instead of blocking forever.
         with self.assertRaisesRegex(RuntimeError, "generation thread died"):
             rg._await_response(Queue())
+
+
+def _tokens_then_error(n):
+    for _ in range(n):
+        yield Response("hi", 0, 0.0, None, ())
+    raise RuntimeError("simulated OOM")
+
+
+class TestHandleCompletionErrors(unittest.TestCase):
+    def _run(self, stream):
+        ctx = GenerationContext(
+            has_tool_calling=False,
+            has_thinking=False,
+            tool_parser=json_tools.parse_tool_call,
+            text_sm=TextStateMachine(TOOL_CALLS),
+            initial_state="normal",
+            prompt=[0],
+        )
+        handler = mock.MagicMock(
+            stream=stream, logprobs=False, top_logprobs=0, stream_options=None
+        )
+        handler.response_generator.generate.return_value = (
+            ctx,
+            _tokens_then_error(2),
+        )
+        handler.generate_response.return_value = {}
+        with self.assertLogs(level="ERROR"):
+            APIHandler.handle_completion(handler, SimpleNamespace(tools=None), [])
+        written = b"".join(c.args[0] for c in handler.wfile.write.call_args_list)
+        return handler, written
+
+    def test_stream_ends_with_error_event(self):
+        _, written = self._run(stream=True)
+        self.assertIn(b'data: {"error": "simulated OOM"}', written)
+        self.assertTrue(written.endswith(b"data: [DONE]\n\n"))
+
+    def test_non_stream_returns_500(self):
+        handler, written = self._run(stream=False)
+        handler._set_completion_headers.assert_called_once_with(500)
+        self.assertEqual(json.loads(written), {"error": "simulated OOM"})
+
+
+class TestGenerationErrorResponse(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.response_generator = ResponseGenerator(
+            DummyModelProvider(), LRUPromptCache()
+        )
+        cls.httpd = http.server.HTTPServer(
+            ("localhost", 0),
+            lambda *args, **kwargs: APIHandler(cls.response_generator, *args, **kwargs),
+        )
+        cls.port = cls.httpd.server_port
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join()
+        cls.response_generator.stop_and_join()
+
+    def test_in_flight_request_gets_500_when_generation_fails(self):
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        body = {
+            "model": "chat_model",
+            "max_tokens": 5,
+            "messages": [{"role": "user", "content": "Hello!"}],
+        }
+
+        # Raise a fresh exception and patch logging instead of using
+        # assertLogs. Keeping the exception or a log record here would keep the
+        # generation thread's frames alive, so the BatchGenerator would be
+        # closed from this thread, off its stream.
+        def raise_oom(*args, **kwargs):
+            raise RuntimeError("simulated OOM")
+
+        with (
+            mock.patch.object(BatchGenerator, "extract_cache", side_effect=raise_oom),
+            mock.patch("mlx_lm.server.logging") as server_logging,
+        ):
+            response = requests.post(url, json=body, timeout=60)
+        server_logging.error.assert_called()
+        # The request was already accepted when generation failed, so it gets
+        # a 500 with the error instead of an empty reply.
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("error", response.json())
 
 
 if __name__ == "__main__":
