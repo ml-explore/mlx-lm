@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import dataclasses
+from typing import Any
 
 import mlx.core as mx
 
@@ -56,20 +57,31 @@ class CompressedStorage(Storage):
         if not sequences:
             self._sequence = None
 
-    def read_sequence(self, sequence: int, *, length: int) -> CompressedSequence:
-        del sequence, length
+    def read_sequence(
+        self, sequence: int, *, length: int, longest: int
+    ) -> CompressedSequence:
+        del sequence, length, longest
         # A copy: the handles change the stored one in place.
         return dataclasses.replace(self.sequence)
 
-    def write_sequence(
-        self, sequence: int, *, contents: CompressedSequence, length: int
-    ) -> None:
-        del sequence, length
+    def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
+        del length, longest
         if not isinstance(contents, CompressedSequence):
             raise ValueError(
                 "A compressed storage takes a CompressedSequence, not "
                 f"{type(contents).__name__}."
             )
+
+    def write_sequence(
+        self,
+        sequence: int,
+        *,
+        contents: CompressedSequence,
+        length: int,
+        longest: int,
+    ) -> None:
+        del sequence
+        self.check_sequence(contents, length=length, longest=longest)
         self._sequence = dataclasses.replace(contents)
 
     def depends_on(self, *arrays: mx.array) -> None:

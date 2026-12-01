@@ -1,6 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Sequence
+from typing import Any, Sequence
 
 import mlx.core as mx
 
@@ -20,6 +20,8 @@ class StateStorage(Storage):
 
     def __init__(self, *, states: Sequence[ShapeDtype]):
         super().__init__()
+        if not states:
+            raise ValueError("A state storage keeps at least one state.")
         self._shapes = tuple(tuple(state.shape) for state in states)
         self._states = [mx.zeros((0, *state.shape), state.dtype) for state in states]
 
@@ -37,16 +39,16 @@ class StateStorage(Storage):
         indices = mx.array(sequences, dtype=mx.int32)
         self._states = [state[indices] for state in self._states]
 
-    def read_sequence(self, sequence: int, *, length: int) -> tuple[mx.array, ...]:
-        del length
+    def read_sequence(
+        self, sequence: int, *, length: int, longest: int
+    ) -> tuple[mx.array, ...]:
+        del length, longest
         # Copies, not views: a view kept elsewhere holds every sequence's states.
         index = mx.array([sequence])
         return tuple(mx.take(state, index, axis=0) for state in self._states)
 
-    def write_sequence(
-        self, sequence: int, *, contents: tuple[mx.array, ...], length: int
-    ) -> None:
-        del length
+    def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
+        del length, longest
         if not isinstance(contents, tuple) or len(contents) != len(self._states):
             raise ValueError(
                 f"A state storage takes a tuple of its {len(self._states)} states."
@@ -54,6 +56,17 @@ class StateStorage(Storage):
         for index, (state, part) in enumerate(zip(self._states, contents, strict=True)):
             shape = (1, *self._shapes[index])
             check_array(part, name=f"state {index}", shape=shape, dtype=state.dtype)
+
+    def write_sequence(
+        self,
+        sequence: int,
+        *,
+        contents: tuple[mx.array, ...],
+        length: int,
+        longest: int,
+    ) -> None:
+        self.check_sequence(contents, length=length, longest=longest)
+        for state, part in zip(self._states, contents, strict=True):
             state[sequence : sequence + 1] = part
 
     def depends_on(self, *arrays: mx.array) -> None:
@@ -85,17 +98,17 @@ class StateCacheHandle(LayerCacheHandle):
     ):
         super().__init__()
         self._storage = storage
-        self._states = storage.states
         self._starts = starts
         self._offset = offset
 
     def __getitem__(self, index: int) -> mx.array:
-        return self._states[index]
+        return self._storage.states[index]
 
     def __setitem__(self, index: int, value: mx.array) -> None:
-        state = self._states[index]
+        states = self._storage.states
+        state = states[index]
         check_array(value, name="state", shape=state.shape, dtype=state.dtype)
-        self._states[index] = value
+        states[index] = value
 
     def depends_on(self, *arrays: mx.array) -> None:
         self._storage.depends_on(*arrays)

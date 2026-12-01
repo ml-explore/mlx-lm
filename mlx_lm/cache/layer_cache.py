@@ -54,15 +54,26 @@ class Storage(abc.ABC):
 
     @abc.abstractmethod
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
-        """Keep ``sequences``, in that order."""
+        """Keep ``sequences``, distinct, in that order."""
 
     @abc.abstractmethod
-    def read_sequence(self, sequence: int, *, length: int) -> Any:
-        """What the storage keeps of ``sequence``, which holds ``length`` tokens."""
+    def read_sequence(self, sequence: int, *, length: int, longest: int) -> Any:
+        """What the storage keeps of ``sequence``, which holds ``length`` tokens
+        and has held ``longest``."""
 
     @abc.abstractmethod
-    def write_sequence(self, sequence: int, *, contents: Any, length: int) -> None:
+    def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
+        """Raise unless ``write_sequence`` takes ``contents``."""
+
+    @abc.abstractmethod
+    def write_sequence(
+        self, sequence: int, *, contents: Any, length: int, longest: int
+    ) -> None:
         """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them."""
+
+    @abc.abstractmethod
+    def depends_on(self, *arrays: mx.array) -> None:
+        """Evaluating the storage evaluates ``arrays`` too."""
 
     def reserve(self, length: int) -> None:
         """Make room for sequences of ``length`` tokens, if the storage grows with

@@ -3,7 +3,7 @@
 import abc
 import dataclasses
 import math
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import mlx.core as mx
 
@@ -39,12 +39,15 @@ class StoredTokens:
     def prefix(self, length: int) -> "StoredTokens":
         """The rows of the first ``length`` positions, from a storage that keeps
         every position."""
-        if len(self.ranges) != 1 or self.ranges[0][0] != 0:
+        if self.ranges and (len(self.ranges) != 1 or self.ranges[0][0] != 0):
             raise ValueError(f"Rows of positions {self.ranges} aren't every position.")
-        if not 0 <= length <= self.ranges[0][1]:
+        stop = self.ranges[0][1] if self.ranges else 0
+        if not 0 <= length <= stop:
             raise ValueError(
                 f"Rows of positions {self.ranges} hold no prefix of {length} tokens."
             )
+        if length == 0:
+            return StoredTokens(ranges=(), rows=(), encoding=self.encoding)
 
         (rows,) = self.rows
         prefix_rows = {
@@ -108,8 +111,10 @@ class TokenStorage(Storage):
         # Until the first write or copy asks the policy.
         self._encoding: Encoding = IdentityEncoding()
 
-    def read_sequence(self, sequence: int, *, length: int) -> StoredTokens:
-        ranges = self._live_ranges(length)
+    def read_sequence(
+        self, sequence: int, *, length: int, longest: int
+    ) -> StoredTokens:
+        ranges = self._live_ranges(length, longest=longest)
         return StoredTokens(
             ranges=ranges,
             rows=tuple(
@@ -119,26 +124,13 @@ class TokenStorage(Storage):
             encoding=self._encoding,
         )
 
+    def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
+        self._checked_rows(contents, length=length, longest=longest)
+
     def write_sequence(
-        self, sequence: int, *, contents: StoredTokens, length: int
+        self, sequence: int, *, contents: StoredTokens, length: int, longest: int
     ) -> None:
-        if not isinstance(contents, StoredTokens):
-            raise ValueError(
-                f"A token storage takes StoredTokens, not {type(contents).__name__}."
-            )
-        if contents.ranges != self._live_ranges(length):
-            raise ValueError(
-                f"Rows of positions {contents.ranges} are not what a sequence of "
-                f"{length} tokens keeps here."
-            )
-        # Checked before the policy converts what's stored: a refusal changes
-        # nothing.
-        decoded = [
-            {name: contents.encoding.decode(stored) for name, stored in rows.items()}
-            for rows in contents.rows
-        ]
-        for (start, stop), rows in zip(contents.ranges, decoded, strict=True):
-            self._check_rows(rows, num_sequences=1, num_tokens=stop - start)
+        decoded = self._checked_rows(contents, length=length, longest=longest)
 
         self._apply_policy(length)
         rows = contents.rows
@@ -209,14 +201,12 @@ class TokenStorage(Storage):
         self, *, starts: tuple[int, ...], num_tokens: int, positions: mx.array
     ) -> mx.array:
         """The position of each row ``write`` returns, [sequences, rows];
-        negative where there is none."""
+        negative where there is none. Past a shorter sequence's end, rows carry
+        positions after its queries, which the mask hides."""
 
     @abc.abstractmethod
     def read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
-
-    @abc.abstractmethod
-    def depends_on(self, *arrays: mx.array) -> None: ...
 
     @property
     def max_rollback(self) -> int | None:
@@ -283,12 +273,37 @@ class TokenStorage(Storage):
         """``(low, end)`` when every sequence's rows are positions ``low`` to
         ``end - 1``, in order; otherwise None."""
 
-    def _live_ranges(self, length: int) -> tuple[tuple[int, int], ...]:
-        """The positions a sequence of ``length`` tokens may still need, in ranges
-        apart: all of them, or the sinks and what a rollback can bring back."""
+    def _checked_rows(
+        self, contents: Any, *, length: int, longest: int
+    ) -> tuple[dict[str, mx.array], ...]:
+        """The rows of ``contents``, decoded; raise unless a sequence of ``length``
+        tokens that held ``longest`` keeps them here."""
+        if not isinstance(contents, StoredTokens):
+            raise ValueError(
+                f"A token storage takes StoredTokens, not {type(contents).__name__}."
+            )
+        if contents.ranges != self._live_ranges(length, longest=longest):
+            raise ValueError(
+                f"Rows of positions {contents.ranges} are not what a sequence of "
+                f"{length} tokens that held {longest} keeps here."
+            )
+
+        decoded = []
+        for (start, stop), rows in zip(contents.ranges, contents.rows, strict=True):
+            range_rows = {
+                name: contents.encoding.decode(stored) for name, stored in rows.items()
+            }
+            self._check_rows(range_rows, num_sequences=1, num_tokens=stop - start)
+            decoded.append(range_rows)
+        return tuple(decoded)
+
+    def _live_ranges(self, length: int, *, longest: int) -> tuple[tuple[int, int], ...]:
+        """The positions a query can still attend in a sequence of ``length``
+        tokens that held ``longest``, in ranges apart: all of them, or the sinks
+        and what the queries after the deepest rollback see."""
         if self._window is None:
-            return ((0, length),)
-        recent = length - self._window - self._max_rollback
+            return ((0, length),) if length else ()
+        recent = longest - self._window - self._max_rollback + 1
         ranges = [(0, min(self._num_sinks, length))]
         ranges.append((max(self._num_sinks, recent, 0), length))
         return _joined_ranges([(start, stop) for start, stop in ranges if stop > start])
@@ -607,7 +622,7 @@ class PagedTokenStorage(TokenStorage):
         window: int | None,
         max_rollback: int = 0,
         max_kv_size: int | None = None,
-        num_sinks: int = 4,
+        num_sinks: int = 0,
         block_size: int,
         encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding()),
     ):
@@ -685,8 +700,11 @@ class PagedTokenStorage(TokenStorage):
         length: int,
     ) -> None:
         self._free.extend(self._tables[sequence].blocks)
-        # Without sinks the live positions are one range.
-        first = ranges[0][0] // self._block_size if ranges else 0
+        # Without sinks the live positions are one range; with none, the next
+        # write's block is the first.
+        first = (
+            ranges[0][0] // self._block_size if ranges else length // self._block_size
+        )
         last = math.ceil(length / self._block_size)
         table = BlockTable(self._allocate(last - first), first)
         self._tables[sequence] = table
@@ -842,6 +860,11 @@ class TransientTokenStorage(TokenStorage):
         window: int | None,
         encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding()),
     ):
+        if encoding_policy.encoding != IdentityEncoding():
+            raise ValueError(
+                "A transient storage keeps rows as given; it can't follow "
+                f"{encoding_policy}."
+            )
         super().__init__(
             rows=rows,
             window=window,
@@ -854,6 +877,16 @@ class TransientTokenStorage(TokenStorage):
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         del sequences
+
+    def read_sequence(
+        self, sequence: int, *, length: int, longest: int
+    ) -> StoredTokens:
+        del sequence, length, longest
+        raise ValueError("A transient storage keeps no rows to copy.")
+
+    def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
+        del contents, length, longest
+        raise ValueError("A transient storage holds one forward; it takes no copies.")
 
     def key_positions(
         self, *, starts: tuple[int, ...], num_tokens: int, positions: mx.array
