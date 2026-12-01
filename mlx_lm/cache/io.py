@@ -80,16 +80,18 @@ def load_sequence(cache: ModelCache, file_name: str) -> int:
         contents = []
         for index, storage in enumerate(layout["storages"]):
             if "states" in storage:
-                states = range(storage["states"])
+                states = range(_non_negative(storage["states"]))
                 contents.append(tuple(arrays[f"{index}.{state}"] for state in states))
             else:
                 contents.append(_rows(storage, arrays, index=index))
-        length = layout["length"]
-        longest = layout["longest"]
+        length = _non_negative(layout["length"])
+        longest = _non_negative(layout["longest"])
     except KeyError as error:
         raise ValueError(
             f"{file_name} has no {error}: it isn't a whole saved sequence."
         ) from error
+    except (AttributeError, TypeError) as error:
+        raise ValueError(f"{file_name} has a malformed layout: {error}") from error
 
     sequence = cache.add_sequence(contents, length=length, longest=longest)
     # Loading is lazy: read the file before it can change.
@@ -105,11 +107,21 @@ def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:
             "mlx-lm must be saved again with mlx_lm.cache_prompt."
         )
 
-    layout = json.loads(metadata[_LAYOUT_KEY])
-    if layout.get("version") != _VERSION:
+    try:
+        layout = json.loads(metadata[_LAYOUT_KEY])
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{file_name} has a malformed layout: {error}") from error
+    if not isinstance(layout, dict):
         raise ValueError(
-            f"{file_name} has version {layout.get('version')!r} of the format, "
-            f"not {_VERSION}."
+            f"{file_name} has a malformed layout: a {type(layout).__name__}, not a "
+            "mapping."
+        )
+
+    # Only an int: a float or a bool may equal it too.
+    version = layout.get("version")
+    if type(version) is not int or version != _VERSION:
+        raise ValueError(
+            f"{file_name} has version {version!r} of the format, not {_VERSION}."
         )
     return layout
 
@@ -149,12 +161,22 @@ def _rows(
         for name, count in leaves.items():
             prefix = f"{index}.{range_index}.{name}"
             range_rows[name] = tuple(
-                arrays[f"{prefix}.{leaf}"] for leaf in range(count)
+                arrays[f"{prefix}.{leaf}"] for leaf in range(_non_negative(count))
             )
         rows.append(range_rows)
 
     return StoredTokens(
-        ranges=tuple((start, stop) for start, stop in storage["ranges"]),
+        ranges=tuple(
+            (_non_negative(start), _non_negative(stop))
+            for start, stop in storage["ranges"]
+        ),
         rows=tuple(rows),
         encoding=_encoding(*storage["encoding"]),
     )
+
+
+def _non_negative(value: Any) -> int:
+    """``value``, if it's an int, not a bool, and not negative."""
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{value!r} in a saved layout isn't a non-negative int.")
+    return value

@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import functools
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -1105,6 +1106,20 @@ class TestCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_sequence(ModelCache(llama_layers(self.llama)), other_file)
 
+            # A layout that isn't a mapping, or holds fields of the wrong types.
+            arrays, metadata = mx.load(file_name, return_metadata=True)
+            layout = json.loads(metadata["mlx_lm.sequence"])
+            for malformed in (
+                [],
+                {**layout, "version": True},
+                {**layout, "storages": 1},
+                {**layout, "length": 6.0},
+            ):
+                header = {"mlx_lm.sequence": json.dumps(malformed)}
+                mx.save_safetensors(other_file, arrays, header)
+                with self.subTest(layout=malformed), self.assertRaises(ValueError):
+                    load_sequence(ModelCache(llama_layers(self.llama)), other_file)
+
     def test_deep_copy(self):
         cache = ModelCache(qwen3_next_layers(self.qwen3_next))
         cache.allocate_sequence()
@@ -1970,6 +1985,29 @@ class TestPrefixCache(unittest.TestCase):
         self.assertEqual(restored.longest, (12,))
         with self.assertRaises(ValueError):
             restored.rollback((1,))
+
+    def test_restores_follow_the_cache_rollback_limit(self):
+        def rolling_back(max_rollback: int) -> ModelCache:
+            token_storage = functools.partial(
+                DenseTokenStorage, max_rollback=max_rollback
+            )
+            layer = KVCache(
+                num_heads=1,
+                key_dim=4,
+                dtype=mx.float32,
+                window=16,
+                token_storage=token_storage,
+            )
+            return ModelCache([layer])
+
+        # The 6 kept tokens serve 5 only in a cache that rolls back 1.
+        store = PrefixCache()
+        cache = rolling_back(4)
+        cache.allocate_sequence()
+        write_zeros(cache, 6)
+        store.keep(range(6), cache=cache, sequence=0)
+        self.assertEqual(store.restore(range(5), cache=rolling_back(4)), (0, 5))
+        self.assertEqual(store.restore(range(5), cache=rolling_back(0)), (0, 0))
 
     def test_quantized_sequences(self):
         # As written until 6 tokens, then 8 bits: restored in 8 bits, exactly.

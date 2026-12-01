@@ -6,6 +6,7 @@ import mlx.core as mx
 
 from mlx_lm.layers.rope import YarnRoPE
 from mlx_lm.models import deepseek_v41
+from mlx_lm.models.deepseek_v41.cache import CompressedStorage
 
 
 class TestDeepseekV41(unittest.TestCase):
@@ -69,6 +70,14 @@ class TestDeepseekV41(unittest.TestCase):
         # Callers of the legacy caches read these.
         mx.eval([c.state for c in cache])
         self.assertGreater(sum(c.nbytes for c in cache), 0)
+
+    def test_cache_refusals(self):
+        with self.assertRaises(ValueError):
+            CompressedStorage(window_size=0)
+        storage = CompressedStorage(window_size=4)
+        storage.allocate_sequences(1)
+        with self.assertRaises(ValueError):
+            storage.depends_on(mx.zeros(1))
 
 
 if __name__ == "__main__":

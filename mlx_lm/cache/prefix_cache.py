@@ -43,15 +43,17 @@ class PrefixCache:
         self._trie = TokenTrie()
         self._order = EvictionOrder(eviction_order)
         self._nbytes = 0
-        # How far the kept copies roll back, agreed as they're kept.
-        self._max_rollback: int | None = 0
 
     def restore(self, tokens: Sequence[int], *, cache: ModelCache) -> tuple[int, int]:
         """Add a sequence holding the longest kept prefix of ``tokens`` to
-        ``cache``, a longer kept sequence's too if it rolls back that far; return
-        its index and length. Leave out a prompt's last token to forward it."""
+        ``cache``, a longer kept sequence's too if ``cache`` rolls back that far;
+        return its index and length. Leave out a prompt's last token to forward
+        it."""
+        if not self or not tokens:
+            return cache.allocate_sequence(), 0
+
         tokens = tuple(tokens)
-        limit = self._max_rollback
+        limit = _agreed_max_rollback(cache, group=self._group)
         match = self._trie.search(tokens, max_extension=limit)
         kept, length = match.prefix, len(match.prefix)
         if match.longer is not None:
@@ -106,7 +108,6 @@ class PrefixCache:
         nbytes = _agreed_size(contents, group=self._group)
         if self._max_bytes is not None and nbytes > self._max_bytes:
             return
-        self._max_rollback = _agreed_max_rollback(cache, group=self._group)
 
         # Kept again, it keeps the kind that goes later.
         replaced = self._trie.get(tokens)
@@ -125,9 +126,10 @@ class PrefixCache:
 
         # Rolling back freely, it serves its prefixes: those of kinds that go no
         # later make way before anything is evicted.
-        if self._max_rollback is None:
+        prefixes = self._trie.prefixes(tokens)
+        if prefixes and _agreed_max_rollback(cache, group=self._group) is None:
             rank = kinds.index(kind)
-            for prefix, prefix_entry in self._trie.prefixes(tokens):
+            for prefix, prefix_entry in prefixes:
                 if kinds.index(prefix_entry.kind) <= rank:
                     superseded.append((prefix, prefix_entry))
                     self._trie.pop(prefix)

@@ -201,11 +201,9 @@ class TextModel(PipelineMixin, nn.Module):
         # For the legacy callers: a handle per layer, kept across forwards.
         handles = []
         for _ in self.pipeline_layers:
-            storage = CompressedStorage()
+            storage = CompressedStorage(window_size=self.args.sliding_window)
             storage.allocate_sequences(1)
-            handles.append(
-                CompressedCacheHandle(storage, window_size=self.args.sliding_window)
-            )
+            handles.append(CompressedCacheHandle(storage))
         return handles
 
     def _receive(
