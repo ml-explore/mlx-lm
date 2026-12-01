@@ -4,7 +4,7 @@ import abc
 import dataclasses
 import functools
 import math
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 import mlx.core as mx
 
@@ -299,7 +299,11 @@ class DenseTokenStorage(TokenStorage):
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         # With none kept, the next sequences start as in a new storage.
         if not sequences:
-            self._rows = _map_rows(_emptied, self._rows)
+            self._encoding = IdentityEncoding()
+            self._rows = {
+                name: self._encoding.encode(mx.zeros_like(empty))
+                for name, empty in self._empty_rows.items()
+            }
             if self._ring is not None:
                 self._ring.reset()
             self._reserved = 0
@@ -363,11 +367,14 @@ class DenseTokenStorage(TokenStorage):
         return mx.broadcast_to(mx.arange(end), (len(starts), end))
 
     def depends_on(self, *arrays: mx.array) -> None:
-        self._rows = _tied(self._rows, arrays)
+        # The first stored array, as evaluating the rows evaluates it.
+        name, encoded = next(iter(self._rows.items()))
+        tied = (mx.depends(encoded[0], list(arrays)), *encoded[1:])
+        self._rows = {**self._rows, name: tied}
 
     @property
     def state(self) -> tuple[mx.array, ...]:
-        return _stored_arrays(self._rows)
+        return tuple(array for encoded in self._rows.values() for array in encoded)
 
     def _read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
@@ -455,9 +462,15 @@ class DenseTokenStorage(TokenStorage):
         if self._window is None:
             return ((0, length),) if length else ()
         recent = longest - self._window - self._max_rollback + 1
-        ranges = [(0, min(self._num_sinks, length))]
-        ranges.append((max(self._num_sinks, recent, 0), length))
-        return _joined_ranges([(start, stop) for start, stop in ranges if stop > start])
+        if recent <= self._num_sinks:
+            return ((0, length),) if length else ()
+
+        ranges = []
+        if self._num_sinks and length:
+            ranges.append((0, min(self._num_sinks, length)))
+        if recent < length:
+            ranges.append((recent, length))
+        return tuple(ranges)
 
     def _apply_policy(self, length: int) -> None:
         encoding = self._encoding_policy.next_encoding(self._encoding, length=length)
@@ -532,12 +545,16 @@ class DenseTokenStorage(TokenStorage):
             return
 
         slots = self._slot_of(positions)[:, None, :, None]
-
-        def scattered(stored: mx.array, new: mx.array) -> mx.array:
-            indices = mx.broadcast_to(slots, new.shape)
-            return mx.put_along_axis(stored, indices, new, axis=_TOKEN_AXIS)
-
-        self._rows = _map_row_pairs(scattered, self._rows, rows)
+        scattered = {}
+        for name, new_arrays in rows.items():
+            pairs = zip(self._rows[name], new_arrays, strict=True)
+            scattered[name] = tuple(
+                mx.put_along_axis(
+                    stored, mx.broadcast_to(slots, new.shape), new, axis=_TOKEN_AXIS
+                )
+                for stored, new in pairs
+            )
+        self._rows = scattered
 
     def _resize(self, num_slots: int) -> None:
         self._rows = _map_rows(
@@ -795,50 +812,6 @@ def _map_rows(
         name: tuple(function(array) for array in encoded)
         for name, encoded in rows.items()
     }
-
-
-def _map_row_pairs(
-    function: Callable[[mx.array, mx.array], mx.array],
-    rows: dict[str, Encoded],
-    other_rows: dict[str, Encoded],
-) -> dict[str, Encoded]:
-    """``function`` of each stored array of ``rows`` and the array in the same
-    place of ``other_rows``."""
-    mapped = {}
-    for name, encoded in rows.items():
-        pairs = zip(encoded, other_rows[name], strict=True)
-        mapped[name] = tuple(function(array, other) for array, other in pairs)
-    return mapped
-
-
-def _stored_arrays(rows: dict[str, Encoded]) -> tuple[mx.array, ...]:
-    return tuple(array for encoded in rows.values() for array in encoded)
-
-
-def _tied(rows: dict[str, Encoded], arrays: Sequence[mx.array]) -> dict[str, Encoded]:
-    """``rows`` with their first array depending on ``arrays``: evaluating the
-    rows evaluates them all."""
-    name, encoded = next(iter(rows.items()))
-    tied = (mx.depends(encoded[0], list(arrays)), *encoded[1:])
-    return {**rows, name: tied}
-
-
-def _joined_ranges(ranges: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
-    """``ranges`` with each run of adjacent ones made one."""
-    joined: list[tuple[int, int]] = []
-    for start, stop in ranges:
-        if joined and joined[-1][1] == start:
-            first, _ = joined.pop()
-            joined.append((first, stop))
-        else:
-            joined.append((start, stop))
-    return tuple(joined)
-
-
-def _emptied(stored: mx.array) -> mx.array:
-    """A new buffer like ``stored``, with no sequences and no slots."""
-    _, num_heads, _, width = stored.shape
-    return mx.zeros((0, num_heads, 0, width), stored.dtype)
 
 
 def _resized(stored: mx.array, *, num_slots: int) -> mx.array:

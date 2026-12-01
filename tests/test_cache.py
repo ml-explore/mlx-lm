@@ -1579,16 +1579,25 @@ class TestCache(unittest.TestCase):
         self.assertEqual(ring.state[0].shape, (1, 1, 8, 4))
 
     def test_freeing_all_sequences_frees_slots(self):
+        # Rows quantized past 6 tokens are as written again, too.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        token_storage = functools.partial(
+            DenseTokenStorage, encoding_policy=EncodingPolicy(q8, from_length=6)
+        )
         layer = KVCache(
-            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
         )
         cache = ModelCache([layer])
         cache.allocate_sequence()
-        write_zeros(cache, 1000)
+        rows = mx.zeros((1, 1, 1000, 32))
+        (handle,) = cache.allocate_tokens(num_tokens=1000)
+        handle.update_and_fetch(rows, rows)
+        self.assertEqual(layer.storage.encoding, q8)
         cache.free_sequences((0,))
 
         cache.allocate_sequences(num_sequences=2)
-        self.assertEqual(layer.state[0].shape, (2, 1, 0, 4))
+        self.assertEqual(layer.storage.encoding, IdentityEncoding())
+        self.assertEqual(layer.state[0].shape, (2, 1, 0, 32))
 
     def test_rings_grow_and_shrink(self):
         model = self.wide_llama  # windows of 600

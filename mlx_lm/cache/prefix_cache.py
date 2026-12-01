@@ -140,7 +140,7 @@ class PrefixCache:
         evicted = self._evict()
 
         # Evicted after all, it leaves the kept sequences as they were.
-        if self._trie.get(tokens) is not entry:
+        if any(evicted_entry is entry for _, evicted_entry in evicted):
             for removed_tokens, removed_entry in superseded + evicted:
                 if removed_entry is not entry:
                     self._trie.add(removed_tokens, removed_entry)
@@ -215,7 +215,7 @@ class EvictionOrder:
 
     def copy(self) -> "EvictionOrder":
         """The same order, sharing the token tuples, which never change."""
-        order = EvictionOrder(self.kinds)
+        order = EvictionOrder(())
         order._kept = {kind: kept.copy() for kind, kept in self._kept.items()}
         return order
 

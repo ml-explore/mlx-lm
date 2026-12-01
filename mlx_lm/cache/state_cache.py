@@ -22,13 +22,12 @@ class StateStorage(Storage):
         super().__init__()
         if not states:
             raise ValueError("A state storage keeps at least one state.")
-        self._shapes = tuple(tuple(state.shape) for state in states)
         self._states = [mx.zeros((0, *state.shape), state.dtype) for state in states]
 
     def allocate_sequences(self, num_sequences: int) -> None:
         states = []
-        for state, shape in zip(self._states, self._shapes, strict=True):
-            added = mx.zeros((num_sequences, *shape), state.dtype)
+        for state in self._states:
+            added = mx.zeros((num_sequences, *state.shape[1:]), state.dtype)
             if state.shape[0] == 0:
                 states.append(added)
             else:
@@ -54,7 +53,7 @@ class StateStorage(Storage):
                 f"A state storage takes a tuple of its {len(self._states)} states."
             )
         for index, (state, part) in enumerate(zip(self._states, contents, strict=True)):
-            shape = (1, *self._shapes[index])
+            shape = (1, *state.shape[1:])
             check_array(part, name=f"state {index}", shape=shape, dtype=state.dtype)
 
     def write_sequence(
