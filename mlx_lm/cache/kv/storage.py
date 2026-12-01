@@ -173,11 +173,10 @@ class TokenStorage(Storage):
         None for every row, "causal", or [sequences, 1, queries, rows]."""
         if num_tokens == 1 and self._returns_only_attended_rows(starts=starts):
             return None
-        key_range = self._aligned_key_range(starts=starts, num_tokens=num_tokens)
-        if key_range is not None:
-            low, end = key_range
+        end = self._aligned_key_end(starts=starts, num_tokens=num_tokens)
+        if end is not None:
             # Every key before a query is in its sinks or window.
-            if self._window is None or end - low <= self._window + self._num_sinks:
+            if self._window is None or end <= self._window + self._num_sinks:
                 if num_tokens == 1:
                     return None
                 if not return_array:
@@ -266,11 +265,11 @@ class TokenStorage(Storage):
         return False
 
     @abc.abstractmethod
-    def _aligned_key_range(
+    def _aligned_key_end(
         self, *, starts: tuple[int, ...], num_tokens: int
-    ) -> tuple[int, int] | None:
-        """``(low, end)`` when every sequence's rows are positions ``low`` to
-        ``end - 1``, in order; otherwise None."""
+    ) -> int | None:
+        """``end`` when every sequence's rows are positions 0 to ``end - 1``, in
+        order; otherwise None."""
 
     def _checked_rows(
         self, contents: Any, *, length: int, longest: int
@@ -451,7 +450,9 @@ class DenseTokenStorage(TokenStorage):
         if self._num_slots < needed:
             self._resize(target)
         for (start, _), range_rows in zip(ranges, rows, strict=True):
-            self._place(sequence, start=start, rows=range_rows)
+            self._place(
+                range_rows, sequences=slice(sequence, sequence + 1), start=start
+            )
 
     def _write(
         self,
@@ -467,7 +468,7 @@ class DenseTokenStorage(TokenStorage):
                 self._ring, starts=starts, num_tokens=num_tokens, positions=positions
             )
         self._fit_length(end)
-        self._store(rows, starts=starts, num_tokens=num_tokens, positions=positions)
+        self._store(rows, starts=starts, positions=positions)
 
         slots = self._slots_in_use(end)
         if slots == self._num_slots:
@@ -486,30 +487,28 @@ class DenseTokenStorage(TokenStorage):
             and min(starts) >= self._num_sinks + self._window - 1
         )
 
-    def _aligned_key_range(
+    def _aligned_key_end(
         self, *, starts: tuple[int, ...], num_tokens: int
-    ) -> tuple[int, int] | None:
+    ) -> int | None:
         if len(set(starts)) > 1:
             return None
 
         end = starts[0] + num_tokens
         if self._ring is not None and end > self._ring.capacity_for(num_tokens):
             return None
-        return 0, end
+        return end
 
-    def _place(self, sequence: int, *, start: int, rows: dict[str, Encoded]) -> None:
-        """Write ``rows`` as the positions of ``sequence`` from ``start``, into
-        slots it has."""
+    def _place(self, rows: dict[str, Encoded], *, sequences: slice, start: int) -> None:
+        """Write ``rows`` as the positions of ``sequences`` from ``start``, into
+        slots they have. In place: a new array would copy the whole buffer."""
         num_tokens = _num_tokens(rows)
-
-        def write(stored: mx.array, new: mx.array) -> mx.array:
-            # In place: a new array would copy the whole buffer.
-            for slot, first, stop in self._runs(start=start, num_tokens=num_tokens):
-                run = new[:, :, first:stop]
-                stored[sequence : sequence + 1, :, slot : slot + stop - first] = run
-            return stored
-
-        self._rows = _map_row_pairs(write, self._rows, rows)
+        runs = self._runs(start=start, num_tokens=num_tokens)
+        for name, new_arrays in rows.items():
+            for stored, new in zip(self._rows[name], new_arrays, strict=True):
+                for slot, first, stop in runs:
+                    # A slice costs a call per array: only a split write slices.
+                    run = new if stop - first == num_tokens else new[:, :, first:stop]
+                    stored[sequences, :, slot : slot + stop - first] = run
 
     def _fit_ring(
         self,
@@ -535,34 +534,24 @@ class DenseTokenStorage(TokenStorage):
 
     def _fit_length(self, length: int) -> None:
         """Grow the slots to hold ``length`` positions, or shrink them once less
-        than half is in use."""
+        than half is in use or the ring keeps fewer."""
         needed, target = self._slots_for(length)
         num_slots = self._num_slots
         if num_slots < needed:
             _, grown = self._slots_for(num_slots + num_slots // 8)
             self._resize(max(target, grown))
-        elif 2 * target < num_slots:
+        elif 2 * target < num_slots or (
+            self._ring is not None and num_slots > self._ring.capacity
+        ):
             self._resize(target)
 
     def _store(
-        self,
-        rows: dict[str, Encoded],
-        *,
-        starts: tuple[int, ...],
-        num_tokens: int,
-        positions: mx.array,
+        self, rows: dict[str, Encoded], *, starts: tuple[int, ...], positions: mx.array
     ) -> None:
-        """Write every sequence's rows into its slots: in one slice when they all
-        land in one run, otherwise in one scatter."""
-        runs = []
+        """Write every sequence's rows into its slots: in slices when they all
+        start at one position, otherwise in one scatter."""
         if len(set(starts)) == 1:
-            runs = self._runs(start=starts[0], num_tokens=num_tokens)
-        if len(runs) == 1:
-            ((slot, _, _),) = runs
-            # Slice assignment updates the stored arrays in place.
-            for name, new_arrays in rows.items():
-                for stored, new in zip(self._rows[name], new_arrays, strict=True):
-                    stored[:, :, slot : slot + num_tokens] = new
+            self._place(rows, sequences=slice(None), start=starts[0])
             return
 
         slots = self._slot_of(positions)[:, None, :, None]
@@ -698,11 +687,11 @@ class TransientTokenStorage(TokenStorage):
         self._check_from_start(starts)
         return rows
 
-    def _aligned_key_range(
+    def _aligned_key_end(
         self, *, starts: tuple[int, ...], num_tokens: int
-    ) -> tuple[int, int] | None:
+    ) -> int | None:
         self._check_from_start(starts)
-        return 0, num_tokens
+        return num_tokens
 
     def _check_from_start(self, starts: tuple[int, ...]) -> None:
         if any(starts):
@@ -742,12 +731,13 @@ class Ring:
         end = start + num_tokens
         sinks = self._num_sinks
         runs = []
-        if start < sinks:
-            runs.append((start, 0, min(end, sinks) - start))
-        position = max(start, sinks)
+        position = start
         while position < end:
-            slot = sinks + (position - sinks) % self._size
-            stop = min(end, position + sinks + self._size - slot)
+            # The sinks and the ring's first lap are one run of slots.
+            slot = position
+            if position >= sinks:
+                slot = sinks + (position - sinks) % self._size
+            stop = min(end, position + self.capacity - slot)
             runs.append((slot, position - start, stop - start))
             position = stop
         return runs
@@ -776,7 +766,8 @@ class Ring:
         size = self._size_for(num_tokens)
         if size == self._size:
             return None
-        if max(starts) == 0:
+        # Until either ring wraps, every position keeps its slot.
+        if max(starts) <= self._num_sinks + min(self._size, size):
             self._size = size
             return None
 
