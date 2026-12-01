@@ -29,14 +29,10 @@ from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
 from .cache import (
-    DenseTokenStorage,
-    EncodingPolicy,
-    IdentityEncoding,
     ModelCache,
     ModelCacheHandle,
-    QuantizedEncoding,
-    TokenStorageFactory,
     load_sequence,
+    make_token_storage,
     read_metadata,
 )
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
@@ -361,28 +357,6 @@ def _cache_state(
     if isinstance(prompt_cache, ModelCache):
         return prompt_cache.state
     return [c.state for c in prompt_cache]
-
-
-def make_token_storage(
-    *,
-    max_rollback: int = 0,
-    max_kv_size: int | None,
-    kv_bits: int | None,
-    kv_group_size: int,
-    quantized_kv_start: int,
-) -> TokenStorageFactory:
-    """Dense token storage for generate's options: a size cap, and keys and
-    values quantized once a sequence holds ``quantized_kv_start`` tokens."""
-    encoding_policy = EncodingPolicy(IdentityEncoding())
-    if kv_bits is not None:
-        quantized = QuantizedEncoding(bits=kv_bits, group_size=kv_group_size)
-        encoding_policy = EncodingPolicy(quantized, from_length=quantized_kv_start)
-    return functools.partial(
-        DenseTokenStorage,
-        max_rollback=max_rollback,
-        max_kv_size=max_kv_size,
-        encoding_policy=encoding_policy,
-    )
 
 
 def _rollback(prompt_cache: ModelCache | list[Any], num_tokens: int) -> None:

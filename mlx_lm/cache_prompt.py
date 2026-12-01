@@ -7,8 +7,8 @@ import time
 
 import mlx.core as mx
 
-from .cache import save_sequence
-from .generate import generate_step, make_token_storage
+from .cache import make_token_storage, save_sequence
+from .generate import generate_step
 from .utils import load
 
 DEFAULT_QUANTIZED_KV_START = 5000

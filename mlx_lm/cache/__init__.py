@@ -19,6 +19,7 @@ from mlx_lm.cache.kv import (
     TokenStorage,
     TokenStorageFactory,
     TransientTokenStorage,
+    make_token_storage,
 )
 from mlx_lm.cache.layer_cache import (
     LayerCache,
@@ -51,6 +52,7 @@ __all__ = [
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",
+    "make_token_storage",
     "TokenCacheHandle",
     "TokenCache",
     "KVCacheHandle",
