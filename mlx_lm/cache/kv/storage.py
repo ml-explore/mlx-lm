@@ -460,26 +460,19 @@ class DenseTokenStorage(TokenStorage):
         return _joined_ranges([(start, stop) for start, stop in ranges if stop > start])
 
     def _apply_policy(self, length: int) -> None:
-        # Rows in the policy's encoding stay in it.
-        if self._encoding == self._encoding_policy.encoding:
-            return
         encoding = self._encoding_policy.next_encoding(self._encoding, length=length)
-        self._convert(encoding)
+        if encoding == self._encoding:
+            return
 
-    def _convert(self, encoding: Encoding) -> None:
-        """Store the rows in ``encoding`` from now on, re-encoding those stored."""
-        if encoding != self._encoding:
-            old = self._encoding
-
-            def converted(stored: Encoded) -> Encoded:
-                decoded = old.decode(stored)
-                # On the GPU, MLX 0.32 crashes writing into what quantizing an
-                # empty array made by another op gives; fresh zeros are fine.
-                if decoded.size == 0:
-                    decoded = mx.zeros(decoded.shape, decoded.dtype)
-                return encoding.encode(decoded)
-
-            self._rows = {name: converted(rows) for name, rows in self._rows.items()}
+        converted = {}
+        for name, stored in self._rows.items():
+            decoded = self._encoding.decode(stored)
+            # On the GPU, MLX 0.32 crashes writing into what quantizing an
+            # empty array made by another op gives; fresh zeros are fine.
+            if decoded.size == 0:
+                decoded = mx.zeros(decoded.shape, decoded.dtype)
+            converted[name] = encoding.encode(decoded)
+        self._rows = converted
         self._encoding = encoding
 
     def _place(self, rows: dict[str, Encoded], *, sequences: slice, start: int) -> None:
