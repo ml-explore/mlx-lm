@@ -714,7 +714,11 @@ def _infer_tool_parser(tokenizer):
     vocab = tokenizer.get_vocab()
     if _is_xtml_vocab(vocab):
         return "kimi_k3"
-    elif "<|content_invoke_tool_json|>" in vocab and "<|end_message|>" in vocab:
+    elif {
+        "<|message_model|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+    } <= vocab.keys():
         return "inkling2"
     elif "<|tool_call_start|>" in vocab and "<|tool_call_end|>" in vocab:
         return "pythonic"

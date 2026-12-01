@@ -13,51 +13,42 @@ The header text (including ``<|message_model|>`` and the tool name prefix before
 """
 
 import json
-from typing import Any, Optional
+from typing import Any
 
 tool_call_start = "<|content_invoke_tool_json|>"
 tool_call_end = "<|end_message|>"
 
 RESPONSE_FORMAT = {
-    "initial_state": "header",
+    "initial_state": "normal",
     "transitions": {
+        "normal": [
+            ("<|message_model|>", "header"),
+            ("<|end_message|>", "normal"),
+            ("<|content_model_end_sampling|>", "normal"),
+        ],
         "header": [
             ("<|content_thinking|>", "reasoning"),
             ("<|content_text|>", "normal"),
+            ("<|content_tool_error|>", "normal"),
+            ("<|content_invoke_tool_text|>", "normal"),
             ("<|content_invoke_tool_json|>", "tool"),
+            ("<|end_message|>", "normal"),
         ],
-        "reasoning": [("<|end_message|>", "header")],
-        "normal": [
-            ("<|end_message|>", "header"),
-            ("<|content_model_end_sampling|>", "normal"),
-        ],
+        "reasoning": [("<|end_message|>", "normal")],
     },
 }
 
 
-def parse_tool_call(model_output: str, tools: Optional[Any] = None) -> dict[str, Any]:
-    raw = model_output.strip()
-    if not raw:
-        raise ValueError("Empty tool call.")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Invalid JSON in Inkling 2 tool call: {e}") from e
-
+def parse_tool_call(model_output: str, tools: Any = None) -> dict[str, Any]:
+    data = json.loads(model_output)
     if not isinstance(data, dict):
         raise ValueError("Inkling 2 tool call must be a JSON object.")
 
     name = data.get("name")
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not (name := name.strip()):
         raise ValueError("Inkling 2 tool call is missing a valid function name.")
 
-    if "args" in data:
-        arguments = data["args"]
-    elif "arguments" in data:
-        arguments = data["arguments"]
-    else:
-        arguments = {}
-
+    arguments = data["args"] if "args" in data else data.get("arguments", {})
     if not isinstance(arguments, dict):
         raise ValueError("Inkling 2 tool call arguments must be a JSON object.")
 

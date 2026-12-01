@@ -924,75 +924,85 @@ class TestToolParsing(unittest.TestCase):
         from mlx_lm.generate import TextStateMachine
         from mlx_lm.tokenizer_utils import _infer_tool_parser
 
-        # Nested args, lists, booleans, nulls
-        nested = (
-            '{"name":"search","args":{"query":"mlx","filters":{"tags":["a","b"],'
-            '"active":true,"limit":null}}}'
-        )
-        self.assertEqual(
-            inkling2.parse_tool_call(nested, None),
-            {
-                "name": "search",
-                "arguments": {
-                    "query": "mlx",
-                    "filters": {"tags": ["a", "b"], "active": True, "limit": None},
+        for payload, expected in (
+            (
+                '{"name":"search","args":{"query":"mlx","filters":'
+                '{"tags":["a","b"],"active":true,"limit":null}}}',
+                {
+                    "name": "search",
+                    "arguments": {
+                        "query": "mlx",
+                        "filters": {"tags": ["a", "b"], "active": True, "limit": None},
+                    },
                 },
-            },
-        )
+            ),
+            ('{"name":"ping","args":{}}', {"name": "ping", "arguments": {}}),
+            ('{"name":" ping "}', {"name": "ping", "arguments": {}}),
+            (
+                '{"name":"ping","arguments":{"x":1}}',
+                {"name": "ping", "arguments": {"x": 1}},
+            ),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(inkling2.parse_tool_call(payload, None), expected)
 
-        # Empty args / omitted args / arguments alias
-        self.assertEqual(
-            inkling2.parse_tool_call('{"name":"ping","args":{}}', None),
-            {"name": "ping", "arguments": {}},
-        )
-        self.assertEqual(
-            inkling2.parse_tool_call('{"name":"ping"}', None),
-            {"name": "ping", "arguments": {}},
-        )
-        self.assertEqual(
-            inkling2.parse_tool_call('{"name":"ping","arguments":{"x":1}}', None),
-            {"name": "ping", "arguments": {"x": 1}},
-        )
-
-        # Malformed / invalid payloads
         for bad in (
             "",
+            "   ",
             "not json",
             '["not", "an", "object"]',
             '{"args":{"x":1}}',
             '{"name":"","args":{}}',
+            '{"name":"   ","args":{}}',
             '{"name":"f","args":["list"]}',
+            '{"name":"f","args":null}',
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     inkling2.parse_tool_call(bad, None)
 
-        # Auto-inference from chat_template and vocab
-        tok_tpl = SimpleNamespace(
-            chat_template="<|message_model|>fn<|content_invoke_tool_json|>{}<|end_message|>",
-            get_vocab=lambda: {},
-        )
-        self.assertEqual(_infer_tool_parser(tok_tpl), "inkling2")
+        def infer(tpl=None, *tokens):
+            tok = SimpleNamespace(
+                chat_template=tpl, get_vocab=lambda: dict.fromkeys(tokens, 0)
+            )
+            return _infer_tool_parser(tok)
 
-        tok_vocab = SimpleNamespace(
-            chat_template=None,
-            get_vocab=lambda: {
-                "<|content_invoke_tool_json|>": 200015,
-                "<|end_message|>": 200010,
-            },
+        self.assertEqual(
+            infer("<|message_model|>fn<|content_invoke_tool_json|>{}<|end_message|>"),
+            "inkling2",
         )
-        self.assertEqual(_infer_tool_parser(tok_vocab), "inkling2")
+        self.assertEqual(
+            infer(
+                None,
+                "<|message_model|>",
+                "<|content_invoke_tool_json|>",
+                "<|end_message|>",
+            ),
+            "inkling2",
+        )
+        self.assertIsNone(
+            infer(None, "<|content_invoke_tool_json|>", "<|end_message|>")
+        )
 
-        # Streaming TextStateMachine with RESPONSE_FORMAT across chunk sizes
-        tok_sm = SimpleNamespace(
-            has_thinking=False,
-            has_tool_calling=True,
-            tool_call_start=inkling2.tool_call_start,
-            tool_call_end=inkling2.tool_call_end,
-            structural_markers=(),
-            response_transitions=inkling2.RESPONSE_FORMAT["transitions"],
+        sm = TextStateMachine.from_tokenizer(
+            SimpleNamespace(
+                has_thinking=False,
+                has_tool_calling=True,
+                tool_call_start=inkling2.tool_call_start,
+                tool_call_end=inkling2.tool_call_end,
+                structural_markers=(),
+                response_transitions=inkling2.RESPONSE_FORMAT["transitions"],
+            )
         )
-        sm = TextStateMachine.from_tokenizer(tok_sm)
+
+        def run(text, step=None):
+            reader = sm.reader(state=inkling2.RESPONSE_FORMAT["initial_state"])
+            delta = TextStateMachine.Delta()
+            step = step or len(text)
+            for i in range(0, len(text), step):
+                delta += reader.feed(text[i : i + step])
+            return delta + reader.finish()
+
         stream = (
             "<|message_model|><|content_thinking|>Let me check weather and time.<|end_message|>"
             '<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Tokyo"}}<|end_message|>'
@@ -1002,11 +1012,7 @@ class TestToolParsing(unittest.TestCase):
         )
         for step in (1, 3, 7, len(stream)):
             with self.subTest(step=step):
-                reader = sm.reader(state=inkling2.RESPONSE_FORMAT["initial_state"])
-                delta = TextStateMachine.Delta()
-                for i in range(0, len(stream), step):
-                    delta += reader.feed(stream[i : i + step])
-                delta += reader.finish()
+                delta = run(stream, step)
                 self.assertEqual(delta.reasoning, "Let me check weather and time.")
                 self.assertEqual(delta.content, "Calling both tools.")
                 self.assertEqual(
@@ -1015,6 +1021,26 @@ class TestToolParsing(unittest.TestCase):
                         {"name": "get_weather", "arguments": {"city": "Tokyo"}},
                         {"name": "get_time", "arguments": {"tz": "UTC"}},
                     ],
+                )
+
+        self.assertEqual(
+            run("Plain answer."), TextStateMachine.Delta(content="Plain answer.")
+        )
+        self.assertEqual(
+            run("<|message_model|><|end_message|>after"),
+            TextStateMachine.Delta(content="after"),
+        )
+
+        extra = (
+            "<|message_model|><|content_tool_error|>tool failed<|end_message|>"
+            "<|message_model|><|content_invoke_tool_text|>raw call<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+        for step in (1, 5, len(extra)):
+            with self.subTest(extra_step=step):
+                self.assertEqual(
+                    run(extra, step),
+                    TextStateMachine.Delta(content="tool failedraw call"),
                 )
 
 
