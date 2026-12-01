@@ -5,12 +5,10 @@ import dataclasses
 from typing import Any
 
 import mlx.core as mx
-from mlx.utils import tree_flatten
 
 __all__ = [
     "Mask",
     "ShapeDtype",
-    "leaves",
     "check_array",
     "LayerCacheHandle",
     "Storage",
@@ -29,14 +27,10 @@ class ShapeDtype:
     dtype: mx.Dtype = dataclasses.field(kw_only=True)
 
 
-def leaves(tree: Any) -> tuple[mx.array, ...]:
-    return tuple(leaf for _, leaf in tree_flatten(tree))
-
-
 def check_array(
     array: mx.array, *, name: str, shape: tuple[int, ...], dtype: mx.Dtype
 ) -> None:
-    if (tuple(array.shape), array.dtype) != (shape, dtype):
+    if (array.shape, array.dtype) != (shape, dtype):
         raise ValueError(
             f"Expected {name} of shape {shape} and {dtype}, "
             f"not {tuple(array.shape)} and {array.dtype}."
@@ -66,16 +60,14 @@ class Storage(abc.ABC):
     def read_sequence(self, sequence: int, *, length: int) -> Any:
         """What the storage keeps of ``sequence``, which holds ``length`` tokens."""
 
-    def read_positions(self, sequence: int, *, start: int, stop: int) -> Any | None:
-        """Positions ``start`` to ``stop - 1`` of ``sequence``, if the storage keeps
-        every position; None if it keeps only some of them, or a state."""
-        del sequence, start, stop
-        return None
-
     @abc.abstractmethod
     def write_sequence(self, sequence: int, *, contents: Any, length: int) -> None:
-        """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them, or
-        as pieces from ``read_positions`` that cover them."""
+        """Make ``sequence`` hold ``contents``, as ``read_sequence`` gave them."""
+
+    def reserve(self, length: int) -> None:
+        """Make room for sequences of ``length`` tokens, if the storage grows with
+        them, so that the writes up to there don't."""
+        del length
 
     @property
     @abc.abstractmethod
@@ -92,21 +84,30 @@ class Storage(abc.ABC):
 
 
 class LayerCache(abc.ABC):
-    """A layer's cache: its storages, and a handle per forward."""
+    """A layer's cache: its storage, and a handle per forward."""
+
+    @abc.abstractmethod
+    def handle(
+        self,
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
+    ) -> LayerCacheHandle:
+        """The handle for a forward that adds ``num_tokens`` tokens to sequences
+        of ``starts`` tokens. ``offset`` is ``starts`` as an array and
+        ``positions`` the new tokens' positions, [sequences, tokens]: made once
+        for all the forward's handles."""
 
     @property
     @abc.abstractmethod
-    def storages(self) -> tuple[Storage, ...]: ...
-
-    @abc.abstractmethod
-    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> LayerCacheHandle:
-        """The handle for a forward that adds ``num_tokens`` tokens to sequences
-        of ``starts`` tokens."""
+    def storage(self) -> Storage: ...
 
     @property
     def state(self) -> tuple[mx.array, ...]:
-        return tuple(array for storage in self.storages for array in storage.state)
+        return self.storage.state
 
     @property
     def nbytes(self) -> int:
-        return sum(storage.nbytes for storage in self.storages)
+        return self.storage.nbytes

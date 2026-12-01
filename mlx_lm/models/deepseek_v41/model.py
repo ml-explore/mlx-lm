@@ -10,21 +10,16 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v41 import checkpoint
+from mlx_lm.models.deepseek_v41.cache import CompressedCacheHandle, CompressedStorage
 from mlx_lm.models.deepseek_v41.config import ModelArgs
-from mlx_lm.models.deepseek_v41.layers import (
-    CompressedCache,
-    DecoderLayer,
-    append,
-    collapse,
-)
+from mlx_lm.models.deepseek_v41.layers import DecoderLayer, collapse
 
 __all__ = [
     "Model",
     "TextModel",
 ]
 
-# The shared state that grows each step, kept in the CompressedCache field of that
-# name.
+# The shared state that grows each step; a stage sends only its new entries.
 _CACHE_FIELDS = ("compress_kv", "index_k")
 
 # A view at a byte offset that is not a multiple of its item size reads the
@@ -157,7 +152,7 @@ class TextModel(PipelineMixin, nn.Module):
         self.args = args
 
     def __call__(
-        self, inputs: mx.array, *, cache: Optional[list[CompressedCache]] = None
+        self, inputs: mx.array, *, cache: Optional[list[CompressedCacheHandle]] = None
     ) -> mx.array:
         h = self.embed_tokens(inputs)
         batch, length, _ = h.shape
@@ -202,17 +197,22 @@ class TextModel(PipelineMixin, nn.Module):
             out = mx.distributed.all_gather(out)[:batch]
         return self.norm(out)
 
-    def make_cache(self) -> list[CompressedCache]:
-        return [
-            CompressedCache(window_size=self.args.sliding_window)
-            for _ in self.pipeline_layers
-        ]
+    def make_cache(self) -> list[CompressedCacheHandle]:
+        # For the legacy callers: a handle per layer, kept across forwards.
+        handles = []
+        for _ in self.pipeline_layers:
+            storage = CompressedStorage()
+            storage.allocate_sequences(1)
+            handles.append(
+                CompressedCacheHandle(storage, window_size=self.args.sliding_window)
+            )
+        return handles
 
     def _receive(
         self,
         like: mx.array,
         start_pos: int,
-        cache: CompressedCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> tuple[mx.array, mx.array]:
         """Receive the streams and pre_mix, and put the shared state in `shared`."""
@@ -226,12 +226,16 @@ class TextModel(PipelineMixin, nn.Module):
         streams = parts.pop("streams")
         pre_mix = parts.pop("pre_mix")
         for key, part in parts.items():
-            if key in _CACHE_FIELDS:
-                # The first layer never writes this field, so it keeps the
-                # entries of the source in the stage before.
+            # The first layer never adds compressed KV or index keys, so it
+            # keeps those of the source in the stage before.
+            if key == "compress_kv":
                 if part.shape[1]:
-                    setattr(cache, key, append(getattr(cache, key), part))
-                shared[key] = getattr(cache, key)
+                    cache.add_compress_kv(part)
+                shared[key] = cache.compress_kv
+            elif key == "index_k":
+                if part.shape[1]:
+                    cache.add_index_k(part)
+                shared[key] = cache.index_k
             elif key == "candidates":
                 keys = _index_keys(self.args, self._shared_in[key], start_pos + length)
                 mask = mx.repeat(part, self.args.candidate_block_size, axis=-1)
@@ -289,7 +293,7 @@ class Model(BaseModel):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, *, cache: Optional[list[CompressedCache]] = None
+        self, inputs: mx.array, *, cache: Optional[list[CompressedCacheHandle]] = None
     ) -> mx.array:
         return self.lm_head(self.model(inputs, cache=cache))
 
@@ -342,5 +346,5 @@ class Model(BaseModel):
     def layers(self) -> list[DecoderLayer]:
         return self.model.pipeline_layers
 
-    def make_cache(self) -> list[CompressedCache]:
+    def make_cache(self) -> list[CompressedCacheHandle]:
         return self.model.make_cache()

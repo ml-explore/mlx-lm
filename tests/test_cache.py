@@ -32,7 +32,6 @@ from mlx_lm.cache import (
     ShapeDtype,
     StateCache,
     StateCacheHandle,
-    StoredTokens,
     TokenStorageFactory,
     TransientTokenStorage,
     load_sequence,
@@ -285,16 +284,21 @@ class Sequences:
             )
 
     def add(self, prompt):
-        prefill = ModelCache(self.make_prefill_layers())
-        prefill.allocate_sequence()
-        for i in range(0, len(prompt), self.chunk):
-            chunk = prompt[i : i + self.chunk]
-            self.model(
-                mx.array(chunk)[None],
-                cache=prefill.allocate_tokens(num_tokens=len(chunk)),
-            )
         self.history.append(list(prompt))
-        return self.cache.copy_sequence_from(prefill, sequence=0)
+        return self.cache.copy_sequence_from(self.prefilled(prompt), sequence=0)
+
+    def replace(self, sequence, prompt):
+        self.history[sequence] = list(prompt)
+        prefill = self.prefilled(prompt)
+        self.cache.replace_sequences((sequence,), source=prefill, sequences=(0,))
+
+    def copy_within(self, targets, *, sources):
+        """Replace each of ``targets`` with a copy of the sequence in the same
+        place of ``sources``, in the same cache."""
+        self.cache.replace_sequences(targets, source=self.cache, sequences=sources)
+        copies = [list(self.history[source]) for source in sources]
+        for target, history in zip(targets, copies, strict=True):
+            self.history[target] = history
 
     def decode(self, new):
         logits = self.model(
@@ -314,6 +318,18 @@ class Sequences:
         order = self.cache.free_sequences(sequences)
         self.history = [self.history[old] for old in order]
 
+    def prefilled(self, prompt):
+        """A cache of one sequence holding ``prompt``, prefilled in chunks."""
+        prefill = ModelCache(self.make_prefill_layers())
+        prefill.allocate_sequence()
+        for i in range(0, len(prompt), self.chunk):
+            chunk = prompt[i : i + self.chunk]
+            self.model(
+                mx.array(chunk)[None],
+                cache=prefill.allocate_tokens(num_tokens=len(chunk)),
+            )
+        return prefill
+
 
 def tokens(*shape):
     return mx.random.randint(0, 64, shape).tolist()
@@ -323,7 +339,7 @@ def check_blocks(test, layers, lengths):
     """Every block of a paged storage is free or in exactly one table, each
     table holds exactly the blocks its sequence needs, and a window's no more
     than it can reach."""
-    storages = [storage for layer in layers for storage in layer.storages]
+    storages = [layer.storage for layer in layers]
     for storage in storages:
         if not isinstance(storage, PagedTokenStorage):
             continue
@@ -342,9 +358,10 @@ def check_blocks(test, layers, lengths):
 
 
 def write_zeros(cache, num_tokens):
-    """A forward over a cache with one KVCache of 1 head and 4 dims."""
+    """A forward over a cache of KVCaches of 1 head and 4 dims."""
     zeros = mx.zeros((cache.num_sequences, 1, num_tokens, 4))
-    cache.allocate_tokens(num_tokens=num_tokens)[0].update_and_fetch(zeros, zeros)
+    for handle in cache.allocate_tokens(num_tokens=num_tokens):
+        handle.update_and_fetch(zeros, zeros)
 
 
 class CountCache(StateCache):
@@ -353,8 +370,10 @@ class CountCache(StateCache):
     def __init__(self):
         super().__init__([ShapeDtype((), dtype=mx.int32)])
 
-    def handle(self, *, starts, num_tokens):
-        handle = super().handle(starts=starts, num_tokens=num_tokens)
+    def handle(self, *, starts, num_tokens, offset, positions):
+        handle = super().handle(
+            starts=starts, num_tokens=num_tokens, offset=offset, positions=positions
+        )
         handle[0] = handle[0] + num_tokens
         return handle
 
@@ -557,12 +576,14 @@ class TestCache(unittest.TestCase):
         cache.allocate_sequence()
         self.llama(mx.array(tokens(1, 10)), cache=cache.allocate_tokens(num_tokens=10))
 
-        # The sliding layers stop at window + max_rollback slots; the others
-        # grow in chunks of 256.
+        # Full attention grows in chunks of 256; a window holds the window and
+        # the forward's rows, until decode shrinks it to window + max_rollback.
         shapes = [c.state[0].shape for c in layers]
         self.assertEqual(
-            shapes, [(1, 2, 256, 16), (1, 2, 6, 16), (1, 2, 6, 16), (1, 2, 256, 16)]
+            shapes, [(1, 2, 256, 16), (1, 2, 13, 16), (1, 2, 13, 16), (1, 2, 256, 16)]
         )
+        self.llama(mx.array(tokens(1, 1)), cache=cache.allocate_tokens(num_tokens=1))
+        self.assertEqual(layers[1].state[0].shape, (1, 2, 6, 16))
         self.assertEqual(layers[1].state[0].dtype, mx.float32)
 
     def test_state_arrays(self):
@@ -792,6 +813,59 @@ class TestCache(unittest.TestCase):
             sequences.remove([0, 3])
             sequences.decode(tokens(2, 1))
 
+    def test_replace_sequences(self):
+        for model, make_layers in self.models():
+            sequences = Sequences(self, model, make_layers)
+            for n in (5, 3, 7):
+                sequences.add(tokens(n))
+            sequences.decode(tokens(3, 1))
+            sequences.replace(1, tokens(9))
+            sequences.decode(tokens(3, 1))
+            sequences.replace(0, tokens(2))  # shorter than what it replaces
+            sequences.decode(tokens(3, 1))
+
+    def test_replace_within_a_cache(self):
+        # Each target gets its source as it was before the call.
+        for block_size in (None, BLOCK_SIZE):
+            for model, make_layers in self.models(block_size=block_size):
+                sequences = Sequences(self, model, make_layers)
+                for n in (5, 3, 7):
+                    sequences.add(tokens(n))
+                sequences.decode(tokens(3, 1))
+                sequences.copy_within((1, 2), sources=(0, 1))
+                sequences.decode(tokens(3, 1))
+
+    def test_replace_refusals(self):
+        def one_layer() -> ModelCache:
+            layer = KVCache(
+                num_heads=1,
+                key_dim=4,
+                dtype=mx.float32,
+                token_storage=DenseTokenStorage,
+            )
+            cache = ModelCache([layer])
+            cache.allocate_sequences(num_sequences=2)
+            return cache
+
+        cache, source = one_layer(), one_layer()
+        refused = {
+            "repeated targets": ((0, 0), (0, 1)),
+            "no such target": ((2,), (0,)),
+            "no such source sequence": ((0,), (2,)),
+            "unequal counts": ((0, 1), (0,)),
+        }
+        for reason, (targets, sequences) in refused.items():
+            with self.subTest(reason), self.assertRaises(ValueError):
+                cache.replace_sequences(targets, source=source, sequences=sequences)
+        self.assertEqual(cache.num_sequences, 2)  # the refused ones changed nothing
+
+        # A copy that fails frees its target.
+        states = ModelCache([StateCache((ShapeDtype((4,), dtype=mx.float32),))])
+        states.allocate_sequence()
+        with self.assertRaises(ValueError):
+            cache.replace_sequences((1,), source=states, sequences=(0,))
+        self.assertEqual(cache.num_sequences, 1)
+
     def test_shared_layers(self):
         sequences = Sequences(self, self.gemma3n, gemma3n_layers)
         for n in (5, 3):
@@ -885,7 +959,7 @@ class TestCache(unittest.TestCase):
                 pass
 
         with self.assertRaises(TypeError):
-            Incomplete()  # storages and handle are missing
+            Incomplete()  # storage and handle are missing
 
     def test_refusals(self):
         cache = self.llama.create_cache()
@@ -1284,7 +1358,7 @@ class TestCache(unittest.TestCase):
             layer = KVCache(
                 num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
             )
-            (storage,) = layer.storages
+            storage = layer.storage
             cache = ModelCache([layer])
             cache.allocate_sequence()
             encodings = []
@@ -1304,7 +1378,7 @@ class TestCache(unittest.TestCase):
             num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
         )
         ModelCache([layer]).copy_sequence_from(cache, sequence=0)
-        self.assertEqual(layer.storages[0].encoding, q8)
+        self.assertEqual(layer.storage.encoding, q8)
 
         # It stays encoded when a rollback takes the sequence below the length.
         layer = KVCache(
@@ -1318,7 +1392,7 @@ class TestCache(unittest.TestCase):
         cache.rollback((2,))
         (handle,) = cache.allocate_tokens(num_tokens=1)
         handle.update_and_fetch(x[:, :, :1], x[:, :, :1])
-        self.assertEqual(layer.storages[0].encoding, q8)
+        self.assertEqual(layer.storage.encoding, q8)
 
     def test_key_cache(self):
         # Keys only, next to the attention's keys and values: as written, then 8
@@ -1351,7 +1425,7 @@ class TestCache(unittest.TestCase):
             stored = index_handle.update_and_fetch(keys)
             all_keys = mx.concatenate(written, axis=2)
 
-            self.assertEqual(index.storages[0].encoding, encoding)
+            self.assertEqual(index.storage.encoding, encoding)
             self.assertEqual(len(index.state), len(attention.state) // 2)
             self.assertIs(index_handle.keys, stored)
             self.assertEqual(index_handle.num_keys, all_keys.shape[2])
@@ -1405,7 +1479,7 @@ class TestCache(unittest.TestCase):
         transient.allocate_sequences(1)
         rows = {"keys": mx.zeros((1, 1, 1, 32))}
         with self.assertRaises(ValueError):
-            transient.write(rows, starts=(0,), num_tokens=1)
+            transient.write(rows, starts=(0,), num_tokens=1, positions=mx.zeros((1, 1)))
 
     def test_raw_cache_refuses_encodings(self):
         # A layer that reads its keys and values itself gets them as written.
@@ -1467,7 +1541,7 @@ class TestCache(unittest.TestCase):
             window=3,
             token_storage=token_storage,
         )
-        (storage,) = layer.storages
+        storage = layer.storage
         self.assertEqual((storage.window, storage.num_sinks), (3, 0))
 
     def test_storage_grows_and_shrinks(self):
@@ -1490,6 +1564,43 @@ class TestCache(unittest.TestCase):
         cache.rollback([999])
         write_zeros(cache, 1)
         self.assertEqual(layer.state[0].shape, (1, 1, 256, 4))
+
+    def test_storage_grows_by_an_eighth(self):
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        write_zeros(cache, 4096)
+        self.assertEqual(layer.state[0].shape, (1, 1, 4096, 4))
+
+        # Past 4096 slots, an eighth more: 4608.
+        write_zeros(cache, 1)
+        self.assertEqual(layer.state[0].shape, (1, 1, 4608, 4))
+
+    def test_reserve(self):
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        ring = KVCache(
+            num_heads=1,
+            key_dim=4,
+            dtype=mx.float32,
+            window=8,
+            token_storage=DenseTokenStorage,
+        )
+        cache = ModelCache([layer, ring])
+        cache.allocate_sequence()
+        cache.reserve(1000)
+
+        # The first write takes the reserved slots, chunked; the later ones fit.
+        write_zeros(cache, 1)
+        self.assertEqual(layer.state[0].shape, (1, 1, 1024, 4))
+        write_zeros(cache, 998)
+        write_zeros(cache, 1)
+        self.assertEqual(layer.state[0].shape, (1, 1, 1024, 4))
+        # A window holds its ring at decode, whatever the reservation.
+        self.assertEqual(ring.state[0].shape, (1, 1, 8, 4))
 
     def test_rings_grow_and_shrink(self):
         model = self.wide_llama  # windows of 600
@@ -1850,16 +1961,38 @@ class TestPrefixCache(unittest.TestCase):
         next_logits(model, cache, prompt)
         return cache
 
+    def kept_zeros(
+        self, store: PrefixCache, tokens: Sequence[int], *, kind: str = "assistant"
+    ) -> None:
+        """Keep a sequence of ``tokens`` of a one-layer cache, its rows zeros."""
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        write_zeros(cache, len(tokens))
+        store.keep(tokens, cache=cache, sequence=0, kind=kind)
+
+    def restored_lengths(
+        self, store: PrefixCache, prompts: Sequence[Sequence[int]]
+    ) -> list[int]:
+        """How much of each prompt a one-layer cache restores."""
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        cache = ModelCache([layer])
+        return [store.restore(prompt, cache=cache)[1] for prompt in prompts]
+
     def test_restore_matches_a_cold_prefill(self):
         prompt = list(range(3, 14))
         for name, model in self.models():
             for storage_name, token_storage in self.storages():
                 with self.subTest(model=name, storage=storage_name):
-                    store = PrefixCache(max_bytes=1 << 30, block_size=4)
+                    store = PrefixCache()
                     cold = self.prefilled(
                         model, prompt[:8], token_storage=token_storage
                     )
-                    store.keep_snapshot(prompt[:8], cache=cold, sequence=0)
+                    store.keep(prompt[:8], cache=cold, sequence=0)
                     expected = next_logits(model, cold, prompt[8:])
 
                     restored = ModelCache(
@@ -1869,112 +2002,84 @@ class TestPrefixCache(unittest.TestCase):
                     )
                     self.assertEqual(store.restore(prompt[:-1], cache=restored), (0, 8))
                     logits = next_logits(model, restored, prompt[8:])
-                    self.assertTrue(mx.array_equal(logits, expected))
+                    # Not exact: a restored ring may be laid out apart.
+                    self.assertTrue(mx.allclose(logits, expected, atol=1e-4))
 
-    def test_blocks_resume_full_attention_only(self):
+    def test_longer_sequences_serve_their_prefixes(self):
+        # Only where the cache rolls a sequence back that far: not past a
+        # window's rollback room, nor any way with states.
         prompt = list(range(3, 14))
-        for (name, model), expected in zip(self.models(), (8, 0, 0), strict=True):
+        for (name, model), expected in zip(self.models(), (5, 0, 0), strict=True):
             with self.subTest(model=name):
-                store = PrefixCache(max_bytes=1 << 30, block_size=4)
-                store.keep_blocks(
-                    prompt, cache=self.prefilled(model, prompt), sequence=0
-                )
+                store = PrefixCache()
+                store.keep(prompt, cache=self.prefilled(model, prompt), sequence=0)
                 restored = ModelCache(own_layers(model))
+                self.assertEqual(store.restore(prompt, cache=restored), (0, 11))
                 self.assertEqual(
-                    store.restore(prompt[:-1], cache=restored), (0, expected)
+                    store.restore(prompt[:5], cache=restored), (1, expected)
                 )
 
-    def test_snapshots_resume_inside_a_block(self):
+        # The rolled-back sequence goes on as the cold one rolled back does.
+        model = self.full_llama
+        store = PrefixCache()
+        cold = self.prefilled(model, prompt)
+        store.keep(prompt, cache=cold, sequence=0)
+        cold.rollback((6,))
+        expected = next_logits(model, cold, prompt[5:8])
+        restored = ModelCache(own_layers(model))
+        store.restore(prompt[:5], cache=restored)
+        logits = next_logits(model, restored, prompt[5:8])
+        self.assertTrue(mx.array_equal(logits, expected))
+
+    def test_keeps_drop_the_prefixes_they_serve(self):
         prompt = list(range(3, 14))
-        # Before the snapshot, full attention also resumes at the block's end.
-        for (name, model), before in zip(self.models(), (4, 0, 0), strict=True):
+        for (name, model), expected in zip(self.models(), (1, 2, 2), strict=True):
             with self.subTest(model=name):
-                store = PrefixCache(max_bytes=1 << 30, block_size=4)
+                store = PrefixCache()
                 cache = self.prefilled(model, prompt[:6])
-                store.keep_snapshot(prompt[:6], cache=cache, sequence=0)
-                restored = ModelCache(own_layers(model))
-                self.assertEqual(store.restore(prompt[:5], cache=restored), (0, before))
-                self.assertEqual(store.restore(prompt, cache=restored), (1, 6))
+                store.keep(prompt[:6], cache=cache, sequence=0)
+                next_logits(model, cache, prompt[6:])
+                store.keep(prompt, cache=cache, sequence=0)
+                self.assertEqual(len(store), expected)
 
-    def test_prompts_share_blocks(self):
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
-        shared = list(range(3, 11))
-        sizes = []
-        for tail in ([20, 21, 22, 23], [30, 31, 32, 33]):
-            prompt = shared + tail
-            cache = self.prefilled(self.full_llama, prompt)
-            store.keep_blocks(prompt, cache=cache, sequence=0)
-            sizes.append(store.nbytes)
-        # The second prompt adds only its last block.
-        self.assertEqual(sizes[1] - sizes[0], sizes[0] // 3)
+    def test_eviction_order(self):
+        store = PrefixCache(max_sequences=2)
+        for tokens in ([1, 2], [2, 3], [3, 4]):
+            self.kept_zeros(store, tokens)
+        lengths = self.restored_lengths(store, [[1, 2], [2, 3], [3, 4]])
+        self.assertEqual(lengths, [0, 2, 2])
 
-    def test_eviction_keeps_chains(self):
-        first, second = list(range(3, 11)), list(range(13, 21))
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
-        store.keep_blocks(
-            first, cache=self.prefilled(self.full_llama, first), sequence=0
-        )
-        block_bytes = store.nbytes // 2
+        # The oldest go first, from the earliest kind that holds at least as
+        # many as the next: assistant sequences before user ones.
+        self.kept_zeros(store, [4, 5], kind="user")
+        lengths = self.restored_lengths(store, [[2, 3], [3, 4], [4, 5]])
+        self.assertEqual(lengths, [0, 2, 2])
+        self.kept_zeros(store, [5, 6])
+        self.kept_zeros(store, [6, 7])
+        lengths = self.restored_lengths(store, [[5, 6], [6, 7], [4, 5]])
+        self.assertEqual(lengths, [0, 2, 2])
 
-        # Room for two blocks: the second prompt's push out the first's, the
-        # last block first, since the first block has a follower until then.
-        store = PrefixCache(max_bytes=2 * block_bytes, block_size=4)
-        for prompt in (first, second):
-            cache = self.prefilled(self.full_llama, prompt)
-            store.keep_blocks(prompt, cache=cache, sequence=0)
-        self.assertEqual(store.nbytes, 2 * block_bytes)
-        restored = ModelCache(own_layers(self.full_llama))
-        self.assertEqual(store.restore(first, cache=restored)[1], 0)
-        self.assertEqual(store.restore(second, cache=restored)[1], 8)
+    def test_byte_budget(self):
+        store = PrefixCache()
+        self.kept_zeros(store, [1, 2, 3, 4])
+        nbytes = store.nbytes
 
-    def test_snapshots_under_a_small_budget(self):
-        # Keeping a snapshot evicts once its blocks and it are kept: the
-        # snapshot first, then the blocks from the last.
-        prompt = list(range(3, 14))
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
-        cache = self.prefilled(self.full_llama, prompt[:4])
-        store.keep_blocks(prompt[:4], cache=cache, sequence=0)
-        block_bytes = store.nbytes
-
-        for max_bytes, kept in ((0, 0), (block_bytes, 4)):
-            with self.subTest(max_bytes=max_bytes):
-                store = PrefixCache(max_bytes=max_bytes, block_size=4)
-                cache = self.prefilled(self.full_llama, prompt[:10])
-                store.keep_snapshot(prompt[:10], cache=cache, sequence=0)
-                self.assertEqual(store.nbytes, max_bytes)
-                restored = ModelCache(own_layers(self.full_llama))
-                self.assertEqual(store.restore(prompt, cache=restored), (0, kept))
-
-    def test_restores_count_as_use(self):
-        prompts = [list(range(3, 11)), list(range(13, 21)), list(range(23, 31))]
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
-        store.keep_blocks(
-            prompts[0], cache=self.prefilled(self.full_llama, prompts[0]), sequence=0
-        )
-        block_bytes = store.nbytes // 2
-
-        store = PrefixCache(max_bytes=4 * block_bytes, block_size=4)
-        for prompt in prompts[:2]:
-            store.keep_blocks(
-                prompt, cache=self.prefilled(self.full_llama, prompt), sequence=0
-            )
-        restored = ModelCache(own_layers(self.full_llama))
-        store.restore(prompts[0], cache=restored)
-        store.keep_blocks(
-            prompts[2], cache=self.prefilled(self.full_llama, prompts[2]), sequence=0
-        )
-        lengths = [store.restore(prompt, cache=restored)[1] for prompt in prompts]
-        self.assertEqual(lengths, [8, 0, 8])
+        store = PrefixCache(max_bytes=nbytes)
+        self.kept_zeros(store, [1, 2, 3, 4])
+        self.kept_zeros(store, [5, 6, 7, 8])
+        self.assertEqual((len(store), store.nbytes), (1, nbytes))
+        lengths = self.restored_lengths(store, [[1, 2, 3, 4], [5, 6, 7, 8]])
+        self.assertEqual(lengths, [0, 4])
 
     def test_restores_keep_the_rollback_room(self):
-        # A snapshot after a rollback restores no deeper rollback than its
-        # sequence could make.
+        # A sequence kept after a rollback restores no deeper rollback than it
+        # could make.
         token_storage = functools.partial(DenseTokenStorage, max_rollback=2)
         prompt = list(range(3, 15))
         cache = self.prefilled(self.llama, prompt[:12], token_storage=token_storage)
         cache.rollback((2,))
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
-        store.keep_snapshot(prompt[:10], cache=cache, sequence=0)
+        store = PrefixCache()
+        store.keep(prompt[:10], cache=cache, sequence=0)
 
         restored = ModelCache(
             self.llama.layer_caches(dtype=mx.float32, token_storage=token_storage)
@@ -1984,96 +2089,35 @@ class TestPrefixCache(unittest.TestCase):
         with self.assertRaises(ValueError):
             restored.rollback((1,))
 
-    def test_blocks_kept_in_two_encodings(self):
-        # As written until 6 tokens, then 8 bits: the first block is kept before
-        # the switch, the second after.
+    def test_quantized_sequences(self):
+        # As written until 6 tokens, then 8 bits: restored in 8 bits, exactly.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         token_storage = functools.partial(
             DenseTokenStorage, encoding_policy=EncodingPolicy(q8, from_length=6)
         )
         model = self.quantizable_llama
         prompt = list(range(3, 14))
-
-        def new_cache() -> ModelCache:
-            return ModelCache(
-                model.layer_caches(dtype=mx.float32, token_storage=token_storage)
-            )
-
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
-        cold = new_cache()
-        cold.allocate_sequence()
-        next_logits(model, cold, prompt[:4])
-        store.keep_blocks(prompt[:4], cache=cold, sequence=0)
-        next_logits(model, cold, prompt[4:8])
-        store.keep_blocks(prompt[:8], cache=cold, sequence=0)
+        store = PrefixCache()
+        cold = self.prefilled(model, prompt[:8], token_storage=token_storage)
+        store.keep(prompt[:8], cache=cold, sequence=0)
         expected = next_logits(model, cold, prompt[8:])
 
-        restored = new_cache()
+        restored = ModelCache(
+            model.layer_caches(dtype=mx.float32, token_storage=token_storage)
+        )
         self.assertEqual(store.restore(prompt[:-1], cache=restored), (0, 8))
         self.assertEqual(restored.storages[0].encoding, q8)
         logits = next_logits(model, restored, prompt[8:])
-        # Converted as the cold storage converted its own rows: exactly.
         self.assertTrue(mx.array_equal(logits, expected))
 
     def test_refusals(self):
-        store = PrefixCache(max_bytes=1 << 30, block_size=4)
+        store = PrefixCache()
         prompt = list(range(3, 11))
         cache = self.prefilled(self.llama, prompt)
         with self.assertRaises(ValueError):
-            store.keep_snapshot(prompt[:5], cache=cache, sequence=0)
+            store.keep(prompt[:5], cache=cache, sequence=0)  # not what it holds
         with self.assertRaises(ValueError):
-            store.keep_blocks(prompt + [1, 2, 3, 4], cache=cache, sequence=0)
-        with self.assertRaises(ValueError):
-            PrefixCache(max_bytes=-1)
-        with self.assertRaises(ValueError):
-            PrefixCache(max_bytes=0, block_size=0)
-
-    def test_rows_in_pieces(self):
-        def new_cache() -> ModelCache:
-            layer = KVCache(
-                num_heads=1,
-                key_dim=4,
-                dtype=mx.float32,
-                token_storage=DenseTokenStorage,
-            )
-            return ModelCache([layer])
-
-        cache = new_cache()
-        cache.allocate_sequence()
-        keys = mx.random.normal((1, 1, 6, 4))
-        cache.allocate_tokens(num_tokens=6)[0].update_and_fetch(keys, keys)
-        (storage,) = cache.storages
-
-        def pieces(ranges: tuple[tuple[int, int], ...]) -> StoredTokens:
-            parts = [
-                storage.read_positions(0, start=start, stop=stop)
-                for start, stop in ranges
-            ]
-            return StoredTokens(
-                ranges=ranges,
-                rows=tuple(part.rows[0] for part in parts),
-                encodings=tuple(part.encodings[0] for part in parts),
-            )
-
-        # Adjacent pieces of a live range write as the range does.
-        other = new_cache()
-        other.add_sequence([pieces(((0, 2), (2, 6)))], length=6)
-        (copied,) = other.read_sequence(0)
-        (copied_keys,) = copied.rows[0]["keys"]
-        self.assertTrue(mx.array_equal(copied_keys, keys))
-        with self.assertRaises(ValueError):
-            new_cache().add_sequence([pieces(((0, 2), (3, 6)))], length=6)
-
-        # A window keeps only some positions: it gives none on their own.
-        windowed = KVCache(
-            num_heads=1,
-            key_dim=4,
-            dtype=mx.float32,
-            window=4,
-            token_storage=DenseTokenStorage,
-        )
-        (windowed_storage,) = windowed.storages
-        self.assertIsNone(windowed_storage.read_positions(0, start=0, stop=2))
+            store.keep(prompt, cache=cache, sequence=0, kind="tool")
 
 
 if __name__ == "__main__":

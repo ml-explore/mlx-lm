@@ -27,7 +27,6 @@ class StateStorage(Storage):
         states = []
         for state, shape in zip(self._states, self._shapes, strict=True):
             added = mx.zeros((num_sequences, *shape), state.dtype)
-            # Concatenating onto no sequences would copy the zeros once more.
             if state.shape[0] == 0:
                 states.append(added)
             else:
@@ -57,17 +56,13 @@ class StateStorage(Storage):
             check_array(part, name=f"state {index}", shape=shape, dtype=state.dtype)
             state[sequence : sequence + 1] = part
 
-    def read(self, index: int) -> mx.array:
-        return self._states[index]
-
-    def write(self, index: int, *, value: mx.array) -> None:
-        state = self._states[index]
-        check_array(value, name="state", shape=state.shape, dtype=state.dtype)
-
-        self._states[index] = value
-
     def depends_on(self, *arrays: mx.array) -> None:
         self._states[0] = mx.depends(self._states[0], list(arrays))
+
+    @property
+    def states(self) -> list[mx.array]:
+        """Every sequence's states, which a forward's handle reads and replaces."""
+        return self._states
 
     @property
     def max_rollback(self) -> int:
@@ -79,34 +74,43 @@ class StateStorage(Storage):
 
 
 class StateCacheHandle(LayerCacheHandle):
+    """A forward's view of a state storage: its states by index."""
+
     # For models written for the old caches.
     lengths = None
     left_padding = None
 
-    def __init__(self, storage: StateStorage, *, starts: tuple[int, ...]):
+    def __init__(
+        self, storage: StateStorage, *, starts: tuple[int, ...], offset: mx.array
+    ):
         super().__init__()
         self._storage = storage
+        self._states = storage.states
         self._starts = starts
-
-    @property
-    def offset(self) -> mx.array:
-        return mx.array(self._starts)
-
-    @property
-    def starts(self) -> tuple[int, ...]:
-        return self._starts
+        self._offset = offset
 
     def __getitem__(self, index: int) -> mx.array:
-        return self._storage.read(index)
+        return self._states[index]
 
     def __setitem__(self, index: int, value: mx.array) -> None:
-        self._storage.write(index, value=value)
+        state = self._states[index]
+        check_array(value, name="state", shape=state.shape, dtype=state.dtype)
+        self._states[index] = value
 
     def depends_on(self, *arrays: mx.array) -> None:
         self._storage.depends_on(*arrays)
 
     def advance(self, num_tokens: int) -> None:
+        # For models written for the old caches: states advance as replaced.
         del num_tokens
+
+    @property
+    def offset(self) -> mx.array:
+        return self._offset
+
+    @property
+    def starts(self) -> tuple[int, ...]:
+        return self._starts
 
 
 class StateCache(LayerCache):
@@ -116,10 +120,17 @@ class StateCache(LayerCache):
         super().__init__()
         self._storage = StateStorage(states=states)
 
-    @property
-    def storages(self) -> tuple[Storage, ...]:
-        return (self._storage,)
+    def handle(
+        self,
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
+    ) -> StateCacheHandle:
+        del num_tokens, positions
+        return StateCacheHandle(self._storage, starts=starts, offset=offset)
 
-    def handle(self, *, starts: tuple[int, ...], num_tokens: int) -> StateCacheHandle:
-        del num_tokens
-        return StateCacheHandle(self._storage, starts=starts)
+    @property
+    def storage(self) -> StateStorage:
+        return self._storage

@@ -26,7 +26,7 @@ class ModelCache:
         if len({id(cache) for cache in self._caches}) != len(self._caches):
             raise ValueError("A layer cache is in more than one entry.")
         self._storages: tuple[Storage, ...] = tuple(
-            storage for cache in self._caches for storage in cache.storages
+            cache.storage for cache in self._caches
         )
         if len({id(storage) for storage in self._storages}) != len(self._storages):
             raise ValueError("A storage belongs to more than one layer cache.")
@@ -50,63 +50,12 @@ class ModelCache:
     def allocate_sequence(self) -> int:
         return self.allocate_sequences(num_sequences=1)[0]
 
-    def copy_sequences_from(
-        self, source: "ModelCache", *, sequences: Sequence[int]
-    ) -> range:
-        """Copy ``source``'s ``sequences``, which may repeat, after the others;
-        returns their indices."""
-        sequences = tuple(sequences)
-        for sequence in sequences:
-            if not 0 <= sequence < source.num_sequences:
-                raise ValueError(f"The source has no sequence {sequence}.")
-        if len(source._storages) != len(self._storages):
-            raise ValueError(
-                f"The source has {len(source._storages)} storages, not "
-                f"{len(self._storages)}."
-            )
-
-        targets = self.allocate_sequences(num_sequences=len(sequences))
-        lengths = tuple(source.lengths[sequence] for sequence in sequences)
-        try:
-            for storage, source_storage in zip(
-                self._storages, source._storages, strict=True
-            ):
-                for target, sequence, length in zip(
-                    targets, sequences, lengths, strict=True
-                ):
-                    contents = source_storage.read_sequence(sequence, length=length)
-                    storage.write_sequence(target, contents=contents, length=length)
-        except Exception:
-            self.free_sequences(tuple(targets))
-            raise
-
-        longest = tuple(source._longest[sequence] for sequence in sequences)
-        self._lengths = (*self._lengths[: targets.start], *lengths)
-        self._longest = (*self._longest[: targets.start], *longest)
-
-        # A lazy copy would keep the whole source alive.
-        mx.eval(self.state)
-        return targets
-
-    def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
-        return self.copy_sequences_from(source, sequences=(sequence,))[0]
-
-    def read_sequence(self, sequence: int) -> tuple[Any, ...]:
-        """What each storage keeps of ``sequence``."""
-        if not 0 <= sequence < self.num_sequences:
-            raise ValueError(f"The cache has no sequence {sequence}.")
-        length = self._lengths[sequence]
-        return tuple(
-            storage.read_sequence(sequence, length=length) for storage in self._storages
-        )
-
     def add_sequence(
         self, contents: Sequence[Any], *, length: int, longest: int | None = None
     ) -> int:
-        """Add a sequence of ``length`` tokens whose storages hold ``contents``, one
-        each as ``read_sequence`` gives them; returns its index. ``longest``, the
-        longest the sequence has been, bounds its rollbacks: by default its
-        length."""
+        """Add a sequence of ``length`` tokens whose storages hold ``contents``, as
+        ``read_sequence`` gives them; returns its index. ``longest``, by default
+        ``length``, bounds its rollbacks."""
         if longest is None:
             longest = length
         if longest < length:
@@ -130,6 +79,83 @@ class ModelCache:
         self._longest = (*self._longest[:sequence], longest)
         return sequence
 
+    def copy_sequences_from(
+        self, source: "ModelCache", *, sequences: Sequence[int]
+    ) -> range:
+        """Copy ``source``'s ``sequences``, which may repeat, after the others;
+        returns their indices."""
+        sequences = tuple(sequences)
+        self._check_source(source, sequences)
+
+        targets = self.allocate_sequences(num_sequences=len(sequences))
+        try:
+            self._copy_rows(source, targets=targets, sequences=sequences)
+        except Exception:
+            self.free_sequences(tuple(targets))
+            raise
+        return targets
+
+    def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
+        return self.copy_sequences_from(source, sequences=(sequence,))[0]
+
+    def replace_sequences(
+        self, targets: Sequence[int], *, source: "ModelCache", sequences: Sequence[int]
+    ) -> None:
+        """Make each of ``targets`` a copy of the ``source`` sequence in the same
+        place of ``sequences``, as it was before the call; ``source`` may be this
+        cache. If a copy fails, the targets are freed."""
+        targets, sequences = tuple(targets), tuple(sequences)
+        if len(targets) != len(sequences):
+            raise ValueError(
+                f"{len(targets)} targets for {len(sequences)} source sequences."
+            )
+        if len(set(targets)) != len(targets):
+            raise ValueError(f"The targets {targets} repeat.")
+        for target in targets:
+            if not 0 <= target < self.num_sequences:
+                raise ValueError(f"The cache has no sequence {target}.")
+        self._check_source(source, sequences)
+
+        try:
+            self._copy_rows(source, targets=targets, sequences=sequences)
+        except Exception:
+            self.free_sequences(targets)
+            raise
+
+    def read_sequence(self, sequence: int) -> tuple[Any, ...]:
+        """What each storage keeps of ``sequence``."""
+        if not 0 <= sequence < self.num_sequences:
+            raise ValueError(f"The cache has no sequence {sequence}.")
+        length = self._lengths[sequence]
+        return tuple(
+            storage.read_sequence(sequence, length=length) for storage in self._storages
+        )
+
+    def free_sequences(self, sequences: Sequence[int]) -> tuple[int, ...]:
+        """Free ``sequences``; the last sequences move into the gaps. Returns
+        the old index of each remaining sequence."""
+        for sequence in sequences:
+            if not 0 <= sequence < self.num_sequences:
+                raise ValueError(f"The cache has no sequence {sequence}.")
+
+        order = list(range(self.num_sequences))
+        for sequence in sorted(set(sequences), reverse=True):
+            order[sequence] = order[-1]
+            order.pop()
+
+        remaining = tuple(order)
+        for storage in self._storages:
+            storage.keep_sequences(remaining)
+        self._lengths = tuple(self._lengths[old] for old in remaining)
+        self._longest = tuple(self._longest[old] for old in remaining)
+        return remaining
+
+    def reserve(self, length: int) -> None:
+        """Make room for every sequence to hold ``length`` tokens, so that the
+        forwards up to there don't grow the storages."""
+        for storage in self._storages:
+            storage.reserve(length)
+
     def allocate_tokens(self, *, num_tokens: int) -> ModelCacheHandle:
         """Give every sequence ``num_tokens`` more tokens; returns the handle
         for the forward that writes them."""
@@ -139,17 +165,20 @@ class ModelCache:
             raise ValueError("The cache has no sequences.")
 
         starts = self._lengths
+        offset = mx.array(starts)
+        positions = offset[:, None] + mx.arange(num_tokens)
+
+        def handle(cache: LayerCache) -> LayerCacheHandle:
+            return cache.handle(
+                starts=starts, num_tokens=num_tokens, offset=offset, positions=positions
+            )
+
         handles = []
         for entry in self._layers:
             if isinstance(entry, tuple):
-                handles.append(
-                    tuple(
-                        cache.handle(starts=starts, num_tokens=num_tokens)
-                        for cache in entry
-                    )
-                )
+                handles.append(tuple(handle(cache) for cache in entry))
             else:
-                handles.append(entry.handle(starts=starts, num_tokens=num_tokens))
+                handles.append(handle(entry))
 
         self._lengths = tuple(length + num_tokens for length in self._lengths)
         self._longest = tuple(
@@ -188,25 +217,6 @@ class ModelCache:
 
         self._lengths = new_lengths
 
-    def free_sequences(self, sequences: Sequence[int]) -> tuple[int, ...]:
-        """Free ``sequences``; the last sequences move into the gaps. Returns
-        the old index of each remaining sequence."""
-        for sequence in sequences:
-            if not 0 <= sequence < self.num_sequences:
-                raise ValueError(f"The cache has no sequence {sequence}.")
-
-        order = list(range(self.num_sequences))
-        for sequence in sorted(set(sequences), reverse=True):
-            order[sequence] = order[-1]
-            order.pop()
-
-        remaining = tuple(order)
-        for storage in self._storages:
-            storage.keep_sequences(remaining)
-        self._lengths = tuple(self._lengths[old] for old in remaining)
-        self._longest = tuple(self._longest[old] for old in remaining)
-        return remaining
-
     @property
     def lengths(self) -> tuple[int, ...]:
         return self._lengths
@@ -244,3 +254,48 @@ class ModelCache:
     @property
     def nbytes(self) -> int:
         return sum(storage.nbytes for storage in self._storages)
+
+    def _check_source(self, source: "ModelCache", sequences: tuple[int, ...]) -> None:
+        """Raise unless ``source`` has ``sequences`` and storages to copy from."""
+        for sequence in sequences:
+            if not 0 <= sequence < source.num_sequences:
+                raise ValueError(f"The source has no sequence {sequence}.")
+        if len(source._storages) != len(self._storages):
+            raise ValueError(
+                f"The source has {len(source._storages)} storages, not "
+                f"{len(self._storages)}."
+            )
+
+    def _copy_rows(
+        self,
+        source: "ModelCache",
+        *,
+        targets: Sequence[int],
+        sequences: tuple[int, ...],
+    ) -> None:
+        """Write into each of ``targets`` what the storages of ``source`` keep of
+        the sequence in the same place of ``sequences``."""
+        for storage, source_storage in zip(
+            self._storages, source._storages, strict=True
+        ):
+            # Every read before the writes: the source may be this cache.
+            contents = [
+                source_storage.read_sequence(sequence, length=source.lengths[sequence])
+                for sequence in sequences
+            ]
+            for target, sequence, part in zip(
+                targets, sequences, contents, strict=True
+            ):
+                storage.write_sequence(
+                    target, contents=part, length=source.lengths[sequence]
+                )
+
+        lengths, longest = list(self._lengths), list(self._longest)
+        for target, sequence in zip(targets, sequences, strict=True):
+            lengths[target] = source.lengths[sequence]
+            longest[target] = source.longest[sequence]
+        self._lengths, self._longest = tuple(lengths), tuple(longest)
+
+        # Evaluated so as not to keep the source alive; asynchronously so as not to
+        # wait for the queued work.
+        mx.async_eval(self.state)
