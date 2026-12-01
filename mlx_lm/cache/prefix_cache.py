@@ -3,7 +3,7 @@
 import collections
 import dataclasses
 import itertools
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import mlx.core as mx
 
@@ -54,12 +54,15 @@ class PrefixCache:
 
         tokens = tuple(tokens)
         limit = _agreed_max_rollback(cache, group=self._group)
-        match = self._trie.search(tokens, max_extension=limit)
+
+        def restorable(entry: "CacheEntry", common: int) -> bool:
+            # A longer copy rolls back to the tokens it shares.
+            return limit is None or entry.longest - common <= limit
+
+        match = self._trie.search(tokens, max_extension=limit, restorable=restorable)
         kept, length = match.prefix, len(match.prefix)
         if match.longer is not None:
-            longest = self._trie.get(match.longer).longest
-            if limit is None or longest - match.common <= limit:
-                kept, length = match.longer, match.common
+            kept, length = match.longer, match.common
         if length == 0:
             return cache.allocate_sequence(), 0
 
@@ -94,6 +97,11 @@ class PrefixCache:
         ``kind``, if it can serve a prompt and fits."""
         tokens = tuple(tokens)
         kinds = self._order.kinds
+        if not 0 <= sequence < cache.num_sequences:
+            raise ValueError(
+                f"The cache holds {cache.num_sequences} sequences, not sequence "
+                f"{sequence}."
+            )
         if cache.lengths[sequence] != len(tokens):
             raise ValueError(
                 f"Sequence {sequence} holds {cache.lengths[sequence]} tokens, not "
@@ -116,6 +124,9 @@ class PrefixCache:
         entry = CacheEntry(
             contents=contents, longest=cache.longest[sequence], nbytes=nbytes, kind=kind
         )
+        # What to go back to if the entry is evicted after all.
+        order = self._order.copy()
+        kept_bytes = self._nbytes
         self._trie.add(tokens, entry)
         superseded = []
         if replaced is not None:
@@ -134,14 +145,15 @@ class PrefixCache:
                     superseded.append((prefix, prefix_entry))
                     self._trie.pop(prefix)
                     self._forget(prefix, prefix_entry)
-        self._evict()
+        evicted = self._evict()
 
-        # Evicted after all, it gives back what it superseded.
+        # Evicted after all, it leaves the kept sequences as they were.
         if self._trie.get(tokens) is not entry:
-            for superseded_tokens, superseded_entry in superseded:
-                self._trie.add(superseded_tokens, superseded_entry)
-                self._order.add(superseded_tokens, kind=superseded_entry.kind)
-                self._nbytes += superseded_entry.nbytes
+            for removed_tokens, removed_entry in superseded + evicted:
+                if removed_entry is not entry:
+                    self._trie.add(removed_tokens, removed_entry)
+            self._order = order
+            self._nbytes = kept_bytes
             return
 
         # Evaluated, the copies don't hold the cache they came from.
@@ -158,12 +170,17 @@ class PrefixCache:
         self._order.remove(tokens, kind=entry.kind)
         self._nbytes -= entry.nbytes
 
-    def _evict(self) -> None:
+    def _evict(self) -> list[tuple[tuple[int, ...], "CacheEntry"]]:
+        """Evict until within the limits; return what went."""
+        evicted = []
         while len(self._order) > self._max_sequences or (
             self._max_bytes is not None and self._nbytes > self._max_bytes
         ):
             tokens = self._order.pop()
-            self._nbytes -= self._trie.pop(tokens).nbytes
+            entry = self._trie.pop(tokens)
+            self._nbytes -= entry.nbytes
+            evicted.append((tokens, entry))
+        return evicted
 
 
 @dataclasses.dataclass(frozen=True)
@@ -203,6 +220,12 @@ class EvictionOrder:
 
         tokens, _ = chosen.popitem(last=False)
         return tokens
+
+    def copy(self) -> "EvictionOrder":
+        """The same order, sharing the token tuples, which never change."""
+        order = EvictionOrder(self.kinds)
+        order._kept = {kind: kept.copy() for kind, kept in self._kept.items()}
+        return order
 
     def __len__(self) -> int:
         return sum(len(kept) for kept in self._kept.values())
@@ -266,10 +289,15 @@ class TokenTrie:
         return found
 
     def search(
-        self, tokens: tuple[int, ...], *, max_extension: int | None
+        self,
+        tokens: tuple[int, ...],
+        *,
+        max_extension: int | None,
+        restorable: Callable[[Any, int], bool],
     ) -> "TrieMatch":
         """How ``tokens`` meet the kept sequences; a longer one counts at most
-        ``max_extension`` tokens past those it shares with them, any with None."""
+        ``max_extension`` tokens past those it shares with them, any with None,
+        and if ``restorable`` takes its value and the number shared."""
         node = self._root
         prefix = 0
         common = 0
@@ -283,7 +311,11 @@ class TokenTrie:
 
         longer = None
         if common > prefix and (max_extension is None or max_extension > 0):
-            longer = _nearest_tokens(node, max_depth=max_extension)
+            longer = _nearest_tokens(
+                node,
+                max_depth=max_extension,
+                accept=lambda value: restorable(value, common),
+            )
         return TrieMatch(prefix=tokens[:prefix], common=common, longer=longer)
 
 
@@ -339,15 +371,17 @@ def _agreed_max_rollback(
     return None if agreed == _NO_ROLLBACK_LIMIT else agreed
 
 
-def _nearest_tokens(node: TrieNode, *, max_depth: int | None) -> tuple[int, ...] | None:
-    """The tokens of the kept value nearest below ``node``, at most ``max_depth``
-    tokens below it, any with None."""
+def _nearest_tokens(
+    node: TrieNode, *, max_depth: int | None, accept: Callable[[Any], bool]
+) -> tuple[int, ...] | None:
+    """The tokens of the nearest kept value below ``node`` that ``accept`` takes,
+    at most ``max_depth`` tokens below it, any with None."""
     level = [node]
     depth = 0
     while level and (max_depth is None or depth <= max_depth):
         next_level = []
         for current in level:
-            if current.value is not None:
+            if current.value is not None and accept(current.value):
                 return current.tokens
             next_level.extend(current.children.values())
         level = next_level

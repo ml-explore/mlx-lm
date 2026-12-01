@@ -38,7 +38,9 @@ class CohereModel(nn.Module):
 
         j = self.args.sliding_window_pattern
         full_mask = create_attention_mask(h, cache[j - 1])
-        swa_mask = create_attention_mask(h, cache[0], window_size=self.window_size)
+        swa_mask = None
+        if j > 1:
+            swa_mask = create_attention_mask(h, cache[0], window_size=self.window_size)
 
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             is_global = (

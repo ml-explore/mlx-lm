@@ -275,6 +275,11 @@ class KeyCacheHandle(TokenCacheHandle):
         keys = tuple(array[:, :, start:stop] for array in keys)
         num_sequences, num_query_heads, num_tokens, key_dim = queries.shape
         _, num_key_heads, _, _ = keys[0].shape
+        if num_query_heads % num_key_heads:
+            raise ValueError(
+                f"{num_query_heads} query heads can't share {num_key_heads} key "
+                "heads evenly."
+            )
         # One product per key head reads each key once; one per query head would make
         # 8-bit keys slower than bf16.
         grouped = queries.reshape(num_sequences, num_key_heads, -1, key_dim)
