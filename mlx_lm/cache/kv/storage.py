@@ -36,6 +36,25 @@ class StoredTokens:
     rows: tuple[dict[str, Encoded], ...]
     encoding: Encoding
 
+    def prefix(self, length: int) -> "StoredTokens":
+        """The rows of the first ``length`` positions, from a storage that keeps
+        every position."""
+        if len(self.ranges) != 1 or self.ranges[0][0] != 0:
+            raise ValueError(f"Rows of positions {self.ranges} aren't every position.")
+        if not 0 <= length <= self.ranges[0][1]:
+            raise ValueError(
+                f"Rows of positions {self.ranges} hold no prefix of {length} tokens."
+            )
+
+        (rows,) = self.rows
+        prefix_rows = {
+            name: tuple(array[:, :, :length] for array in encoded)
+            for name, encoded in rows.items()
+        }
+        return StoredTokens(
+            ranges=((0, length),), rows=(prefix_rows,), encoding=self.encoding
+        )
+
 
 class TokenStorage(Storage):
     """Rows per sequence along a position axis: named arrays of [heads, width]
@@ -364,6 +383,13 @@ class DenseTokenStorage(TokenStorage):
         self._rows = _map_rows(added, self._rows)
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
+        # With none kept, the next sequences start as in a new storage.
+        if not sequences:
+            self._rows = _map_rows(_emptied, self._rows)
+            if self._window is not None:
+                self._ring_size = self._window + self._max_rollback
+            return
+
         indices = mx.array(sequences, dtype=mx.int32)
         self._rows = _map_rows(lambda array: array[indices], self._rows)
 
@@ -999,6 +1025,12 @@ def _joined_ranges(ranges: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], 
         else:
             joined.append((start, stop))
     return tuple(joined)
+
+
+def _emptied(stored: mx.array) -> mx.array:
+    """A new buffer like ``stored``, with no sequences and no slots."""
+    _, num_heads, _, width = stored.shape
+    return mx.zeros((0, num_heads, 0, width), stored.dtype)
 
 
 def _resized(stored: mx.array, *, num_slots: int) -> mx.array:

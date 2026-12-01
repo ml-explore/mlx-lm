@@ -66,6 +66,9 @@ class TestDeepseekV41(unittest.TestCase):
         self.assertTrue(
             mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
         )
+        # Callers of the legacy caches read these.
+        mx.eval([c.state for c in cache])
+        self.assertGreater(sum(c.nbytes for c in cache), 0)
 
 
 if __name__ == "__main__":
