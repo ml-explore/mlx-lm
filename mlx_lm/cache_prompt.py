@@ -111,9 +111,9 @@ def main():
 
     storage_options = {
         "max_kv_size": args.max_kv_size,
-        "kv_bits": args.kv_bits,
-        "kv_group_size": args.kv_group_size,
-        "quantized_kv_start": args.quantized_kv_start,
+        "bits": args.kv_bits,
+        "group_size": args.kv_group_size,
+        "quantize_from": args.quantized_kv_start,
     }
     cache = model.create_cache(token_storage=make_token_storage(**storage_options))
     y = mx.array(prompt)

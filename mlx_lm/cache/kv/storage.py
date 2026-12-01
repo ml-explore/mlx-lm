@@ -688,16 +688,16 @@ def make_token_storage(
     *,
     max_rollback: int = 0,
     max_kv_size: int | None = None,
-    kv_bits: int | None = None,
-    kv_group_size: int = 64,
-    quantized_kv_start: int = 5000,
+    bits: int | None = None,
+    group_size: int = 64,
+    quantize_from: int = 0,
 ) -> TokenStorageFactory:
-    """Dense token storage for generate's options: a size cap, and keys and
-    values quantized once a sequence holds ``quantized_kv_start`` tokens."""
+    """Dense token storage with rollback room, a size cap, and rows quantized to
+    ``bits`` once a sequence holds ``quantize_from`` tokens."""
     encoding_policy = EncodingPolicy(IdentityEncoding())
-    if kv_bits is not None:
-        quantized = QuantizedEncoding(bits=kv_bits, group_size=kv_group_size)
-        encoding_policy = EncodingPolicy(quantized, from_length=quantized_kv_start)
+    if bits is not None:
+        quantized = QuantizedEncoding(bits=bits, group_size=group_size)
+        encoding_policy = EncodingPolicy(quantized, from_length=quantize_from)
     return functools.partial(
         DenseTokenStorage,
         max_rollback=max_rollback,

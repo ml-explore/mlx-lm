@@ -16,7 +16,6 @@ from mlx_lm.cache.kv.encodings import (
 )
 from mlx_lm.cache.kv.storage import (
     DenseTokenStorage,
-    StoredTokens,
     TokenStorageFactory,
     TransientTokenStorage,
     make_token_storage,
@@ -27,7 +26,6 @@ __all__ = [
     "IdentityEncoding",
     "QuantizedEncoding",
     "EncodingPolicy",
-    "StoredTokens",
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",
