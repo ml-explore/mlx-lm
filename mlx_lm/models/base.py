@@ -62,7 +62,12 @@ class BaseModel(nn.Module):
         """The cache a forward of ``inputs`` [sequences, tokens, ...] runs on
         when given none: storage for that one forward, which keeps nothing."""
         num_sequences, num_tokens = inputs.shape[:2]
-        cache = self.create_cache(token_storage=TransientTokenStorage)
+        dtype = self.compute_dtype
+        # Embeddings of another float dtype make the forward compute in float32.
+        if mx.issubdtype(inputs.dtype, mx.floating) and inputs.dtype != dtype:
+            dtype = mx.float32
+        layers = self.layer_caches(dtype=dtype, token_storage=TransientTokenStorage)
+        cache = ModelCache(layers)
         cache.allocate_sequences(num_sequences=num_sequences)
         return cache.allocate_tokens(num_tokens=num_tokens)
 

@@ -93,7 +93,10 @@ class QuantizedEncoding(Encoding):
         return tuple(mx.quantize(array, group_size=self.group_size, bits=self.bits))
 
     def decode(self, encoded: Encoded) -> mx.array:
-        return mx.dequantize(*encoded, group_size=self.group_size, bits=self.bits)
+        weights, scales, biases = encoded
+        return mx.dequantize(
+            weights, scales, biases, group_size=self.group_size, bits=self.bits
+        )
 
     def attention(
         self,

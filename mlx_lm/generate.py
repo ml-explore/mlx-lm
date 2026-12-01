@@ -2272,6 +2272,18 @@ def main():
                 "go with --draft-model."
             )
         metadata = read_metadata(args.prompt_cache_file)
+        if "token_storage" not in metadata:
+            raise ValueError(
+                f"{args.prompt_cache_file} wasn't saved by mlx_lm.cache_prompt."
+            )
+        storage_options = json.loads(metadata["token_storage"])
+        for flag, name in (("--max-kv-size", "max_kv_size"), ("--kv-bits", "kv_bits")):
+            given = getattr(args, name)
+            if given is not None and given != storage_options[name]:
+                raise ValueError(
+                    f"The prompt cache was made with {flag} "
+                    f"{storage_options[name]}, not {given}."
+                )
 
     # Building tokenizer_config
     tokenizer_config = (
@@ -2374,15 +2386,10 @@ def main():
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
     )
-    # A loaded cache takes the cap and the encoding from its token storage.
+    # A loaded cache is stored as cache_prompt stored it.
     prompt_cache = None
     if using_cache:
-        token_storage = make_token_storage(
-            max_kv_size=args.max_kv_size,
-            kv_bits=args.kv_bits,
-            kv_group_size=args.kv_group_size,
-            quantized_kv_start=args.quantized_kv_start,
-        )
+        token_storage = make_token_storage(**storage_options)
         with mx.stream(generation_stream):
             prompt_cache = model.create_cache(token_storage=token_storage)
             load_sequence(prompt_cache, args.prompt_cache_file)

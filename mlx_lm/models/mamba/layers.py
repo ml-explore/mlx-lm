@@ -118,7 +118,7 @@ class MambaBlock(nn.Module):
             new_state += state * mx.exp(mx.expand_dims(delta, -1) * A)
         y = (new_state @ mx.expand_dims(C, -1)).squeeze(2)
         y = y + D * x
-        return y, new_state
+        return y.astype(x.dtype), new_state
 
 
 class ResidualBlock(nn.Module):
@@ -137,7 +137,10 @@ class ResidualBlock(nn.Module):
         conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.intermediate_size)
         ssm_state = (self.mixer.intermediate_size, self.mixer.ssm_state_size)
         return StateCache(
-            (ShapeDtype(conv_window, dtype=dtype), ShapeDtype(ssm_state, dtype=dtype))
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(ssm_state, dtype=mx.float32),
+            )
         )
 
 

@@ -77,6 +77,10 @@ class TokenStorage(Storage):
         encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding()),
     ):
         super().__init__()
+        if not rows:
+            raise ValueError(
+                "A token storage keeps at least one named array per token."
+            )
         if max_rollback < 0:
             raise ValueError(f"max_rollback can't be negative, but is {max_rollback}.")
         if num_sinks < 0:
@@ -657,6 +661,11 @@ class TransientTokenStorage(TokenStorage):
 
     def depends_on(self, *arrays: mx.array) -> None:
         del arrays
+
+    @property
+    def max_rollback(self) -> int:
+        # It keeps no rows to roll back to.
+        return 0
 
     @property
     def state(self) -> tuple[mx.array, ...]:

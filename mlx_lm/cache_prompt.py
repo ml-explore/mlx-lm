@@ -109,13 +109,13 @@ def main():
     else:
         prompt = tokenizer.encode(args.prompt)
 
-    token_storage = make_token_storage(
-        max_kv_size=args.max_kv_size,
-        kv_bits=args.kv_bits,
-        kv_group_size=args.kv_group_size,
-        quantized_kv_start=args.quantized_kv_start,
-    )
-    cache = model.create_cache(token_storage=token_storage)
+    storage_options = {
+        "max_kv_size": args.max_kv_size,
+        "kv_bits": args.kv_bits,
+        "kv_group_size": args.kv_group_size,
+        "quantized_kv_start": args.quantized_kv_start,
+    }
+    cache = model.create_cache(token_storage=make_token_storage(**storage_options))
     y = mx.array(prompt)
 
     # Process the prompt
@@ -146,6 +146,8 @@ def main():
     metadata = {}
     metadata["model"] = args.model
     metadata["tokenizer_config"] = json.dumps(tokenizer_config)
+    # For generate to store the loaded sequence the same way.
+    metadata["token_storage"] = json.dumps(storage_options)
     save_sequence(cache, args.prompt_cache_file, sequence=0, metadata=metadata)
 
 
