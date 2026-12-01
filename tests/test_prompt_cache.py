@@ -836,5 +836,111 @@ class TestPromptCache(unittest.TestCase):
         self.assertTrue(mx.array_equal(mask, expected))
 
 
+class TestBatchRotatingKVCacheFilter(unittest.TestCase):
+    def test_filter_compacts_shared_left_padding_across_cycles(self):
+        """Regression test for #2098: repeated extend/decode/filter cycles must
+        compact shared left padding instead of growing to max_size."""
+        window, heads, dims = 512, 2, 16
+        cache = BatchRotatingKVCache(window, [0, 4, 8])
+        cache.update_and_fetch(
+            mx.ones((3, heads, 10, dims)), mx.ones((3, heads, 10, dims))
+        )
+        lengths = [10, 6, 2]
+
+        for _ in range(20):
+            fresh = BatchRotatingKVCache(window, [0])
+            fresh.update_and_fetch(
+                mx.ones((1, heads, 2, dims)), mx.ones((1, heads, 2, dims))
+            )
+            cache.extend(fresh)
+            lengths.append(2)
+            for _ in range(4):
+                tok = mx.ones((4, heads, 1, dims))
+                cache.update_and_fetch(tok, tok)
+                lengths = [length + 1 for length in lengths]
+            had_shared_pad = min(cache.left_padding.tolist()[1:]) > 0
+            cache.filter([1, 2, 3])
+            lengths = lengths[1:]
+            mx.eval(cache.state)
+
+            k, v = cache.keys_and_values()
+            self.assertEqual(k.shape[2], max(lengths))
+            self.assertEqual(v.shape[2], max(lengths))
+            self.assertEqual(cache.size(), max(lengths))
+            self.assertEqual(min(cache.left_padding.tolist()), 0)
+            self.assertFalse(cache.rotated)
+            if had_shared_pad:
+                self.assertEqual(cache.keys.shape[2], max(lengths))
+            else:
+                self.assertLess(cache.keys.shape[2], window)
+
+    def test_filter_compacts_rotated_cache_and_preserves_values(self):
+        """Compacting after rotation must preserve chronological K/V contents
+        and produce valid masks for subsequent decode steps."""
+        window, heads, dims = 8, 2, 4
+        # Row 0 fills and rotates the window; row 1 is shorter and has shared left padding.
+        k_init = mx.arange(2 * heads * 8 * dims, dtype=mx.float32).reshape(
+            2, heads, 8, dims
+        )
+        v_init = k_init + 100.0
+        cache = BatchRotatingKVCache(window, [0, 5])
+        cache.update_and_fetch(k_init, v_init)
+
+        # Two single-token decodes trigger rotation (self.rotated == True).
+        toks_k = []
+        toks_v = []
+        for step in range(2):
+            k_step = mx.full((2, heads, 1, dims), float(1000 + step))
+            v_step = mx.full((2, heads, 1, dims), float(2000 + step))
+            toks_k.append(k_step)
+            toks_v.append(v_step)
+            cache.update_and_fetch(k_step, v_step)
+
+        self.assertTrue(cache.rotated)
+        # Extract row 1 before filter as reference.
+        ref_before = cache.extract(1)
+
+        # Drop row 0; row 1 has left_padding = 5 - 2 = 3 > 0.
+        cache.filter([1])
+        self.assertFalse(cache.rotated)
+        self.assertEqual(cache.left_padding.tolist(), [0])
+        self.assertEqual(cache.keys.shape[2], 5)
+        self.assertEqual(cache._idx, 5)
+        self.assertEqual(cache._offset, 5)
+        self.assertEqual(cache.offset.tolist(), [5])
+
+        # Extracted row 0 (formerly row 1) must match reference exactly.
+        ref_after = cache.extract(0)
+        self.assertTrue(mx.array_equal(ref_before.keys, ref_after.keys))
+        self.assertTrue(mx.array_equal(ref_before.values, ref_after.values))
+        self.assertEqual(ref_before.offset, ref_after.offset)
+
+        # Subsequent decode + mask must match compacted length (5 + 1 = 6).
+        mask = cache.make_mask(1)
+        k_next = mx.full((1, heads, 1, dims), 3000.0)
+        v_next = mx.full((1, heads, 1, dims), 4000.0)
+        k_out, v_out = cache.update_and_fetch(k_next, v_next)
+        self.assertEqual(k_out.shape, (1, heads, 6, dims))
+        self.assertEqual(mask.shape[-2:], (1, 6))
+        self.assertEqual(mask.squeeze().tolist(), [True] * 6)
+
+    def test_filter_empty_and_zero_padding_edge_cases(self):
+        # Empty cache (keys is None): filter should not modify _idx or _offset.
+        empty = BatchRotatingKVCache(max_size=16, left_padding=[0, 4, 8])
+        empty.filter([1, 2])
+        self.assertIsNone(empty.keys)
+        self.assertEqual(empty._idx, 0)
+        self.assertEqual(empty._offset, 0)
+        self.assertEqual(empty.left_padding.tolist(), [4, 8])
+
+        # Surviving row with left_padding == 0: no compaction occurs.
+        cache = BatchRotatingKVCache(max_size=16, left_padding=[0, 4])
+        kv = mx.ones((2, 1, 6, 4))
+        cache.update_and_fetch(kv, kv)
+        cache.filter([0, 1])
+        self.assertEqual(cache.keys.shape[2], 6)
+        self.assertEqual(cache.left_padding.tolist(), [0, 4])
+
+
 if __name__ == "__main__":
     unittest.main()
