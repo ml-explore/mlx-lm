@@ -835,6 +835,32 @@ class TestPromptCache(unittest.TestCase):
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
 
+    def test_depends_on(self):
+        # Evaluating a cache evaluates what it depends on, as with the new
+        # caches' handles.
+        rows = mx.zeros((1, 2, 3, 16))
+        kv = KVCache()
+        kv.update_and_fetch(rows, rows)
+        arrays = ArraysCache(2)
+        arrays[0] = mx.zeros((1, 4, 8))
+        arrays[1] = mx.zeros((1, 4))
+        pair = CacheList(KVCache(), KVCache())
+        pair[0].update_and_fetch(rows, rows)
+
+        caches = [kv, arrays, pair]
+        sent = [mx.ones((2,)) * index for index in range(len(caches))]
+        for cache, array in zip(caches, sent, strict=True):
+            cache.depends_on(array)
+
+        def graph_size() -> int:
+            dot = io.StringIO()
+            mx.export_to_dot(dot, *sent)
+            return dot.getvalue().count("shape=rectangle")
+
+        self.assertGreater(graph_size(), 0)
+        mx.eval(kv.state, arrays.state, pair[0].state)
+        self.assertEqual(graph_size(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
