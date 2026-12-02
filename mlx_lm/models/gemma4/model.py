@@ -9,9 +9,11 @@ from mlx_lm.models.gemma4 import checkpoint
 from mlx_lm.models.gemma4.config import ModelArgs
 from mlx_lm.models.gemma4_text.model import (
     Gemma4TextModel,
+    check_shardable,
     logit_softcap,
     make_cache,
     moe_quant_predicate,
+    shard_layers,
 )
 
 __all__ = [
@@ -26,6 +28,22 @@ class Gemma4Model(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.language_model = Gemma4TextModel(args.text)
+
+    # mlx_lm.utils pipelines model.model with these.
+    @property
+    def layers(self):
+        return self.language_model.layers
+
+    @property
+    def start_idx(self):
+        return self.language_model.start_idx
+
+    @property
+    def end_idx(self):
+        return self.language_model.end_idx
+
+    def pipeline(self, group, split=None):
+        self.language_model.pipeline(group, split)
 
 
 class Model(nn.Module):
@@ -71,7 +89,15 @@ class Model(nn.Module):
 
     @property
     def layers(self):
-        return self.model.language_model.layers
+        return self.model.language_model.pipeline_layers
+
+    def shard(self, group: Optional[mx.distributed.Group] = None):
+        group = group or mx.distributed.init()
+        check_shardable(self.args.text, group)
+        shard_layers(self.model.language_model.layers, group)
 
     def make_cache(self):
-        return make_cache(self.args.text)
+        language_model = self.model.language_model
+        return make_cache(
+            self.args.text, language_model.start_idx, language_model.end_idx
+        )

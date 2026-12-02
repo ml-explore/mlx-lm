@@ -203,6 +203,7 @@ class Experts(nn.Module):
 
     def __init__(self, config: ModelArgs):
         super().__init__()
+        self.sharding_group = None
 
         self.switch_glu = SwitchGLU(
             input_dims=config.hidden_size,
@@ -218,7 +219,10 @@ class Experts(nn.Module):
         w = mx.expand_dims(top_k_weights, -1)
         y = self.switch_glu(x, top_k_indices)
 
-        return (w * y).sum(-2)
+        e = (w * y).sum(-2)
+        if self.sharding_group is not None:
+            e = mx.distributed.all_sum(e, group=self.sharding_group)
+        return e
 
 
 class DecoderLayer(nn.Module):

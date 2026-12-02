@@ -5,8 +5,10 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gemma4_text import checkpoint
 from mlx_lm.models.gemma4_text.config import ModelArgs
@@ -15,9 +17,11 @@ from mlx_lm.models.gemma4_text.layers import DecoderLayer
 __all__ = [
     "Gemma4TextModel",
     "Model",
+    "check_shardable",
     "logit_softcap",
     "make_cache",
     "moe_quant_predicate",
+    "shard_layers",
 ]
 
 
@@ -26,7 +30,7 @@ def _complete_square(x2, y2, xy):
     return x2 + mx.expand_dims(y2, -1) - 2 * xy
 
 
-class Gemma4TextModel(nn.Module):
+class Gemma4TextModel(PipelineMixin, nn.Module):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.config = config
@@ -78,6 +82,13 @@ class Gemma4TextModel(nn.Module):
             for j in range(M, N):
                 self.previous_kvs[j] = kvs_by_type[self.layers[j].layer_type]
 
+    def pipeline(self, group, split=None):
+        super().pipeline(group, split)
+        for j in range(self.start_idx, self.end_idx):
+            src = self.previous_kvs[j]
+            if src != j and not (self.start_idx <= src < self.end_idx):
+                raise ValueError("Split cannot cut into KV shared layer")
+
     def __call__(
         self,
         inputs: mx.array = None,
@@ -91,6 +102,9 @@ class Gemma4TextModel(nn.Module):
         h = input_embeddings
         h = h * self.embed_scale
 
+        pipeline_rank = self.pipeline_rank
+        pipeline_size = self.pipeline_size
+
         # Get the extra inputs per layer if we have per layer embeddings
         if self.hidden_size_per_layer_input:
             if per_layer_inputs is None:
@@ -98,30 +112,40 @@ class Gemma4TextModel(nn.Module):
             per_layer_inputs = self._project_per_layer_inputs(h, per_layer_inputs)
         if per_layer_inputs is not None:
             per_layer_inputs = [
-                per_layer_inputs[:, :, i, :] for i, _ in enumerate(self.layers)
+                per_layer_inputs[:, :, i, :]
+                for i in range(
+                    self.start_idx, self.start_idx + len(self.pipeline_layers)
+                )
             ]
         else:
-            per_layer_inputs = [None] * len(self.layers)
+            per_layer_inputs = [None] * len(self.pipeline_layers)
 
         # Make the kv cache list, be sure to append None for all the shared kv
         # layers
         if cache is None:
-            cache = [None] * len(self.layers)
+            cache = [None] * len(self.pipeline_layers)
         else:
-            cache = cache + [None] * (len(self.layers) - len(cache))
+            cache = cache + [None] * (len(self.pipeline_layers) - len(cache))
+
+        masks = self._make_masks(h, cache)
+
+        # Receive from the previous process in the pipeline
+        if pipeline_rank < pipeline_size - 1:
+            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
+
+        intermediates = [(None, None)] * len(self.layers)
 
         # Apply each layer. We save all intermediate kvs and offset and grab
         # the previous one for the shared kv layers.
-        masks = self._make_masks(h, cache)
-        intermediates = [(None, None)] * len(self.layers)
         for idx, (layer, c, mask, prev_idx, per_layer_input) in enumerate(
             zip(
-                self.layers,
+                self.pipeline_layers,
                 cache,
                 masks,
-                self.previous_kvs,
+                self.previous_kvs[self.start_idx : self.end_idx],
                 per_layer_inputs,
-            )
+            ),
+            self.start_idx,
         ):
             kvs, offset = intermediates[prev_idx]
 
@@ -136,6 +160,15 @@ class Gemma4TextModel(nn.Module):
 
             intermediates[idx] = (kvs, offset)
 
+        # Send to the next process in the pipeline
+        if pipeline_rank != 0:
+            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
+            if cache[-1] is not None:
+                cache[-1].keys = mx.depends(cache[-1].keys, h)
+
+        # Broadcast h while keeping it in the graph
+        if pipeline_size > 1:
+            h = mx.distributed.all_gather(h)[: h.shape[0]]
         return self.norm(h)
 
     def _get_per_layer_inputs(
@@ -200,7 +233,7 @@ class Gemma4TextModel(nn.Module):
     def _make_masks(self, h, cache):
         mask = {}
         masks = []
-        for l, c in zip(self.layers, cache):
+        for l, c in zip(self.pipeline_layers, cache):
             if l.layer_type not in mask:
                 if l.layer_type == "full_attention":
                     mask["full_attention"] = create_attention_mask(h, c)
@@ -224,16 +257,85 @@ def moe_quant_predicate(path, _):
     return True
 
 
-def make_cache(args: ModelArgs):
-    """A cache for each layer before the KV-shared ones, which reuse earlier caches."""
+def make_cache(args: ModelArgs, start_idx: int = 0, end_idx: Optional[int] = None):
+    """A cache for each layer before the KV-shared ones, which reuse earlier caches.
+
+    `start_idx` and `end_idx` select the layers of one pipeline stage.
+    """
     first_kv_shared = args.num_hidden_layers - args.num_kv_shared_layers
+    end_idx = first_kv_shared if end_idx is None else min(end_idx, first_kv_shared)
     caches = []
-    for i in range(first_kv_shared):
+    for i in range(start_idx, end_idx):
         if args.layer_types[i] == "full_attention":
             caches.append(KVCache())
         else:
             caches.append(RotatingKVCache(max_size=args.sliding_window, keep=0))
     return caches
+
+
+def shard_layers(layers, group: mx.distributed.Group):
+    """Shard the decoder layers for tensor parallelism."""
+    N = group.size()
+    for layer in layers:
+        # Shard the self attention
+        layer.self_attn.q_proj = shard_linear(
+            layer.self_attn.q_proj, "all-to-sharded", group=group
+        )
+        if layer.self_attn.has_kv:
+            layer.self_attn.k_proj = shard_linear(
+                layer.self_attn.k_proj, "all-to-sharded", group=group
+            )
+        if layer.self_attn.has_kv and not layer.self_attn.use_k_eq_v:
+            layer.self_attn.v_proj = shard_linear(
+                layer.self_attn.v_proj, "all-to-sharded", group=group
+            )
+        layer.self_attn.o_proj = shard_linear(
+            layer.self_attn.o_proj, "sharded-to-all", group=group
+        )
+        layer.self_attn.n_heads //= N
+        layer.self_attn.n_kv_heads //= N
+
+        # Shard the dense MLP
+        layer.mlp.gate_proj = shard_linear(
+            layer.mlp.gate_proj, "all-to-sharded", group=group
+        )
+        layer.mlp.down_proj = shard_linear(
+            layer.mlp.down_proj, "sharded-to-all", group=group
+        )
+        layer.mlp.up_proj = shard_linear(
+            layer.mlp.up_proj, "all-to-sharded", group=group
+        )
+
+        # Shard the experts in place. The experts sum the partial results
+        # themselves. The router stays replicated.
+        if layer.enable_moe:
+            layer.experts.sharding_group = group
+            shard_inplace(
+                layer.experts.switch_glu.gate_proj, "all-to-sharded", group=group
+            )
+            shard_inplace(
+                layer.experts.switch_glu.down_proj, "sharded-to-all", group=group
+            )
+            shard_inplace(
+                layer.experts.switch_glu.up_proj, "all-to-sharded", group=group
+            )
+
+
+def check_shardable(args: ModelArgs, group: mx.distributed.Group):
+    """Raise a ValueError if a sharded size does not divide by the group size."""
+    N = group.size()
+    checks = {
+        "num_attention_heads": args.num_attention_heads,
+        "num_key_value_heads": args.num_key_value_heads,
+        "intermediate_size": args.intermediate_size,
+    }
+    if args.attention_k_eq_v and args.num_global_key_value_heads:
+        checks["num_global_key_value_heads"] = args.num_global_key_value_heads
+    if args.enable_moe_block:
+        checks["moe_intermediate_size"] = args.moe_intermediate_size
+    for name, value in checks.items():
+        if value % N != 0:
+            raise ValueError(f"{name}={value} must be divisible by {N}")
 
 
 class Model(nn.Module):
@@ -277,10 +379,15 @@ class Model(nn.Module):
 
     @property
     def layers(self):
-        return self.model.layers
+        return self.model.pipeline_layers
+
+    def shard(self, group: Optional[mx.distributed.Group] = None):
+        group = group or mx.distributed.init()
+        check_shardable(self.args, group)
+        shard_layers(self.model.layers, group)
 
     def make_cache(self):
-        return make_cache(self.args)
+        return make_cache(self.args, self.model.start_idx, self.model.end_idx)
 
     @property
     def head_dim(self):
