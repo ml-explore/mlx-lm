@@ -12,6 +12,7 @@ from mlx_lm.models import (
     afm7,
     deepseek_v32,
     deepseek_v41,
+    gemma3n,
     glm_moe_dsa,
     iquestloopcoder,
     llama4,
@@ -22,7 +23,6 @@ from mlx_lm.models import (
     nemotron_nas,
     qwen4_exp,
 )
-from tests.test_cache import tiny_gemma3n
 
 # DeepSeek sparse attention: latent keys of 32 dims and rope keys of 8, and an
 # indexer that keeps 4 keys per query once there are more. Prefill of one
@@ -148,6 +148,45 @@ def tiny_deepseek_v41() -> nn.Module:
         candidate_block_size=2,
     )
     return deepseek_v41.Model(args)
+
+
+def tiny_gemma3n() -> nn.Module:
+    # Layers 2 and 3 reuse the keys and values of layers 0 and 1.
+    args = gemma3n.ModelArgs(
+        model_type="gemma3n",
+        text_config={
+            "model_type": "gemma3n",
+            "hidden_size": 32,
+            "num_hidden_layers": 4,
+            "intermediate_size": 64,
+            "num_attention_heads": 2,
+            "head_dim": 16,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 64,
+            "num_key_value_heads": 1,
+            "num_kv_shared_layers": 2,
+            "vocab_size_per_layer_input": 64,
+            "sliding_window": 4,
+            "max_position_embeddings": 128,
+            "rope_local_base_freq": 1.0,
+            "rope_theta": 1000.0,
+            "final_logit_softcapping": 1.0,
+            "layer_types": [
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            "activation_sparsity_pattern": [0.0, 0.0, 0.0, 0.0],
+            "hidden_size_per_layer_input": 8,
+            "altup_num_inputs": 1,
+            "altup_coef_clip": 1.0,
+            "altup_correct_scale": True,
+            "altup_active_idx": 0,
+            "laurel_rank": 4,
+        },
+    )
+    return gemma3n.Model(args)
 
 
 def tiny_glm_moe_dsa() -> nn.Module:
