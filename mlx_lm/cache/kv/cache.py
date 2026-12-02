@@ -79,10 +79,6 @@ class TokenCacheHandle(LayerCacheHandle):
     def offset(self) -> mx.array:
         return self._offset
 
-    @property
-    def starts(self) -> tuple[int, ...]:
-        return self._starts
-
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
         return self._storage.write(
             rows,
@@ -91,15 +87,40 @@ class TokenCacheHandle(LayerCacheHandle):
             positions=self._positions,
         )
 
+    def _written(self) -> Any:
+        """What ``update_and_fetch`` returned in this forward."""
+        if self._fetched is None:
+            raise ValueError("Nothing was written in this forward yet.")
+        return self._fetched
+
 
 class TokenCache(LayerCache):
-    """A layer cache over one token storage."""
+    """A layer cache over one token storage, with handles of ``_handle_class``."""
+
+    _handle_class: type[TokenCacheHandle]
 
     def __init__(self, *, window: int | None, storage: TokenStorage):
         super().__init__()
         # The layer's window; a cap may make the storage's smaller.
         self._window = window
         self._storage = storage
+
+    def handle(
+        self,
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        offset: mx.array,
+        positions: mx.array,
+    ) -> TokenCacheHandle:
+        return self._handle_class(
+            self._storage,
+            window=self._window,
+            starts=starts,
+            num_tokens=num_tokens,
+            offset=offset,
+            positions=positions,
+        )
 
     @property
     def storage(self) -> TokenStorage:
@@ -118,9 +139,7 @@ class KVCacheHandle(TokenCacheHandle):
         return self._fetched
 
     def keys_and_values(self) -> tuple[Encoded, Encoded]:
-        if self._fetched is None:
-            raise ValueError("No keys and values were written in this forward yet.")
-        return self._fetched
+        return self._written()
 
     def attention(
         self,
@@ -140,6 +159,8 @@ class KVCacheHandle(TokenCacheHandle):
 
 class KVCache(TokenCache):
     """The keys and values of an attention layer, in one token storage."""
+
+    _handle_class = KVCacheHandle
 
     def __init__(
         self,
@@ -161,23 +182,6 @@ class KVCache(TokenCache):
         )
         super().__init__(window=window, storage=storage)
 
-    def handle(
-        self,
-        *,
-        starts: tuple[int, ...],
-        num_tokens: int,
-        offset: mx.array,
-        positions: mx.array,
-    ) -> KVCacheHandle:
-        return KVCacheHandle(
-            self._storage,
-            window=self._window,
-            starts=starts,
-            num_tokens=num_tokens,
-            offset=offset,
-            positions=positions,
-        )
-
 
 class RawKVCacheHandle(TokenCacheHandle):
     """A forward's view of a raw KV cache: the keys and values as written,
@@ -190,19 +194,15 @@ class RawKVCacheHandle(TokenCacheHandle):
         # Rows kept as written are one array each.
         (stored_keys,) = rows["keys"]
         (stored_values,) = rows["values"]
-        self._fetched = stored_keys, stored_values
-        return self._fetched
-
-    def keys_and_values(self) -> tuple[mx.array, mx.array]:
-        if self._fetched is None:
-            raise ValueError("No keys and values were written in this forward yet.")
-        return self._fetched
+        return stored_keys, stored_values
 
 
 class RawKVCache(TokenCache):
     """The keys and values of a layer that reads them itself, not through
     ``attention``: kept raw, as written, so a storage that would encode them is
     refused."""
+
+    _handle_class = RawKVCacheHandle
 
     def __init__(
         self,
@@ -231,23 +231,6 @@ class RawKVCache(TokenCache):
             )
 
         super().__init__(window=window, storage=storage)
-
-    def handle(
-        self,
-        *,
-        starts: tuple[int, ...],
-        num_tokens: int,
-        offset: mx.array,
-        positions: mx.array,
-    ) -> RawKVCacheHandle:
-        return RawKVCacheHandle(
-            self._storage,
-            window=self._window,
-            starts=starts,
-            num_tokens=num_tokens,
-            offset=offset,
-            positions=positions,
-        )
 
 
 class KeyCacheHandle(TokenCacheHandle):
@@ -291,9 +274,7 @@ class KeyCacheHandle(TokenCacheHandle):
     @property
     def keys(self) -> Encoded:
         """What ``update_and_fetch`` returned in this forward, for ties."""
-        if self._fetched is None:
-            raise ValueError("No keys were written in this forward yet.")
-        return self._fetched
+        return self._written()
 
     @property
     def num_keys(self) -> int:
@@ -304,6 +285,8 @@ class KeyCacheHandle(TokenCacheHandle):
 
 class KeyCache(TokenCache):
     """The keys a layer reads itself, such as a sparse indexer's, without values."""
+
+    _handle_class = KeyCacheHandle
 
     def __init__(
         self,
@@ -317,23 +300,6 @@ class KeyCache(TokenCache):
             rows={"keys": ShapeDtype((num_heads, key_dim), dtype=dtype)}, window=None
         )
         super().__init__(window=None, storage=storage)
-
-    def handle(
-        self,
-        *,
-        starts: tuple[int, ...],
-        num_tokens: int,
-        offset: mx.array,
-        positions: mx.array,
-    ) -> KeyCacheHandle:
-        return KeyCacheHandle(
-            self._storage,
-            window=self._window,
-            starts=starts,
-            num_tokens=num_tokens,
-            offset=offset,
-            positions=positions,
-        )
 
 
 def _keys_and_values_storage(

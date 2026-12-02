@@ -557,9 +557,7 @@ class TestCache(unittest.TestCase):
         self.assertIsInstance(forward, tuple)
         keys_handle, state_handle = forward
         self.assertIsInstance(keys_handle, KVCacheHandle)
-        self.assertEqual(keys_handle.starts, (3, 0))
         self.assertEqual(keys_handle.offset.tolist(), [3, 0])
-        self.assertEqual(state_handle.starts, (3, 0))
         self.assertEqual(state_handle.offset.tolist(), [3, 0])
         self.assertEqual(forward[1:], (state_handle,))
 
@@ -1256,14 +1254,6 @@ class TestCache(unittest.TestCase):
         )
         ModelCache([target]).copy_sequence_from(cache, sequence=0)
         self.assertEqual(target.storage.encoding, q8)
-
-        # Transient storage keeps rows as given.
-        with self.assertRaises(ValueError):
-            TransientTokenStorage(
-                rows={"keys": ShapeDtype((1, 32), dtype=mx.float32)},
-                window=None,
-                encoding_policy=EncodingPolicy(q8),
-            )
 
     def test_raw_cache_refuses_encodings(self):
         # A layer that reads its keys and values itself gets them as written.

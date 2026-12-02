@@ -1,18 +1,22 @@
 # Copyright © 2026 Apple Inc.
 
 from mlx_lm.cache.io import load_sequence, read_metadata, save_sequence
-from mlx_lm.cache.kv import (
-    DenseTokenStorage,
-    Encoding,
-    EncodingPolicy,
-    IdentityEncoding,
+from mlx_lm.cache.kv.cache import (
     KeyCache,
     KeyCacheHandle,
     KVCache,
     KVCacheHandle,
-    QuantizedEncoding,
     RawKVCache,
     RawKVCacheHandle,
+)
+from mlx_lm.cache.kv.encodings import (
+    Encoding,
+    EncodingPolicy,
+    IdentityEncoding,
+    QuantizedEncoding,
+)
+from mlx_lm.cache.kv.storage import (
+    DenseTokenStorage,
     TokenStorageFactory,
     TransientTokenStorage,
     make_token_storage,

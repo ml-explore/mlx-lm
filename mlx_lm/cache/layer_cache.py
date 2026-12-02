@@ -10,6 +10,7 @@ __all__ = [
     "Mask",
     "ShapeDtype",
     "check_array",
+    "append_zeros",
     "LayerCacheHandle",
     "Storage",
     "LayerCache",
@@ -35,6 +36,16 @@ def check_array(
             f"Expected {name} of shape {shape} and {dtype}, "
             f"not {tuple(array.shape)} and {array.dtype}."
         )
+
+
+def append_zeros(array: mx.array, count: int, *, axis: int) -> mx.array:
+    """``array`` with ``count`` zeros after it along ``axis``, in a new buffer."""
+    shape = list(array.shape)
+    shape[axis] = count
+    zeros = mx.zeros(shape, array.dtype)
+    if array.shape[axis] == 0:
+        return zeros
+    return mx.concatenate([array, zeros], axis=axis)
 
 
 class LayerCacheHandle(abc.ABC):

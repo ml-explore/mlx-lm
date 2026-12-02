@@ -67,14 +67,7 @@ class ModelCache:
         self._check_contents(contents, length=length, longest=longest)
 
         sequence = self.allocate_sequence()
-        try:
-            self._write_contents(sequence, contents, length=length, longest=longest)
-        except Exception:
-            self.free_sequences((sequence,))
-            raise
-
-        self._lengths = (*self._lengths[:sequence], length)
-        self._longest = (*self._longest[:sequence], longest)
+        self._write((sequence,), [(contents, length, longest)])
         return sequence
 
     def copy_sequences_from(
@@ -82,17 +75,9 @@ class ModelCache:
     ) -> range:
         """Copy ``source``'s ``sequences``, which may repeat, after the others;
         returns their indices."""
-        sequences = tuple(sequences)
-        copies = self._read_copies(source, sequences)
-
-        targets = self.allocate_sequences(num_sequences=len(sequences))
-        try:
-            self._write_copies(
-                targets, source=source, sequences=sequences, copies=copies
-            )
-        except Exception:
-            self.free_sequences(tuple(targets))
-            raise
+        copies = self._read_copies(source, tuple(sequences))
+        targets = self.allocate_sequences(num_sequences=len(copies))
+        self._write(targets, copies)
         return targets
 
     def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
@@ -115,15 +100,7 @@ class ModelCache:
         for target in targets:
             if not 0 <= target < self.num_sequences:
                 raise ValueError(f"The cache has no sequence {target}.")
-        copies = self._read_copies(source, sequences)
-
-        try:
-            self._write_copies(
-                targets, source=source, sequences=sequences, copies=copies
-            )
-        except Exception:
-            self.free_sequences(targets)
-            raise
+        self._write(targets, self._read_copies(source, sequences))
 
     def read_sequence(self, sequence: int) -> tuple[Any, ...]:
         """What each storage keeps of ``sequence``."""
@@ -283,50 +260,48 @@ class ModelCache:
         for storage, part in zip(self._storages, contents, strict=True):
             storage.check_sequence(part, length=length, longest=longest)
 
-    def _write_contents(
-        self, sequence: int, contents: Sequence[Any], *, length: int, longest: int
-    ) -> None:
-        for storage, part in zip(self._storages, contents, strict=True):
-            storage.write_sequence(
-                sequence, contents=part, length=length, longest=longest
-            )
-
     def _read_copies(
         self, source: "ModelCache", sequences: tuple[int, ...]
-    ) -> list[tuple[Any, ...]]:
-        """What the storages of ``source`` keep of each of ``sequences``, checked
-        against the storages here."""
+    ) -> list[tuple[Sequence[Any], int, int]]:
+        """The contents, length and longest of each of ``source``'s
+        ``sequences``, checked against the storages here."""
         for sequence in sequences:
             if not 0 <= sequence < source.num_sequences:
                 raise ValueError(f"The source has no sequence {sequence}.")
 
         # Every read before any write: the source may be this cache.
-        copies = [source.read_sequence(sequence) for sequence in sequences]
-        for sequence, contents in zip(sequences, copies, strict=True):
-            self._check_contents(
-                contents,
-                length=source.lengths[sequence],
-                longest=source.longest[sequence],
+        copies = [
+            (
+                source.read_sequence(sequence),
+                source.lengths[sequence],
+                source.longest[sequence],
             )
+            for sequence in sequences
+        ]
+        for contents, length, longest in copies:
+            self._check_contents(contents, length=length, longest=longest)
         return copies
 
-    def _write_copies(
-        self,
-        targets: Sequence[int],
-        *,
-        source: "ModelCache",
-        sequences: tuple[int, ...],
-        copies: list[tuple[Any, ...]],
+    def _write(
+        self, targets: Sequence[int], contents: Sequence[tuple[Sequence[Any], int, int]]
     ) -> None:
-        """Make each of ``targets`` hold the copy in the same place of ``copies``,
-        of the ``source`` sequence in the same place of ``sequences``."""
+        """Make each of ``targets`` hold the contents, length and longest in the
+        same place of ``contents``; a failed write frees the targets."""
         if not targets:
             return
 
+        try:
+            for target, (parts, length, most) in zip(targets, contents, strict=True):
+                for storage, part in zip(self._storages, parts, strict=True):
+                    storage.write_sequence(
+                        target, contents=part, length=length, longest=most
+                    )
+        except Exception:
+            self.free_sequences(tuple(targets))
+            raise
+
         lengths, longest = list(self._lengths), list(self._longest)
-        for target, sequence, contents in zip(targets, sequences, copies, strict=True):
-            length, most = source.lengths[sequence], source.longest[sequence]
-            self._write_contents(target, contents, length=length, longest=most)
+        for target, (_, length, most) in zip(targets, contents, strict=True):
             lengths[target] = length
             longest[target] = most
         self._lengths, self._longest = tuple(lengths), tuple(longest)

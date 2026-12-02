@@ -10,6 +10,7 @@ from mlx_lm.cache.layer_cache import (
     LayerCacheHandle,
     ShapeDtype,
     Storage,
+    append_zeros,
     check_array,
 )
 
@@ -26,14 +27,9 @@ class StateStorage(Storage):
         self._states = [mx.zeros((0, *state.shape), state.dtype) for state in states]
 
     def allocate_sequences(self, num_sequences: int) -> None:
-        states = []
-        for state in self._states:
-            added = mx.zeros((num_sequences, *state.shape[1:]), state.dtype)
-            if state.shape[0] == 0:
-                states.append(added)
-            else:
-                states.append(mx.concatenate([state, added]))
-        self._states = states
+        self._states = [
+            append_zeros(state, num_sequences, axis=0) for state in self._states
+        ]
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         indices = mx.array(sequences, dtype=mx.int32)
@@ -93,12 +89,9 @@ class StateCacheHandle(LayerCacheHandle):
     lengths = None
     left_padding = None
 
-    def __init__(
-        self, storage: StateStorage, *, starts: tuple[int, ...], offset: mx.array
-    ):
+    def __init__(self, storage: StateStorage, *, offset: mx.array):
         super().__init__()
         self._storage = storage
-        self._starts = starts
         self._offset = offset
 
     def __getitem__(self, index: int) -> mx.array:
@@ -121,10 +114,6 @@ class StateCacheHandle(LayerCacheHandle):
     def offset(self) -> mx.array:
         return self._offset
 
-    @property
-    def starts(self) -> tuple[int, ...]:
-        return self._starts
-
 
 class StateCache(LayerCache):
     """Arrays a layer replaces at every forward, such as GDN states."""
@@ -141,8 +130,8 @@ class StateCache(LayerCache):
         offset: mx.array,
         positions: mx.array,
     ) -> StateCacheHandle:
-        del num_tokens, positions
-        return StateCacheHandle(self._storage, starts=starts, offset=offset)
+        del starts, num_tokens, positions
+        return StateCacheHandle(self._storage, offset=offset)
 
     @property
     def storage(self) -> StateStorage:

@@ -63,16 +63,12 @@ class Llama4TextModel(nn.Module):
                 return same_chunk
             return mask & same_chunk
 
-        # The legacy caches, or none.
-        if first is not None:
-            for idx, c in enumerate(cache):
-                if (idx + 1) % 4 != 0:
-                    c.maybe_trim_front()
-            start = first.start_position
-            offset = first.offset
-        else:
-            start = 0
-            offset = 0
+        # The legacy caches.
+        for idx, c in enumerate(cache):
+            if (idx + 1) % 4 != 0:
+                c.maybe_trim_front()
+        start = first.start_position
+        offset = first.offset
         end = offset + num_queries
         linds = mx.arange(start, end)
         rinds = mx.arange(offset, end)[:, None]
