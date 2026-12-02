@@ -336,7 +336,8 @@ class DenseTokenStorage(TokenStorage):
     ) -> None:
         decoded = self._checked_rows(contents, length=length, longest=longest)
 
-        self._apply_policy(length)
+        # The encoding stays after a rollback, so follow the longest.
+        self._apply_policy(longest)
         rows = contents.rows
         if contents.encoding != self._encoding:
             rows = tuple(

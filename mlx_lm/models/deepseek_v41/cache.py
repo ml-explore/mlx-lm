@@ -68,11 +68,15 @@ class CompressedStorage(Storage):
         return dataclasses.replace(self.sequence)
 
     def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
-        del length, longest
+        del longest
         if not isinstance(contents, CompressedSequence):
             raise ValueError(
                 "A compressed storage takes a CompressedSequence, not "
                 f"{type(contents).__name__}."
+            )
+        if contents.offset != length:
+            raise ValueError(
+                f"The sequence has seen {contents.offset} positions, not {length}."
             )
 
     def write_sequence(
