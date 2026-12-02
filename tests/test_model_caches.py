@@ -57,6 +57,11 @@ NUM_TOKEN_IDS = 32
 # Packages with a stopgap cache of their own: it holds one sequence, so they
 # can't decode in a batch, and refuses an encoding it can't keep.
 OWN_CACHE = frozenset({"deepseek_v41"})
+# Packages whose sparse attention picks key columns, which a capped ring
+# reorders: they refuse a max_kv_size cap.
+SPARSE_ATTENTION = frozenset(
+    {"deepseek_v32", "glm_moe_dsa", "minimax_m3_vl", "qwen4_exp"}
+)
 # Packages whose layers read their cached keys or values themselves, not through
 # the handle (MLA's latents and rope keys; softcapping, block-sparse, float32
 # or tiled attention): their RawKVCache keeps them as written and refuses an
@@ -237,6 +242,14 @@ class TestModelCaches(unittest.TestCase):
                             model.create_cache(token_storage=token_storage)
                     else:
                         model.create_cache(token_storage=token_storage)
+
+    def test_sparse_attention_refuses_caps(self) -> None:
+        token_storage = functools.partial(DenseTokenStorage, max_kv_size=8)
+        for group in GROUPS:
+            for package, build in group.TINY_MODELS.items():
+                if package in SPARSE_ATTENTION:
+                    with self.subTest(package=package), self.assertRaises(ValueError):
+                        build().create_cache(token_storage=token_storage)
 
     def test_every_package_is_listed_once(self) -> None:
         listed = sorted(

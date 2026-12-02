@@ -22,7 +22,7 @@ class PrefixCache:
     kept prefix. Past ``max_sequences`` or ``max_bytes``, the oldest go first,
     from the earliest kind in ``eviction_order`` that holds at least as many as
     the next. Over ``group`` the ranks agree on sizes and rollback limits, so
-    that they keep the same."""
+    that they keep the same. Use one cache configuration per PrefixCache."""
 
     def __init__(
         self,
@@ -287,24 +287,40 @@ class TokenTrie:
         self, tokens: tuple[int, ...], *, max_rollback: int | None
     ) -> "TrieMatch | None":
         """The kept copy that serves the most of ``tokens``: the longest kept
-        prefix of them, or a longer copy through more of them that rolls back to
-        those within ``max_rollback`` tokens, any with None."""
+        prefix of them that rolls back far enough, or a longer copy, on the path
+        or a branch off it, that rolls back to the tokens it shares within
+        ``max_rollback``, any with None."""
         node = self._root
+        path = [node]
         match = None
         common = 0
         while True:
-            if node.entry is not None:
-                match = TrieMatch(tokens=node.tokens, entry=node.entry, length=common)
+            entry = node.entry
+            if entry is not None and (
+                max_rollback is None or entry.longest - common <= max_rollback
+            ):
+                match = TrieMatch(tokens=node.tokens, entry=entry, length=common)
             if common == len(tokens) or tokens[common] not in node.children:
                 break
             node = node.children[tokens[common]]
+            path.append(node)
             common += 1
 
+        # Deepest first; a branch the prompt goes on was searched one deeper.
         served = match.length if match is not None else 0
-        if common > served and (max_rollback is None or max_rollback > 0):
-            longer = _nearest(node, common=common, max_rollback=max_rollback)
-            if longer is not None:
-                return longer
+        if max_rollback is None or max_rollback > 0:
+            for depth in range(common, served, -1):
+                excluded = path[depth + 1] if depth < common else None
+                if excluded is not None and len(path[depth].children) == 1:
+                    continue
+                longer = _nearest(
+                    path[depth],
+                    common=depth,
+                    max_rollback=max_rollback,
+                    exclude=excluded,
+                )
+                if longer is not None:
+                    return longer
         return match
 
 
@@ -360,12 +376,17 @@ def _agreed_max_rollback(
 
 
 def _nearest(
-    node: TrieNode, *, common: int, max_rollback: int | None
+    node: TrieNode,
+    *,
+    common: int,
+    max_rollback: int | None,
+    exclude: TrieNode | None = None,
 ) -> TrieMatch | None:
-    """The nearest copy kept below ``node``, ``common`` tokens deep, that rolls
-    back to those within ``max_rollback`` tokens, any with None."""
-    level = [node]
-    depth = 0
+    """The nearest copy kept below ``node``, ``common`` tokens deep and not under
+    ``exclude``, that rolls back to those within ``max_rollback`` tokens, any
+    with None."""
+    level = [child for child in node.children.values() if child is not exclude]
+    depth = 1
     # A copy deeper than the limit rolls back further.
     while level and (max_rollback is None or depth <= max_rollback):
         next_level = []

@@ -2038,6 +2038,32 @@ class TestPrefixCache(unittest.TestCase):
         self.assertEqual(store.restore(range(5), cache=self.windowed_cache(4)), (0, 5))
         self.assertEqual(store.restore(range(5), cache=self.windowed_cache(0)), (0, 0))
 
+    def test_restores_from_branches_off_the_prompt(self):
+        # [1..4, 1] rolls back 1 to the 4 tokens [1..4, 2, 3, 9] shares with it.
+        store = PrefixCache()
+        for kept in ((1, 2, 3, 4, 1), (1, 2, 3, 4, 2, 3, 4, 5, 6)):
+            cache = self.windowed_cache(1)
+            cache.allocate_sequence()
+            write_zeros(cache, len(kept))
+            store.keep(kept, cache=cache, sequence=0)
+        restored = store.restore((1, 2, 3, 4, 2, 3, 9), cache=self.windowed_cache(1))
+        self.assertEqual(restored, (0, 4))
+
+    def test_restores_skip_copies_kept_with_more_rollback_room(self):
+        # Kept after rolling back 3, [1..5] restores only where 3 more fit.
+        store = PrefixCache()
+        cache = self.windowed_cache(4)
+        cache.allocate_sequence()
+        write_zeros(cache, 8)
+        cache.rollback((3,))
+        store.keep((1, 2, 3, 4, 5), cache=cache, sequence=0)
+        self.assertEqual(
+            store.restore((1, 2, 3, 4, 5), cache=self.windowed_cache(0)), (0, 0)
+        )
+        self.assertEqual(
+            store.restore((1, 2, 3, 4, 5), cache=self.windowed_cache(4)), (0, 5)
+        )
+
     def test_restores_skip_copies_that_roll_back_too_far(self):
         # Kept after a rollback, [1..6] would roll back 3 to serve [1..5, 7]; the
         # deeper [1..5, 9, 9] rolls back 2, as far as the cache does.
