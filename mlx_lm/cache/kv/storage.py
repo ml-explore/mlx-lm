@@ -788,7 +788,6 @@ class Ring:
 def _map_rows(
     function: Callable[[mx.array], mx.array], rows: dict[str, Encoded]
 ) -> dict[str, Encoded]:
-    """``rows`` with ``function`` applied to each stored array."""
     return {
         name: tuple(function(array) for array in encoded)
         for name, encoded in rows.items()
