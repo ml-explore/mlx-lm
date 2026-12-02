@@ -4,13 +4,16 @@
 An example of a multi-turn chat with prompt caching.
 """
 
-from mlx_lm import generate, load
-from mlx_lm.models.cache import load_prompt_cache, make_prompt_cache, save_prompt_cache
+import json
 
-model, tokenizer = load("mlx-community/Mistral-7B-Instruct-v0.3-4bit")
+from mlx_lm import generate, load
+from mlx_lm.cache import load_sequence, save_sequence
+
+model_path = "mlx-community/Mistral-7B-Instruct-v0.3-4bit"
+model, tokenizer = load(model_path)
 
 # Make the initial prompt cache for the model
-prompt_cache = make_prompt_cache(model)
+prompt_cache = model.create_cache()
 
 # User turn
 prompt = "Hi my name is <Name>."
@@ -46,8 +49,15 @@ response = generate(
     prompt_cache=prompt_cache,
 )
 
-# Save the prompt cache to disk to reuse it at a later time
-save_prompt_cache("mistral_prompt.safetensors", prompt_cache)
+# Save the prompt cache to disk to reuse it at a later time; with this metadata,
+# mlx_lm.generate --prompt-cache-file takes the file too
+metadata = {
+    "model": model_path,
+    "tokenizer_config": "{}",
+    "token_storage": json.dumps({"max_kv_size": None, "bits": None}),
+}
+save_sequence(prompt_cache, "mistral_prompt.safetensors", sequence=0, metadata=metadata)
 
 # Load the prompt cache from disk
-prompt_cache = load_prompt_cache("mistral_prompt.safetensors")
+prompt_cache = model.create_cache()
+load_sequence(prompt_cache, "mistral_prompt.safetensors")

@@ -49,28 +49,6 @@ class StoredTokens:
     rows: tuple[dict[str, Encoded], ...]
     encoding: Encoding
 
-    def prefix(self, length: int) -> "StoredTokens":
-        """The rows of the first ``length`` positions, from a storage that keeps
-        every position."""
-        if self.ranges and (len(self.ranges) != 1 or self.ranges[0][0] != 0):
-            raise ValueError(f"Rows of positions {self.ranges} aren't every position.")
-        stop = self.ranges[0][1] if self.ranges else 0
-        if not 0 <= length <= stop:
-            raise ValueError(
-                f"Rows of positions {self.ranges} hold no prefix of {length} tokens."
-            )
-        if length == 0:
-            return StoredTokens(ranges=(), rows=(), encoding=self.encoding)
-
-        (rows,) = self.rows
-        prefix_rows = {
-            name: tuple(array[:, :, :length] for array in encoded)
-            for name, encoded in rows.items()
-        }
-        return StoredTokens(
-            ranges=((0, length),), rows=(prefix_rows,), encoding=self.encoding
-        )
-
 
 class TokenStorage(Storage):
     """Rows per sequence along a position axis: named arrays of [heads, width]
