@@ -93,7 +93,6 @@ class TokenCacheHandle(LayerCacheHandle):
         )
 
     def _written(self) -> Any:
-        """What ``update_and_fetch`` returned in this forward."""
         if self._fetched is None:
             raise ValueError("Nothing was written in this forward yet.")
         return self._fetched
@@ -239,8 +238,6 @@ class RawKVCache(TokenCache):
 
 
 class KeyCacheHandle(TokenCacheHandle):
-    """A forward's view of a key cache."""
-
     def update_and_fetch(self, keys: mx.array) -> Encoded:
         """Store keys [sequences, heads, tokens, key_dim]; return those the
         queries see, as stored."""

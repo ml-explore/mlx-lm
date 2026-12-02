@@ -15,7 +15,6 @@ from mlx_lm.cache.model_cache import ModelCache
 
 __all__ = ["read_metadata", "save_sequence", "load_sequence"]
 
-# The safetensors metadata key that holds the layout of the saved arrays.
 _LAYOUT_KEY = "mlx_lm.sequence"
 _VERSION = 1
 _ENCODINGS = {
@@ -25,7 +24,6 @@ _ENCODINGS = {
 
 def read_metadata(file_name: str) -> dict[str, str]:
     """The caller's metadata of a saved sequence, without reading its arrays."""
-    # Loading is lazy: it reads only the header.
     _, metadata = mx.load(file_name, return_metadata=True)
     _layout(metadata, file_name=file_name)
     return {key: value for key, value in metadata.items() if key != _LAYOUT_KEY}
@@ -156,7 +154,6 @@ def _rows_layout(part: StoredTokens) -> dict[str, Any]:
 
 
 def _encoding(name: str, fields: dict[str, Any]) -> Encoding:
-    """The encoding ``_encoding_layout`` saved."""
     if name not in _ENCODINGS:
         raise ValueError(f"Rows in {name} can't be loaded.")
     return _ENCODINGS[name](**fields)
@@ -165,7 +162,6 @@ def _encoding(name: str, fields: dict[str, Any]) -> Encoding:
 def _rows(
     storage: dict[str, Any], arrays: Mapping[str, mx.array], *, index: int
 ) -> StoredTokens:
-    """A token storage's saved rows, as ``_rows_layout`` described them."""
     rows = []
     for range_index, leaves in enumerate(storage["leaves"]):
         range_rows = {}
