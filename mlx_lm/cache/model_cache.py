@@ -159,6 +159,8 @@ class ModelCache:
     def reserve(self, length: int) -> None:
         """Make room for every sequence to hold ``length`` tokens, so that the
         forwards up to there don't grow the storages."""
+        if length < 0:
+            raise ValueError(f"A sequence holds at least 0 tokens, not {length}.")
         for storage in self._storages:
             storage.reserve(length)
 

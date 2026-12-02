@@ -1249,6 +1249,14 @@ class TestCache(unittest.TestCase):
         restored = q8.decode(stored.rows[0]["keys"])[:, :, :5]
         self.assertTrue(mx.allclose(restored, keys, atol=0.05))
 
+        # Rolled back below from_length, a copy stays in 8 bits, as its source.
+        cache.rollback([2])
+        target = KVCache(
+            num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
+        )
+        ModelCache([target]).copy_sequence_from(cache, sequence=0)
+        self.assertEqual(target.storage.encoding, q8)
+
         # Transient storage keeps rows as given.
         with self.assertRaises(ValueError):
             TransientTokenStorage(

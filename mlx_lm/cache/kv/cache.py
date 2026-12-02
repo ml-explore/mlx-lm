@@ -272,7 +272,7 @@ class KeyCacheHandle(TokenCacheHandle):
         keys]."""
         keys = tuple(array[:, :, start:stop] for array in keys)
         num_sequences, num_query_heads, num_tokens, key_dim = queries.shape
-        _, num_key_heads, _, _ = keys[0].shape
+        _, num_key_heads, num_keys, _ = keys[0].shape
         if num_query_heads % num_key_heads:
             raise ValueError(
                 f"{num_query_heads} query heads can't share {num_key_heads} key "
@@ -282,7 +282,7 @@ class KeyCacheHandle(TokenCacheHandle):
         # 8-bit keys slower than bf16.
         grouped = queries.reshape(num_sequences, num_key_heads, -1, key_dim)
         scores = self._storage.encoding.scores(grouped, keys)
-        return scores.reshape(num_sequences, num_query_heads, num_tokens, -1)
+        return scores.reshape(num_sequences, num_query_heads, num_tokens, num_keys)
 
     def decode(self, keys: Encoded) -> mx.array:
         """``keys`` as one array, for reads ``scores`` doesn't cover."""

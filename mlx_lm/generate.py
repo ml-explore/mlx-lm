@@ -340,6 +340,13 @@ def _continue_one_sequence(prompt_cache: ModelCache) -> None:
         )
 
 
+def _reserved_new_tokens(max_tokens: int) -> int:
+    """How many new tokens to make room for up front; -1 sets no maximum."""
+    if max_tokens < 0:
+        return _RESERVED_NEW_TOKENS
+    return min(max_tokens, _RESERVED_NEW_TOKENS)
+
+
 def _cache_for_forward(
     prompt_cache: ModelCache | list[Any], num_tokens: int
 ) -> ModelCacheHandle | list[Any]:
@@ -457,7 +464,7 @@ def generate_step(
                 len(input_embeddings) if input_embeddings is not None else len(prompt)
             )
             # Room for the prompt and the first new tokens.
-            num_new = min(max(max_tokens, 0), _RESERVED_NEW_TOKENS)
+            num_new = _reserved_new_tokens(max_tokens)
             prompt_cache.reserve(prompt_cache.lengths[0] + num_prompt + num_new)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
@@ -650,11 +657,7 @@ def speculative_generate_step(
                 (draft_cache, num_draft_tokens - 1),
             )
             # Room for the prompt, the first new tokens and the drafts past them.
-            num_new = (
-                len(prompt)
-                + min(max(max_tokens, 0), _RESERVED_NEW_TOKENS)
-                + num_draft_tokens
-            )
+            num_new = len(prompt) + _reserved_new_tokens(max_tokens) + num_draft_tokens
             for cache, needed in needs:
                 _continue_one_sequence(cache)
                 limit = cache.max_rollback
