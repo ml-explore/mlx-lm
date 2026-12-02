@@ -144,6 +144,10 @@ class LanguageModel(nn.Module):
         # One position offset for the whole forward pass, so KV-shared layers
         # do not read a cache their owner has already advanced.
         offset = cache[0].offset
+        # A KV-shared layer gets the keys and values of the layer whose cache it
+        # shares as an argument, which gradient checkpointing differentiates.
+        sources = set(self.layer_idx_to_cache_idx[self.first_kv_shared_layer_idx :])
+        shared_kvs = {}
         for i, layer in enumerate(self.layers):
             per_layer_input = per_layer_inputs[:, :, i, :]
 
@@ -154,13 +158,20 @@ class LanguageModel(nn.Module):
             else:
                 mask = sliding_window_mask
 
-            h = layer(
+            owner = self.layer_idx_to_cache_idx[i]
+            shared_kv = (
+                shared_kvs[owner] if layer.self_attn.is_kv_shared_layer else None
+            )
+            h, kv = layer(
                 h,
                 mask=mask,
-                cache=cache[self.layer_idx_to_cache_idx[i]],
+                cache=cache[owner],
                 per_layer_input=per_layer_input,
                 offset=offset,
+                shared_kv=shared_kv,
             )
+            if i in sources:
+                shared_kvs[i] = kv
 
         # Per-layer inputs to single output
         target_magnitude = mx.mean(h[0] ** 2, axis=-1, keepdims=True) ** 0.5

@@ -5,8 +5,9 @@ import unittest
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 
-from mlx_lm.tuner.trainer import iterate_batches
+from mlx_lm.tuner.trainer import default_loss, grad_checkpoint, iterate_batches
 
 
 class MockDistributedGroup:
@@ -305,6 +306,34 @@ class TestTunerTrainer(unittest.TestCase):
             return model._get_per_layer_inputs(None, x).sum()
 
         mx.eval(mx.grad(loss_fn)(embeddings))
+
+    def test_grad_checkpoint(self):
+        # Checkpointed layers give the plain forward's gradients, through integer
+        # positions, KV-shared layers (gemma3n) and states (qwen3_5).
+        from tests.tiny_models import special, state_caches
+
+        batch = mx.random.randint(0, 64, (2, 9), key=mx.random.key(0))
+        lengths = mx.array([[0, 8], [0, 8]])
+        for build in (
+            special.TINY_MODELS["gemma3n"],
+            state_caches.TINY_MODELS["qwen3_5"],
+        ):
+            model = build()
+            loss_and_grad = nn.value_and_grad(
+                model, lambda model: default_loss(model, batch, lengths)[0]
+            )
+            _, want = loss_and_grad(model)
+            # grad_checkpoint patches the layer class: undo it for later tests.
+            layer_type = type(model.layers[0])
+            call = layer_type.__call__
+            grad_checkpoint(model.layers[0])
+            try:
+                _, got = loss_and_grad(model)
+            finally:
+                layer_type.__call__ = call
+            pairs = zip(tree_flatten(want), tree_flatten(got), strict=True)
+            for (name, w), (_, g) in pairs:
+                self.assertTrue(mx.allclose(w, g, atol=1e-5).item(), name)
 
 
 if __name__ == "__main__":

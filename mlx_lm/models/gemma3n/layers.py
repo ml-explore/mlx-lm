@@ -2,6 +2,7 @@
 
 import math
 from functools import partial
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -73,7 +74,10 @@ class Gemma3nAttention(nn.Module):
         mask: Mask | None = None,
         cache: KVCacheHandle,
         offset: int | mx.array = 0,
-    ) -> mx.array:
+        shared_kv: tuple[Any, Any] | None = None,
+    ) -> tuple[mx.array, tuple[Any, Any]]:
+        """The output and the keys and values it attends to: for a KV-shared
+        layer, ``shared_kv``, those of the layer whose cache it shares."""
         B, L, _ = x.shape
 
         queries = self.q_proj(x)
@@ -81,8 +85,7 @@ class Gemma3nAttention(nn.Module):
         queries = self.q_norm(queries)
 
         if self.is_kv_shared_layer:
-            # For shared layers, retrieve KV from the designated cache layer
-            keys, values = cache.keys_and_values()
+            keys, values = shared_kv
 
         else:
             keys = self.k_proj(x).reshape(B, L, -1, self.head_dim)
@@ -105,7 +108,7 @@ class Gemma3nAttention(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
-        return self.o_proj(output)
+        return self.o_proj(output), (keys, values)
 
 
 @partial(mx.compile, shapeless=True)
@@ -303,18 +306,20 @@ class Gemma3nDecoderLayer(nn.Module):
         cache: KVCacheHandle,
         per_layer_input: mx.array | None = None,
         offset: int | mx.array = 0,
-    ) -> mx.array:
+        shared_kv: tuple[Any, Any] | None = None,
+    ) -> tuple[mx.array, tuple[Any, Any]]:
         predictions = self.altup.predict(x)
         active_prediction = predictions[self.config.altup_active_idx]
 
         active_prediction_normed = self.input_layernorm(active_prediction)
         laurel_output = self.laurel(active_prediction_normed)
 
-        attn = self.self_attn(
+        attn, kv = self.self_attn(
             active_prediction_normed,
             mask=mask,
             cache=cache,
             offset=offset,
+            shared_kv=shared_kv,
         )
 
         attn = self.post_attention_layernorm(attn)
@@ -342,7 +347,7 @@ class Gemma3nDecoderLayer(nn.Module):
 
         corrected_predictions[1:] = corrected_predictions[1:] + first_prediction
 
-        return corrected_predictions
+        return corrected_predictions, kv
 
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory

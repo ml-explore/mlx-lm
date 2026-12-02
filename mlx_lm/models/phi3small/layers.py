@@ -86,11 +86,19 @@ class Attention(nn.Module):
             if isinstance(cache, RawKVCacheHandle):
                 query_positions, key_positions = cache.qk_positions()
             else:
-                # Legacy caches return every row in order; the batch cache
-                # pads each sequence on the left.
+                # Legacy caches return their rows by slot: a batch cache pads
+                # each sequence on the left, and a rotating one keeps the last
+                # positions in a ring.
                 query_positions = mx.array(offset).reshape(-1, 1) + mx.arange(L)
                 key_positions = mx.arange(keys.shape[-2])[None]
-                if isinstance(cache, legacy_cache.BatchKVCache):
+                if isinstance(cache, legacy_cache.BatchRotatingKVCache):
+                    first = cache.offset[:, None] - keys.shape[-2]
+                    key_positions = first + key_positions
+                    if cache.rotated:
+                        key_positions = mx.roll(
+                            key_positions, shift=cache._idx, axis=-1
+                        )
+                elif isinstance(cache, legacy_cache.BatchKVCache):
                     key_positions = key_positions - cache.left_padding[:, None]
             output = self._block_sparse_attention(
                 queries,
@@ -142,6 +150,8 @@ class Attention(nn.Module):
 
         scores = mx.where(allowed, scores, mx.array(-float("inf"), scores.dtype))
         scores = mx.softmax(scores, axis=-1, precise=True)
+        # A padded query sees no key, and its softmax is NaN: zero it.
+        scores = mx.where(allowed, scores, mx.array(0, scores.dtype))
 
         output = scores @ values
         # TODO, uncomment when faster

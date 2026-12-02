@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.cache import (
+    IdentityEncoding,
     KeyCache,
     KeyCacheHandle,
     KVCache,
@@ -18,6 +19,7 @@ from mlx_lm.cache import (
     StateCacheHandle,
     TokenStorageFactory,
 )
+from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -43,6 +45,12 @@ _MASK64 = (1 << 64) - 1
 _GAMMA = 0x9E3779B97F4A7C15
 _M1, _M2 = 0xBF58476D1CE4E5B9, 0x94D049BB133111EB
 _PRIME_1 = 10007
+
+# The prefill top k scores this many key blocks at a time (as blocked_topk in
+# mlx_lm/layers/attention.py), so that only one block of scores is alive.
+_TOPK_KEY_BLOCK = 4096
+# The gather prefill reads the keys of this many queries at a time.
+_QUERY_BLOCK = 128
 
 
 class RMSNorm(nn.Module):
@@ -192,7 +200,14 @@ class QSAIndexer(nn.Module):
             rotary_dim, base=args.rope_theta, scale=self.compress_ratio
         )
 
-    def __call__(self, x: mx.array, *, cache: KeyCacheHandle) -> mx.array | None:
+    def __call__(
+        self, x: mx.array, *, cache: tuple[KeyCacheHandle, KeyCacheHandle]
+    ) -> tuple[mx.array, mx.array] | None:
+        """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
+        picked blocks, then the query's own partial block. None when all keys fit in
+        the budget (causal attention). ``cache`` holds the keys, then each row's
+        block key: that of the block ending at the row."""
+        key_cache, block_cache = cache
         B, S, _ = x.shape
         r = self.compress_ratio
         qk = self.index_qk_proj(x)
@@ -201,12 +216,25 @@ class QSAIndexer(nn.Module):
         # One key head (`indexer_kv_heads` is 1).
         raw_k = qk[..., split:].reshape(B, S, self.head_dim)
 
-        offset = cache.offset
+        offset = key_cache.offset
         # With left padding, each row's blocks start at its first real token.
-        pad = getattr(cache, "left_padding", None)
-        # The blocks pool the keys themselves.
-        raw_k = cache.decode(cache.update_and_fetch(raw_k[:, None]))[:, 0]
+        pad = getattr(key_cache, "left_padding", None)
+        q_pos = mx.array(offset).reshape(-1, 1) + mx.arange(S)
+        # Each query's column: its position, after the padding.
+        q_cols = q_pos if pad is None else q_pos + pad[:, None]
+        raw_k = key_cache.decode(key_cache.update_and_fetch(raw_k[:, None]))[:, 0]
         kv_len = raw_k.shape[1]
+
+        # Each new row's block key: the mean of the r rows ending at it, with RoPE
+        # at the first of them. Rows before row 0 are zeros: they are in no block.
+        window = q_cols[..., None] - (r - 1) + mx.arange(r)
+        window = mx.broadcast_to(window, (B, S, r)).reshape(B, -1, 1)
+        rows = mx.take_along_axis(raw_k, mx.maximum(window, 0), axis=1)
+        rows = mx.where(window >= 0, rows, 0).reshape(B, S, r, -1)
+        pooled = rows.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
+        block_rows = self.rope(self.k_layernorm(pooled), offset=offset - (r - 1))
+        block_rows = block_cache.update_and_fetch(block_rows[:, None])
+        block_rows = block_cache.decode(block_rows)[:, 0]
 
         # Every visible token fits in the budget: the causal mask is enough.
         if kv_len <= self.token_budget:
@@ -214,48 +242,67 @@ class QSAIndexer(nn.Module):
 
         n_blocks = kv_len // r
         if pad is None:
-            pad = mx.zeros((B,), dtype=mx.int32)
-            blocks = raw_k[:, : n_blocks * r]
+            block_keys = block_rows[:, r - 1 : n_blocks * r : r]
         else:
             # A block that runs past the buffer is never visible.
-            pos = mx.minimum(pad[:, None] + mx.arange(n_blocks * r), kv_len - 1)
-            blocks = mx.take_along_axis(raw_k, pos[..., None], axis=1)
-        pooled = blocks.reshape(B, n_blocks, r, self.head_dim)
-        pooled = pooled.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-        pooled = self.block_rope(self.k_layernorm(pooled))
+            ends = pad[:, None] + mx.arange(r - 1, n_blocks * r, r)
+            ends = mx.minimum(ends, kv_len - 1)[..., None]
+            block_keys = mx.take_along_axis(block_rows, ends, axis=1)
 
         q = self.q_layernorm(q).transpose(0, 2, 1, 3)
-        q = self.rope(q, offset=offset)
-
-        # Per block: the sum over heads of relu(q.k).
-        scores = mx.einsum(
-            "bhsd,bnd->bsnh", q.astype(mx.float32), pooled.astype(mx.float32)
-        )
-        scores = mx.maximum(scores, 0).sum(axis=-1) / math.sqrt(self.head_dim)
+        q = self.rope(q, offset=offset).astype(mx.float32)
 
         # Only blocks fully in the query's past; positions exclude the padding.
-        q_pos = mx.array(offset).reshape(-1, 1) + mx.arange(S)
-        n_complete = mx.maximum(q_pos + 1, 0) // r
-        visible = mx.arange(n_blocks) < n_complete[..., None]
-        scores = mx.where(visible, scores, -mx.inf)
+        if isinstance(offset, int):
+            n_complete = (offset + 1 + mx.arange(S)) // r
+            all_visible = offset + 1 >= n_blocks * r
+        else:
+            n_complete = mx.maximum(q_pos + 1, 0) // r
+            all_visible = False
+        n_complete = mx.broadcast_to(n_complete, (B, S))
 
+        # Top k of the sum over heads of relu(q.k). Few queries (decode, speculative
+        # verify) score all key blocks at once.
         k = min(self.block_topk, n_blocks)
-        top = mx.stop_gradient(mx.argpartition(-scores, k - 1, axis=-1)[..., :k])
-        picked = mx.take_along_axis(visible, top, axis=-1)
+        step = n_blocks if S <= 16 else max(_TOPK_KEY_BLOCK, k)
+        best = ids = None
+        for s0 in range(0, n_blocks, step):
+            kb = block_keys[:, s0 : s0 + step]
+            if best is not None:
+                kb = mx.depends(kb, best)
+            scores = q @ kb[:, None].astype(mx.float32).swapaxes(-1, -2)
+            scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
+            cols = mx.arange(s0, s0 + kb.shape[1])
+            if not all_visible:
+                scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
+            cols = mx.broadcast_to(cols, scores.shape)
+            if best is not None:
+                scores = mx.concatenate([best, scores], axis=-1)
+                cols = mx.concatenate([ids, cols], axis=-1)
+            top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+            top = mx.stop_gradient(top)
+            best = mx.take_along_axis(scores, top, axis=-1)
+            ids = mx.take_along_axis(cols, top, axis=-1)
 
-        # The tokens of the picked blocks; the others go to a dropped column.
-        tok = pad[:, None, None, None] + top[..., None] * r + mx.arange(r)
-        tok = mx.where(picked[..., None], tok, kv_len).reshape(B, S, -1)
-        keep = mx.zeros((B, S, kv_len + 1), dtype=mx.bool_)
-        keep = mx.put_along_axis(keep, tok, mx.array(True), axis=-1)[..., :kv_len]
+        # The picked blocks, then each query's own partial block (the reference's
+        # `tail`): its positions up to the query.
+        ids = mx.concatenate([ids, n_complete[..., None]], axis=-1)
+        tok = (ids[..., None] * r + mx.arange(r)).reshape(B, S, -1)
+        if pad is not None:
+            tok = tok + pad[:, None, None]
+        picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
+        valid = mx.repeat(picked, r, axis=-1) & (tok <= q_cols[..., None])
+        # The own block can run past the buffer: those positions are masked.
+        return mx.minimum(tok, kv_len - 1), mx.stop_gradient(valid)
 
-        # The reference also keeps each query's own partial block (its `tail`).
-        own_start = n_complete * r + pad[:, None]
-        cols = mx.arange(kv_len)
-        # Each query's column: its position, after the padding.
-        q_cols = (q_pos + pad[:, None])[..., None]
-        own = (cols >= own_start[..., None]) & (cols <= q_cols)
-        return (keep | own)[:, None]
+
+def _key_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:
+    """The selection as a dense mask [B, 1, S, kv_len]."""
+    B, S, _ = tok.shape
+    # The other positions go to a dropped column.
+    tok = mx.where(valid, tok, kv_len)
+    keep = mx.zeros((B, S, kv_len + 1), dtype=mx.bool_)
+    return mx.put_along_axis(keep, tok, mx.array(True), axis=-1)[:, None, :, :kv_len]
 
 
 class Attention(nn.Module):
@@ -277,17 +324,25 @@ class Attention(nn.Module):
             int(args.head_dim * args.partial_rotary_factor), base=args.rope_theta
         )
         self.indexer = QSAIndexer(args)
+        self.sparse_attention = args.sparse_attention
+        self.sparse_prefill_min_context = args.sparse_prefill_min_context
+        self.sparse_prefill_fused = args.sparse_prefill_fused
 
     def __call__(
         self,
         x: mx.array,
         *,
         mask: Mask | None = None,
-        cache: tuple[KVCacheHandle, KeyCacheHandle],
+        cache: tuple[KVCacheHandle, KeyCacheHandle, KeyCacheHandle],
     ) -> mx.array:
         B, S, _ = x.shape
-        # `cache` holds the attention keys and values, then the indexer keys.
-        kv_cache, idx_cache = cache[0], legacy_cache.key_cache_handle(cache[1])
+        # `cache` holds the attention keys and values, then the indexer's keys and
+        # block keys.
+        kv_cache = cache[0]
+        index_cache = (
+            legacy_cache.key_cache_handle(cache[1]),
+            legacy_cache.key_cache_handle(cache[2]),
+        )
         offset = kv_cache.offset
 
         q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
@@ -302,19 +357,111 @@ class Attention(nn.Module):
 
         k, v = kv_cache.update_and_fetch(k, v)
 
-        # The sparse mask is causal and has no padding: it replaces `mask`.
-        sparse = self.indexer(x, cache=idx_cache)
-        if sparse is not None:
-            mask = sparse
-        # Keep the indexer cache in the graph: within the budget nothing reads
-        # its keys.
-        kv_cache.depends_on(*idx_cache.keys)
+        selection = self.indexer(x, cache=index_cache)
+        # Keep the indexer caches in the graph: within the budget nothing reads
+        # their keys.
+        for index_keys in index_cache:
+            kv_cache.depends_on(*index_keys.keys)
 
-        out = scaled_dot_product_attention(
-            q, k, v, cache=kv_cache, scale=self.scale, mask=mask
+        # The sparse path reads the keys and values as written; quantized ones take
+        # the masked path (quantized SDPA).
+        if isinstance(kv_cache, KVCacheHandle):
+            quantized = kv_cache.encoding != IdentityEncoding()
+            keys, values = k[0], v[0]
+        else:
+            quantized = hasattr(kv_cache, "bits")
+            keys, values = (k[0], v[0]) if quantized else (k, v)
+        kv_len = keys.shape[2]
+        # Decode always reads only the picked keys. Sparse prefill supports one sequence;
+        # below its minimum context the masked path is faster.
+        sparse = (
+            selection is not None
+            and self.sparse_attention
+            and not self.training
+            and not quantized
+            and (S == 1 or (B == 1 and kv_len >= self._min_context(q, keys, values)))
         )
+
+        if sparse:
+            out = self._sparse_attention(q, keys, values, *selection)
+        else:
+            if selection is not None:
+                # The selection is causal and has no padding: it replaces `mask`.
+                mask = _key_mask(*selection, kv_len)
+            out = scaled_dot_product_attention(
+                q, k, v, cache=kv_cache, scale=self.scale, mask=mask
+            )
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _sparse_attention(
+        self,
+        q: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        tok: mx.array,
+        valid: mx.array,
+    ) -> mx.array:
+        """Attention of each query over its selected key positions only: one Metal
+        kernel at prefill if it supports the inputs, else gather + SDPA."""
+        if q.shape[2] > 1 and self.sparse_prefill_fused and not self.training:
+            idx = mx.where(valid, tok, -1).squeeze(0)  # the kernel skips -1
+            out = sparse_attention.indexed_attention(
+                q.squeeze(0), keys.squeeze(0), values.squeeze(0), idx, self.scale
+            )
+            if out is not None:
+                return out[None]
+        B, H, S, _ = q.shape
+        if S == 1:
+            # The picked rows of every kv head, [B, kv_heads, picked, head_dim]. The
+            # keys may be a slice of the buffers, which a flat view would copy.
+            rows = tok.reshape(B, 1, -1, 1)
+            k = mx.take_along_axis(keys, rows, axis=2)
+            v = mx.take_along_axis(values, rows, axis=2)
+            return mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale, mask=valid[:, None]
+            )
+        # B is 1. One SDPA call per kv head: each query is a batch entry, with the G
+        # heads as its rows. Query blocks run one after the other to keep the gathered
+        # keys small.
+        G = H // self.n_kv_heads
+        outs = []
+        for s0 in range(0, S, _QUERY_BLOCK):
+            s1 = min(S, s0 + _QUERY_BLOCK)
+            idx = tok[0, s0:s1]
+            if outs:
+                idx = mx.depends(idx, outs[-1])
+            mask = valid[0, s0:s1, None, None]
+            out = []
+            for g in range(self.n_kv_heads):
+                k = mx.take(keys[0, g], idx, axis=0)[:, None]
+                v = mx.take(values[0, g], idx, axis=0)[:, None]
+                qg = q[0, g * G : (g + 1) * G, s0:s1].transpose(1, 0, 2)[:, None]
+                out.append(
+                    mx.fast.scaled_dot_product_attention(
+                        qg, k, v, scale=self.scale, mask=mask
+                    )
+                )
+            outs.append(mx.concatenate(out, axis=2)[:, 0])
+        return mx.concatenate(outs, axis=0).transpose(1, 0, 2)[None]
+
+    def _min_context(self, q: mx.array, k: mx.array, v: mx.array) -> int:
+        """Cache length from which prefill reads only the picked keys. With the Metal
+        kernel, that is as soon as the indexer selects."""
+        if (
+            self.sparse_prefill_fused
+            and not self.training
+            and sparse_attention.supports(
+                self.n_heads,
+                self.head_dim,
+                q.dtype,
+                k.dtype,
+                v.dtype,
+                kv_heads=self.n_kv_heads,
+            )
+        ):
+            return 0
+        return self.sparse_prefill_min_context
 
 
 class MLP(nn.Module):
@@ -580,7 +727,7 @@ class DecoderLayer(nn.Module):
         *,
         mask: Mask | None = None,
         conv_mask: mx.array | None = None,
-        cache: StateCacheHandle | tuple[KVCacheHandle, KeyCacheHandle],
+        cache: StateCacheHandle | tuple[KVCacheHandle, KeyCacheHandle, KeyCacheHandle],
         ids: mx.array,
     ) -> mx.array:
         if self.ple is not None:
@@ -601,7 +748,7 @@ class DecoderLayer(nn.Module):
     ) -> LayerEntry:
         """A linear layer's deltanet states, then its PLE's conv window and
         n-gram history; an attention layer's keys and values, then its
-        indexer's keys."""
+        indexer's keys and block keys."""
         if self.layer_type == "linear_attention":
             mixer = self.linear_attn
             conv_window = (mixer.conv_kernel_size - 1, mixer.conv_dim)
@@ -625,16 +772,19 @@ class DecoderLayer(nn.Module):
             dtype=dtype,
             token_storage=token_storage,
         )
-        index_keys = KeyCache(
-            num_heads=1,
-            key_dim=attention.indexer.head_dim,
-            dtype=dtype,
-            token_storage=token_storage,
-        )
+        index_keys, block_keys = [
+            KeyCache(
+                num_heads=1,
+                key_dim=attention.indexer.head_dim,
+                dtype=dtype,
+                token_storage=token_storage,
+            )
+            for _ in range(2)
+        ]
         # Keys without a window get one only from a max_kv_size cap.
         if index_keys.storage.window is not None:
             raise ValueError(
                 "Qwen4-exp's sparse attention reads key columns as positions; "
                 "it can't keep a max_kv_size cap."
             )
-        return keys_and_values, index_keys
+        return keys_and_values, index_keys, block_keys

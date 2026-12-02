@@ -83,7 +83,9 @@ class StateStorage(Storage):
 
 
 class StateCacheHandle(LayerCacheHandle):
-    """A forward's view of a state storage: its states by index."""
+    """A forward's view of a state storage: its states by index, as they were
+    when the forward began. A write replaces the stored state; a recompute of
+    the forward, as gradient checkpointing does, reads the same states."""
 
     # For models written for the old caches.
     lengths = None
@@ -92,10 +94,11 @@ class StateCacheHandle(LayerCacheHandle):
     def __init__(self, storage: StateStorage, *, offset: mx.array):
         super().__init__()
         self._storage = storage
+        self._states = tuple(storage.states)
         self._offset = offset
 
     def __getitem__(self, index: int) -> mx.array:
-        return self._storage.states[index]
+        return self._states[index]
 
     def __setitem__(self, index: int, value: mx.array) -> None:
         states = self._storage.states
