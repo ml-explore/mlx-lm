@@ -99,9 +99,13 @@ class Model(BaseModel):
         caches = []
         for layer in self.layers:
             if layer.layer_type == "full_attention":
+                # The attention keys and values, then the indexer's keys and
+                # block keys.
                 caches.append(
                     legacy_cache.CacheList(
-                        legacy_cache.KVCache(), legacy_cache.KVCache()
+                        legacy_cache.KVCache(),
+                        legacy_cache.KVCache(),
+                        legacy_cache.KVCache(),
                     )
                 )
             else:

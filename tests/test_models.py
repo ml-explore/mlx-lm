@@ -3540,6 +3540,44 @@ class TestModels(unittest.TestCase):
         dummy = out[..., model._dummy_tokenizer_ids]
         self.assertTrue(mx.all(dummy == -float("inf")).item())
 
+    def test_phi3small_left_padding(self):
+        # A left-padded row decodes as it does alone, also past a rotating cache's
+        # wrap: the padding gives no NaN (#2037).
+        import functools
+
+        from mlx_lm.cache import DenseTokenStorage
+        from mlx_lm.models import cache as legacy_cache
+        from tests.tiny_models.full_attention_b import TINY_MODELS
+
+        model = TINY_MODELS["phi3small"]()
+        prompts = mx.random.randint(0, 64, (2, 12), key=mx.random.key(0))
+        steps = mx.random.randint(0, 64, (2, 10), key=mx.random.key(1))
+        # The second row holds 7 tokens after 5 of padding.
+        caches = [
+            (
+                lambda: legacy_cache.BatchKVCache(left_padding=[0, 5]),
+                DenseTokenStorage,
+            ),
+            (
+                lambda: legacy_cache.BatchRotatingKVCache(16, left_padding=[0, 5]),
+                functools.partial(DenseTokenStorage, max_kv_size=16, num_sinks=0),
+            ),
+        ]
+        for make_batch_cache, token_storage in caches:
+            batch = [make_batch_cache() for _ in model.layers]
+            alone = model.create_cache(token_storage=token_storage)
+            alone.allocate_sequence()
+            got = [model(prompts, cache=batch)[1, -1]]
+            handles = alone.allocate_tokens(num_tokens=7)
+            want = [model(prompts[1:, 5:], cache=handles)[0, -1]]
+            for i in range(steps.shape[1]):
+                step = steps[:, i : i + 1]
+                got.append(model(step, cache=batch)[1, -1])
+                handles = alone.allocate_tokens(num_tokens=1)
+                want.append(model(step[1:], cache=handles)[0, -1])
+            close = mx.allclose(mx.stack(got), mx.stack(want), atol=1e-4)
+            self.assertTrue(close.item())
+
     def test_phimoe(self):
         from mlx_lm.models import phimoe
 

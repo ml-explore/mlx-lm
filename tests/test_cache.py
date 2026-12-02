@@ -525,6 +525,13 @@ class TestCache(unittest.TestCase):
         self.assertEqual(state_handle.offset.tolist(), [3, 0])
         self.assertEqual(forward[1:], (state_handle,))
 
+        # A state handle reads the states as its forward began; the next
+        # forward's handle reads what it wrote.
+        state_handle[0] = mx.ones((2, 2))
+        self.assertEqual(state_handle[0].tolist(), [[0, 0], [0, 0]])
+        _, state_handle = cache.allocate_tokens(num_tokens=1)
+        self.assertEqual(state_handle[0].tolist(), [[1, 1], [1, 1]])
+
     def test_transient_cache(self):
         # Transient storage gives what an empty cache gives, past llama's
         # window and with states too, and a forward given no cache runs on it.
@@ -1155,6 +1162,7 @@ class TestCache(unittest.TestCase):
         (handle,) = cache.allocate_tokens(num_tokens=1)
         handle.update_and_fetch(keys[:, :, :1], keys[:, :, :1])
         self.assertEqual(layer.state[0].dtype, mx.uint32)
+        self.assertEqual(handle.encoding, q8)
         (stored,) = cache.read_sequence(0)
         restored = q8.decode(stored.rows[0]["keys"])[:, :, :5]
         self.assertTrue(mx.allclose(restored, keys, atol=0.05))

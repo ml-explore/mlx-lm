@@ -4,7 +4,7 @@ from typing import Any
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encodings import Encoded, IdentityEncoding
+from mlx_lm.cache.kv.encodings import Encoded, Encoding, IdentityEncoding
 from mlx_lm.cache.kv.storage import TokenStorage, TokenStorageFactory
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Mask, ShapeDtype
 
@@ -78,6 +78,11 @@ class TokenCacheHandle(LayerCacheHandle):
     @property
     def offset(self) -> mx.array:
         return self._offset
+
+    @property
+    def encoding(self) -> Encoding:
+        """How the rows are stored now."""
+        return self._storage.encoding
 
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
         return self._storage.write(
