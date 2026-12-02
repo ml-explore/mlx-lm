@@ -183,8 +183,7 @@ class Model(BaseModel):
         pixel_values: mx.array | list[mx.array] | None = None,
     ) -> mx.array:
         if cache is None:
-            batch = input_embeddings if input_embeddings is not None else inputs
-            cache = self.transient_cache(batch)
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         if pixel_values is not None:
             assert input_embeddings is None, "Pass pixel_values or input_embeddings."
             input_embeddings = self.embed_inputs(inputs, pixel_values=pixel_values)

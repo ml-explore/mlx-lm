@@ -9,14 +9,20 @@ from typing import Any
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encoding_policy import EncodingPolicy
 from mlx_lm.cache.kv.encodings import (
     Encoded,
     Encoding,
+    EncodingPolicy,
     IdentityEncoding,
     QuantizedEncoding,
 )
-from mlx_lm.cache.layer_cache import Mask, ShapeDtype, Storage, check_array
+from mlx_lm.cache.layer_cache import (
+    Mask,
+    ShapeDtype,
+    Storage,
+    append_zeros,
+    check_array,
+)
 
 __all__ = [
     "StoredTokens",
@@ -276,11 +282,6 @@ class DenseTokenStorage(TokenStorage):
             num_sinks=num_sinks,
             encoding_policy=encoding_policy,
         )
-        self._rows = {
-            name: self._encoding.encode(mx.zeros_like(empty))
-            for name, empty in self._empty_rows.items()
-        }
-
         self._ring: "Ring | None" = None
         if self._window is not None:
             self._ring = Ring(
@@ -288,28 +289,17 @@ class DenseTokenStorage(TokenStorage):
                 max_rollback=self._max_rollback,
                 num_sinks=self._num_sinks,
             )
-        self._reserved = 0
+        self._reset()
 
     def allocate_sequences(self, num_sequences: int) -> None:
-        def added(stored: mx.array) -> mx.array:
-            zeros = mx.zeros((num_sequences, *stored.shape[1:]), stored.dtype)
-            if stored.shape[0] == 0:
-                return zeros
-            return mx.concatenate([stored, zeros])
-
-        self._rows = _map_rows(added, self._rows)
+        self._rows = _map_rows(
+            lambda array: append_zeros(array, num_sequences, axis=0), self._rows
+        )
 
     def keep_sequences(self, sequences: tuple[int, ...]) -> None:
         # With none kept, the next sequences start as in a new storage.
         if not sequences:
-            self._encoding = IdentityEncoding()
-            self._rows = {
-                name: self._encoding.encode(mx.zeros_like(empty))
-                for name, empty in self._empty_rows.items()
-            }
-            if self._ring is not None:
-                self._ring.reset()
-            self._reserved = 0
+            self._reset()
             return
 
         indices = mx.array(sequences, dtype=mx.int32)
@@ -352,9 +342,12 @@ class DenseTokenStorage(TokenStorage):
         needed, target = self._slots_for(length)
         if self._num_slots < needed:
             self._resize(target)
-        for (start, _), range_rows in zip(contents.ranges, rows, strict=True):
+        for (start, stop), range_rows in zip(contents.ranges, rows, strict=True):
             self._place(
-                range_rows, sequences=slice(sequence, sequence + 1), start=start
+                range_rows,
+                sequences=slice(sequence, sequence + 1),
+                start=start,
+                num_tokens=stop - start,
             )
 
     def reserve(self, length: int) -> None:
@@ -379,6 +372,16 @@ class DenseTokenStorage(TokenStorage):
     @property
     def state(self) -> tuple[mx.array, ...]:
         return tuple(array for encoded in self._rows.values() for array in encoded)
+
+    def _reset(self) -> None:
+        self._encoding = IdentityEncoding()
+        self._rows = {
+            name: self._encoding.encode(mx.zeros_like(empty))
+            for name, empty in self._empty_rows.items()
+        }
+        if self._ring is not None:
+            self._ring.reset()
+        self._reserved = 0
 
     def _read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
@@ -405,7 +408,7 @@ class DenseTokenStorage(TokenStorage):
                 self._ring, starts=starts, num_tokens=num_tokens, positions=positions
             )
         self._fit_length(end)
-        self._store(encoded, starts=starts, positions=positions)
+        self._store(encoded, starts=starts, num_tokens=num_tokens, positions=positions)
 
         slots = self._slots_in_use(end)
         if slots == self._num_slots:
@@ -492,10 +495,12 @@ class DenseTokenStorage(TokenStorage):
         self._rows = converted
         self._encoding = encoding
 
-    def _place(self, rows: dict[str, Encoded], *, sequences: slice, start: int) -> None:
-        """Write ``rows`` as the positions of ``sequences`` from ``start``, into
-        slots they have. In place: a new array would copy the whole buffer."""
-        num_tokens = _num_tokens(rows)
+    def _place(
+        self, rows: dict[str, Encoded], *, sequences: slice, start: int, num_tokens: int
+    ) -> None:
+        """Write ``rows`` as ``num_tokens`` positions of ``sequences`` from
+        ``start``, into slots they have. In place: a new array would copy the
+        whole buffer."""
         runs = self._runs(start=start, num_tokens=num_tokens)
         for name, new_arrays in rows.items():
             for stored, new in zip(self._rows[name], new_arrays, strict=True):
@@ -540,12 +545,19 @@ class DenseTokenStorage(TokenStorage):
             self._resize(target)
 
     def _store(
-        self, rows: dict[str, Encoded], *, starts: tuple[int, ...], positions: mx.array
+        self,
+        rows: dict[str, Encoded],
+        *,
+        starts: tuple[int, ...],
+        num_tokens: int,
+        positions: mx.array,
     ) -> None:
         """Write every sequence's rows into its slots: in slices when they all
         start at one position, otherwise in one scatter."""
         if len(set(starts)) == 1:
-            self._place(rows, sequences=slice(None), start=starts[0])
+            self._place(
+                rows, sequences=slice(None), start=starts[0], num_tokens=num_tokens
+            )
             return
 
         slots = self._slot_of(positions)[:, None, :, None]
@@ -593,30 +605,14 @@ class DenseTokenStorage(TokenStorage):
 
     @property
     def _num_slots(self) -> int:
-        return _first_array(self._rows).shape[_TOKEN_AXIS]
+        return next(iter(self._rows.values()))[0].shape[_TOKEN_AXIS]
 
 
 class TransientTokenStorage(TokenStorage):
     """The rows of one forward from position 0, returned as given and not kept."""
 
-    def __init__(
-        self,
-        *,
-        rows: Mapping[str, ShapeDtype],
-        window: int | None,
-        encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding()),
-    ):
-        if encoding_policy.encoding != IdentityEncoding():
-            raise ValueError(
-                "A transient storage keeps rows as given; it can't follow "
-                f"{encoding_policy}."
-            )
-        super().__init__(
-            rows=rows,
-            window=window,
-            max_rollback=0,
-            encoding_policy=encoding_policy,
-        )
+    def __init__(self, *, rows: Mapping[str, ShapeDtype], window: int | None):
+        super().__init__(rows=rows, window=window)
 
     def allocate_sequences(self, num_sequences: int) -> None:
         del num_sequences
@@ -669,7 +665,7 @@ class TransientTokenStorage(TokenStorage):
     ) -> dict[str, Encoded]:
         del num_tokens, positions
         self._check_from_start(starts)
-        return {name: self._encoding.encode(array) for name, array in rows.items()}
+        return {name: (array,) for name, array in rows.items()}
 
     def _aligned_key_end(
         self, *, starts: tuple[int, ...], num_tokens: int
@@ -800,14 +796,6 @@ class Ring:
         return max(self._size, self._window + num_tokens - 1)
 
 
-def _first_array(rows: dict[str, Encoded]) -> mx.array:
-    return next(iter(rows.values()))[0]
-
-
-def _num_tokens(rows: dict[str, Encoded]) -> int:
-    return _first_array(rows).shape[_TOKEN_AXIS]
-
-
 def _map_rows(
     function: Callable[[mx.array], mx.array], rows: dict[str, Encoded]
 ) -> dict[str, Encoded]:
@@ -823,12 +811,7 @@ def _resized(stored: mx.array, *, num_slots: int) -> mx.array:
     first slots it has, then zeros."""
     num_sequences, num_heads, num_stored, width = stored.shape
     if num_slots > num_stored:
-        zeros = mx.zeros(
-            (num_sequences, num_heads, num_slots - num_stored, width), stored.dtype
-        )
-        if num_stored == 0:
-            return zeros
-        return mx.concatenate([stored, zeros], axis=_TOKEN_AXIS)
+        return append_zeros(stored, num_slots - num_stored, axis=_TOKEN_AXIS)
 
     # A copy, not a view, which would keep the whole buffer.
     resized = mx.zeros((num_sequences, num_heads, num_slots, width), stored.dtype)

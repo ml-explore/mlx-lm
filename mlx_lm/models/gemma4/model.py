@@ -49,8 +49,7 @@ class Model(BaseModel):
         per_layer_inputs: mx.array | None = None,
     ) -> mx.array:
         if cache is None:
-            batch = input_embeddings if input_embeddings is not None else inputs
-            cache = self.transient_cache(batch)
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         language_model = self.model.language_model
         out = language_model(
             inputs,

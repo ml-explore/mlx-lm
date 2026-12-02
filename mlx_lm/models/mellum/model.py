@@ -82,8 +82,7 @@ class Model(BaseModel):
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         if cache is None:
-            batch = input_embeddings if input_embeddings is not None else inputs
-            cache = self.transient_cache(batch)
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)

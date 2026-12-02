@@ -42,7 +42,7 @@ class BaseModel(nn.Module):
 
     Its ``__call__`` takes the inputs [sequences, tokens] positionally and the
     rest by keyword: ``model(inputs, cache=cache, input_embeddings=...)``. Given
-    no cache, it runs on ``self.transient_cache(inputs)``. Every module below
+    no cache, it runs on ``self.transient_cache``. Every module below
     that takes a cache follows the same rule: its data positionally, then
     ``cache`` and the rest by keyword."""
 
@@ -58,13 +58,17 @@ class BaseModel(nn.Module):
         )
         return ModelCache(layers)
 
-    def transient_cache(self, inputs: mx.array) -> ModelCacheHandle:
-        """The cache a forward of ``inputs`` [sequences, tokens, ...] runs on
-        when given none: storage for that one forward, which keeps nothing."""
-        num_sequences, num_tokens = inputs.shape[:2]
+    def transient_cache(
+        self, inputs: mx.array | None, *, input_embeddings: mx.array | None = None
+    ) -> ModelCacheHandle:
+        """The cache a forward of ``input_embeddings``, if given, or ``inputs``
+        [sequences, tokens, ...] runs on when given none: storage for that one
+        forward, which keeps nothing."""
+        batch = input_embeddings if input_embeddings is not None else inputs
+        num_sequences, num_tokens = batch.shape[:2]
         dtype = self.compute_dtype
         # Embeddings of another float dtype make the forward compute in float32.
-        if mx.issubdtype(inputs.dtype, mx.floating) and inputs.dtype != dtype:
+        if mx.issubdtype(batch.dtype, mx.floating) and batch.dtype != dtype:
             dtype = mx.float32
         layers = self.layer_caches(dtype=dtype, token_storage=TransientTokenStorage)
         cache = ModelCache(layers)

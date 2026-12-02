@@ -115,8 +115,7 @@ class MLXLM(LM):
         # One sequence per row of the padded batch.
         if cache is None:
             cache = self._model.create_cache()
-            for _ in range(inputs.shape[0]):
-                cache.allocate_sequence()
+            cache.allocate_sequences(num_sequences=inputs.shape[0])
         offset = 0
         scores, is_greedy = [], []
         for i in range(0, inputs.shape[1], step_size):
