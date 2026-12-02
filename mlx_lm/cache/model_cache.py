@@ -83,25 +83,6 @@ class ModelCache:
     def copy_sequence_from(self, source: "ModelCache", *, sequence: int) -> int:
         return self.copy_sequences_from(source, sequences=(sequence,))[0]
 
-    def replace_sequences(
-        self, targets: Sequence[int], *, source: "ModelCache", sequences: Sequence[int]
-    ) -> None:
-        """Make each of ``targets`` a copy of the ``source`` sequence in the same
-        place of ``sequences``, as it was before the call; ``source`` may be this
-        cache. A refused copy changes nothing; a write that fails after the checks
-        frees the targets, and the last sequences move into their places."""
-        targets, sequences = tuple(targets), tuple(sequences)
-        if len(targets) != len(sequences):
-            raise ValueError(
-                f"{len(targets)} targets for {len(sequences)} source sequences."
-            )
-        if len(set(targets)) != len(targets):
-            raise ValueError(f"The targets {targets} repeat.")
-        for target in targets:
-            if not 0 <= target < self.num_sequences:
-                raise ValueError(f"The cache has no sequence {target}.")
-        self._write(targets, self._read_copies(source, sequences))
-
     def read_sequence(self, sequence: int) -> tuple[Any, ...]:
         """What each storage keeps of ``sequence``."""
         if not 0 <= sequence < self.num_sequences:

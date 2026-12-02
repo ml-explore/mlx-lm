@@ -581,7 +581,7 @@ def speculative_generate_step(
     sampler: Optional[Sampler] = None,
     logits_processors: Optional[List[LogitsProcessor]] = None,
     prompt_cache: ModelCache | list[Any] | None = None,
-    drafter_cache: ModelCache | None = None,
+    draft_cache: ModelCache | None = None,
     prefill_step_size: int = 512,
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
@@ -607,7 +607,7 @@ def speculative_generate_step(
           :func:`generate_step`, able to roll back ``num_draft_tokens``; or a
           list of trimmable legacy caches for both models. Default: a new
           ``ModelCache`` with ``kv_bits``.
-        drafter_cache (ModelCache, optional): The draft model's cache, able to
+        draft_cache (ModelCache, optional): The draft model's cache, able to
           roll back ``num_draft_tokens - 1``. Default: a new one, when
           ``prompt_cache`` is a ``ModelCache``.
         prefill_step_size (int): Step size for processing the prompt.
@@ -642,11 +642,10 @@ def speculative_generate_step(
             )
         if isinstance(prompt_cache, ModelCache):
             model_cache = prompt_cache
-            draft_cache = drafter_cache
             if draft_cache is None:
                 if any(model_cache.lengths):
                     raise ValueError(
-                        "A prompt_cache that holds tokens needs the drafter_cache "
+                        "A prompt_cache that holds tokens needs the draft_cache "
                         "that holds them too."
                     )
                 draft_cache = draft_model.create_cache(token_storage=token_storage)
@@ -667,9 +666,9 @@ def speculative_generate_step(
                         f"but the cache rolls back at most {limit}."
                     )
                 cache.reserve(cache.lengths[0] + num_new)
-        elif drafter_cache is not None:
+        elif draft_cache is not None:
             raise ValueError(
-                "A drafter_cache goes with a ModelCache for the model: a list of "
+                "A draft_cache goes with a ModelCache for the model: a list of "
                 "legacy caches holds both models' caches."
             )
         else:
@@ -854,7 +853,7 @@ def stream_generate(
 
     if draft_model is None:
         kwargs.pop("num_draft_tokens", None)
-        kwargs.pop("drafter_cache", None)
+        kwargs.pop("draft_cache", None)
         token_generator = generate_step(prompt, model, stream, **kwargs)
         # from_draft always false for non-speculative generation
         token_generator = (

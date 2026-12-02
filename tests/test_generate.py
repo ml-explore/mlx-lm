@@ -216,7 +216,7 @@ class TestGenerate(unittest.TestCase):
                     num_draft_tokens=num_draft_tokens,
                     max_tokens=16,
                     prompt_cache=model.create_cache(token_storage=token_storage),
-                    drafter_cache=model.create_cache(token_storage=token_storage),
+                    draft_cache=model.create_cache(token_storage=token_storage),
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
 
@@ -258,7 +258,7 @@ class TestGenerate(unittest.TestCase):
                 self.model,
                 prompt_cache=make_prompt_cache(self.model)
                 + make_prompt_cache(self.model),
-                drafter_cache=self.model.create_cache(),
+                draft_cache=self.model.create_cache(),
             ),
         ]
         for gen in refused:
