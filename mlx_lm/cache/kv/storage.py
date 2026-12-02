@@ -336,9 +336,12 @@ class DenseTokenStorage(TokenStorage):
     def key_positions(
         self, *, starts: tuple[int, ...], num_tokens: int, positions: mx.array
     ) -> mx.array:
-        end = max(starts) + num_tokens
-        if self._ring is not None and end > self._ring.capacity_for(num_tokens):
-            return self._ring.slot_positions(positions[:, -1:], num_tokens=num_tokens)
+        start = max(starts)
+        end = start + num_tokens
+        ring = self._ring
+        if ring is not None and end > ring.capacity_for(num_tokens, start=start):
+            last = positions[:, -1:]
+            return ring.slot_positions(last, num_tokens=num_tokens, start=start)
         return mx.broadcast_to(mx.arange(end), (len(starts), end))
 
     def depends_on(self, *arrays: mx.array) -> None:
@@ -412,7 +415,8 @@ class DenseTokenStorage(TokenStorage):
             return None
 
         end = starts[0] + num_tokens
-        if self._ring is not None and end > self._ring.capacity_for(num_tokens):
+        ring = self._ring
+        if ring is not None and end > ring.capacity_for(num_tokens, start=starts[0]):
             return None
         return end
 
@@ -684,8 +688,8 @@ def make_token_storage(
 class Ring:
     """Where a dense storage with a window keeps positions: the first
     ``num_sinks`` in slots of their own, then a ring of the last ``window`` plus
-    ``max_rollback``. A longer forward grows the ring to hold the window before
-    it and its own rows; decode shrinks it back."""
+    ``max_rollback``. A longer forward grows the ring to hold its own rows and
+    the window before them that the sequence has; decode shrinks it back."""
 
     def __init__(self, *, window: int, max_rollback: int, num_sinks: int):
         self._window = window
@@ -693,9 +697,10 @@ class Ring:
         self._num_sinks = num_sinks
         self._size = window + max_rollback
 
-    def capacity_for(self, num_tokens: int) -> int:
-        """The slots of a forward of ``num_tokens``: the sinks and its ring."""
-        return self._num_sinks + self._size_for(num_tokens)
+    def capacity_for(self, num_tokens: int, *, start: int) -> int:
+        """The slots of a forward of ``num_tokens`` from ``start``: the sinks and
+        its ring."""
+        return self._num_sinks + self._size_for(num_tokens, start=start)
 
     def slot_of(self, positions: mx.array) -> mx.array:
         sinks = self._num_sinks
@@ -722,11 +727,13 @@ class Ring:
             position = stop
         return runs
 
-    def slot_positions(self, last: mx.array, *, num_tokens: int) -> mx.array:
+    def slot_positions(
+        self, last: mx.array, *, num_tokens: int, start: int
+    ) -> mx.array:
         """Each slot's latest position up to ``last`` [sequences, 1], in the ring
-        of a forward of ``num_tokens``: [sequences, slots]; negative where there
-        is none."""
-        size = self._size_for(num_tokens)
+        of a forward of ``num_tokens`` from ``start``: [sequences, slots];
+        negative where there is none."""
+        size = self._size_for(num_tokens, start=start)
         sinks = self._num_sinks
         slots = mx.arange(size)
         if not sinks:
@@ -743,16 +750,19 @@ class Ring:
         """Size the ring for a forward of ``num_tokens`` at ``positions``; return
         the old slot of each new slot's row [sequences, slots], None if no rows
         move."""
-        size = self._size_for(num_tokens)
+        start = max(starts)
+        size = self._size_for(num_tokens, start=start)
         if size == self._size:
             return None
         # Until either ring wraps, every position keeps its slot.
-        if max(starts) <= self._num_sinks + min(self._size, size):
+        if start <= self._num_sinks + min(self._size, size):
             self._size = size
             return None
 
         # Positions a sequence doesn't hold read some slot; the mask hides them.
-        held = self.slot_positions(positions[:, :1] - 1, num_tokens=num_tokens)
+        held = self.slot_positions(
+            positions[:, :1] - 1, num_tokens=num_tokens, start=start
+        )
         sources = self.slot_of(mx.maximum(held, 0))
         self._size = size
         return sources
@@ -765,13 +775,14 @@ class Ring:
         """The slots it keeps now: the sinks and the ring."""
         return self._num_sinks + self._size
 
-    def _size_for(self, num_tokens: int) -> int:
-        """The ring a forward of ``num_tokens`` writes into: the window before
-        its first query and its own rows, or the rollback room if larger. A
-        shorter prefill keeps a larger ring."""
+    def _size_for(self, num_tokens: int, *, start: int) -> int:
+        """The ring a forward of ``num_tokens`` from ``start`` writes into: its
+        own rows and as much of the window before its first query as the sequence
+        has, or the rollback room if larger. A shorter prefill keeps a larger
+        ring."""
         if num_tokens - 1 <= self._max_rollback:
             return self._window + self._max_rollback
-        return max(self._size, self._window + num_tokens - 1)
+        return max(self._size, min(start, self._window - 1) + num_tokens)
 
 
 def _map_rows(

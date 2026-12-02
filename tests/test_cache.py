@@ -376,11 +376,12 @@ class TestCache(unittest.TestCase):
         cache.allocate_sequence()
         self.llama(mx.array(tokens(1, 10)), cache=cache.allocate_tokens(num_tokens=10))
 
-        # Full attention grows in chunks of 256; a window holds the window and
-        # the forward's rows, until decode shrinks it to window + max_rollback.
+        # Full attention grows in chunks of 256; a window holds the forward's
+        # rows and the window before them that the sequence has (none from
+        # position 0), until decode shrinks it to window + max_rollback.
         shapes = [c.state[0].shape for c in layers]
         self.assertEqual(
-            shapes, [(1, 2, 256, 16), (1, 2, 13, 16), (1, 2, 13, 16), (1, 2, 256, 16)]
+            shapes, [(1, 2, 256, 16), (1, 2, 10, 16), (1, 2, 10, 16), (1, 2, 256, 16)]
         )
         self.llama(mx.array(tokens(1, 1)), cache=cache.allocate_tokens(num_tokens=1))
         self.assertEqual(layers[1].state[0].shape, (1, 2, 6, 16))
