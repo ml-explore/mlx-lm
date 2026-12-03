@@ -145,6 +145,18 @@ class KVCacheHandle(TokenCacheHandle):
     def keys_and_values(self) -> tuple[Encoded, Encoded]:
         return self._written()
 
+    def take(self, positions: mx.array) -> tuple[mx.array, mx.array]:
+        """The keys and values at ``positions`` [sequences, picked], decoded:
+        [sequences, heads, picked, dim] each, for a layer that reads only some."""
+        self._written()
+        if positions.ndim != 2 or positions.shape[0] != len(self._starts):
+            raise ValueError(
+                f"Expected positions [sequences, picked] for {len(self._starts)} "
+                f"sequences, not of shape {tuple(positions.shape)}."
+            )
+        rows = self._storage.take(positions)
+        return rows["keys"], rows["values"]
+
     def attention(
         self,
         queries: mx.array,

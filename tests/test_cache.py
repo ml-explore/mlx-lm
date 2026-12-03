@@ -500,6 +500,33 @@ class TestCache(unittest.TestCase):
         self.assertEqual(queries.tolist(), [[3, 4], [0, 1]])
         self.assertEqual(keys.tolist(), [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
 
+    def test_take(self):
+        # A handle takes the rows at some positions, decoded: from 8 bits and, past
+        # a window, from the slots of a ring.
+        prompt = mx.random.normal((1, 1, 6, 32))
+        token = mx.random.normal((1, 1, 1, 32))
+        expected = mx.concatenate([token, prompt[:, :, 4:5]], axis=2)
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        for window, encoding, atol in ((None, IdentityEncoding(), 0.0), (4, q8, 0.05)):
+            layer = KVCache(
+                num_heads=1,
+                key_dim=32,
+                dtype=mx.float32,
+                window=window,
+                token_storage=token_storage_for(encoding=encoding),
+            )
+            cache = ModelCache([layer])
+            cache.allocate_sequence()
+            (handle,) = cache.allocate_tokens(num_tokens=6)
+            handle.update_and_fetch(prompt, 2 * prompt)
+            (handle,) = cache.allocate_tokens(num_tokens=1)
+            handle.update_and_fetch(token, 2 * token)
+            keys, values = handle.take(mx.array([[6, 4]]))
+            self.assertTrue(mx.allclose(keys, expected, atol=atol))
+            self.assertTrue(mx.allclose(values, 2 * expected, atol=atol))
+        with self.assertRaises(ValueError):
+            handle.take(mx.array([6, 4]))  # not [sequences, picked]
+
     def test_model_cache_handle(self):
         # The handles, a tuple that models index, iterate and slice.
         state = StateCache((ShapeDtype((2,), dtype=mx.float32),))
