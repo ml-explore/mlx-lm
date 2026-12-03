@@ -1,6 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
 import argparse
+import json
+import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Callable, Optional, Union
 
@@ -81,6 +84,103 @@ QUANT_RECIPES = ["mixed_2_6", "mixed_3_4", "mixed_3_6", "mixed_4_6"]
 
 MODEL_CONVERSION_DTYPES = ["float16", "bfloat16", "float32"]
 
+_PREDICATE_META_KEYS = frozenset(
+    {"bits", "default_bits", "group_size", "mode", "default", "rules", "schema"}
+)
+
+
+def file_quant_predicate_builder(
+    recipe_path: Union[str, Path],
+    group_size: Optional[int] = None,
+    bits: Optional[int] = None,
+    mode: str = "affine",
+) -> Callable[[str, nn.Module], Union[bool, dict]]:
+    path = Path(recipe_path)
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    elif suffix == ".toml":
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    else:
+        raise ValueError(
+            f"Unsupported quant predicate file {recipe_path!r}; expected .json or .toml."
+        )
+
+    if isinstance(data.get("quantization"), dict):
+        data = data["quantization"]
+
+    default_mode = str(data.get("mode", mode or "affine"))
+    default_group_size = int(data.get("group_size") or group_size or 64)
+    default_bits = int(data.get("bits") or data.get("default_bits") or bits or 4)
+    default_val = data.get("default", True)
+
+    def _normalize_spec(spec: Union[bool, dict]) -> Union[bool, dict]:
+        if isinstance(spec, bool):
+            return (
+                {
+                    "group_size": default_group_size,
+                    "bits": default_bits,
+                    "mode": default_mode,
+                }
+                if spec
+                else False
+            )
+        if not isinstance(spec, dict):
+            raise ValueError(
+                f"Invalid quant rule value {spec!r}; expected bool or dict."
+            )
+        if spec.get("quantize") is False:
+            return False
+        return {
+            "group_size": int(spec.get("group_size", default_group_size)),
+            "bits": int(spec.get("bits", default_bits)),
+            "mode": str(spec.get("mode", default_mode)),
+        }
+
+    exact_overrides: dict[str, Union[bool, dict]] = {}
+    glob_rules: list[tuple[str, Union[bool, dict]]] = []
+
+    for rule in data.get("rules") or ():
+        if not isinstance(rule, dict) or "pattern" not in rule:
+            raise ValueError(
+                f"Each entry in 'rules' must be a dict with 'pattern': {rule!r}"
+            )
+        spec_val = (
+            rule["quantize"]
+            if isinstance(rule.get("quantize"), (bool, dict)) and len(rule) == 2
+            else {k: v for k, v in rule.items() if k != "pattern"}
+        )
+        glob_rules.append((str(rule["pattern"]), _normalize_spec(spec_val)))
+
+    for key, val in data.items():
+        if key in _PREDICATE_META_KEYS or not isinstance(val, (bool, dict)):
+            continue
+        norm = _normalize_spec(val)
+        if any(ch in key for ch in "*?["):
+            glob_rules.append((key, norm))
+        else:
+            exact_overrides[key] = norm
+
+    resolved_default = _normalize_spec(default_val)
+
+    def predicate(layer_path: str, module: nn.Module) -> Union[bool, dict]:
+        if layer_path in exact_overrides:
+            return exact_overrides[layer_path]
+        for pattern, spec in glob_rules:
+            if fnmatchcase(layer_path, pattern) or fnmatchcase(
+                layer_path.lower(), pattern.lower()
+            ):
+                return spec
+        return (
+            dict(resolved_default)
+            if isinstance(resolved_default, dict)
+            else resolved_default
+        )
+
+    return predicate
+
 
 def convert(
     hf_path: str,
@@ -94,7 +194,7 @@ def convert(
     revision: Optional[str] = None,
     dequantize: bool = False,
     quant_predicate: Optional[
-        Union[Callable[[str, nn.Module, dict], Union[bool, dict]], str]
+        Union[Callable[[str, nn.Module, dict], Union[bool, dict]], str, Path]
     ] = None,
     trust_remote_code: bool = False,
 ):
@@ -118,14 +218,27 @@ def convert(
         trust_remote_code=trust_remote_code,
     )
 
-    if isinstance(quant_predicate, str):
-        if q_mode != "affine":
-            raise ValueError("Quant predicates only support 'affine' quantization.")
-        quant_predicate = mixed_quant_predicate_builder(
-            quant_predicate,
-            model,
-            q_group_size,
-        )
+    if isinstance(quant_predicate, (str, Path)):
+        if isinstance(quant_predicate, str) and quant_predicate in QUANT_RECIPES:
+            if q_mode != "affine":
+                raise ValueError("Quant predicates only support 'affine' quantization.")
+            quant_predicate = mixed_quant_predicate_builder(
+                quant_predicate,
+                model,
+                q_group_size or 64,
+            )
+        elif Path(quant_predicate).is_file():
+            quant_predicate = file_quant_predicate_builder(
+                quant_predicate,
+                group_size=q_group_size,
+                bits=q_bits,
+                mode=q_mode,
+            )
+        else:
+            raise ValueError(
+                f"Invalid quant recipe {quant_predicate!r}. Expected one of "
+                f"{QUANT_RECIPES} or an existing .json/.toml file."
+            )
 
     if dtype is None:
         dtype = config.get("torch_dtype", None)
@@ -223,8 +336,10 @@ def configure_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--quant-predicate",
-        help="Mixed-bit quantization recipe.",
-        choices=QUANT_RECIPES,
+        help=(
+            f"Mixed-bit quantization recipe ({', '.join(QUANT_RECIPES)}) "
+            "or path to a .json/.toml predicate config."
+        ),
         type=str,
         required=False,
     )
