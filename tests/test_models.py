@@ -314,6 +314,50 @@ class TestModels(unittest.TestCase):
         mx.eval(x)
         self.assertTrue((x == 1).all())
 
+    def test_solar_open_yarn_rope(self):
+        config = {
+            "model_type": "solar_open",
+            "vocab_size": 32,
+            "hidden_size": 64,
+            "intermediate_size": 32,
+            "max_position_embeddings": 131072,
+            "moe_intermediate_size": 32,
+            "norm_topk_prob": True,
+            "num_attention_heads": 2,
+            "head_dim": 32,
+            "n_shared_experts": 1,
+            "n_routed_experts": 4,
+            "routed_scaling_factor": 1.0,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 0,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 1000000.0,
+            "tie_word_embeddings": False,
+            "partial_rotary_factor": 1.0,
+            "rope_scaling": {
+                "type": "yarn",
+                "factor": 2.0,
+                "original_max_position_embeddings": 65536,
+            },
+        }
+        arch = importlib.import_module(f"mlx_lm.models.{model_package(config)}")
+        model = arch.Model(arch.ModelArgs.from_dict(config))
+        rope = model.model.layers[0].self_attn.rope
+        reference = rope_layers.YarnRoPE(
+            32,
+            base=1000000.0,
+            scaling_factor=2.0,
+            original_max_position_embeddings=65536,
+        )
+        x = mx.ones((1, 2, 4, 32))
+        for offset in (0, 65536):
+            with self.subTest(offset=offset):
+                self.assertTrue(
+                    mx.allclose(rope(x, offset=offset), reference(x, offset=offset))
+                )
+
     def test_quantized_sdpa(self):
         cache = KVCache()
 
