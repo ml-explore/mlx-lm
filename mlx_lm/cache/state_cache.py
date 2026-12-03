@@ -65,13 +65,14 @@ class StateStorage(Storage):
         for state, part in zip(self._states, contents, strict=True):
             state[sequence : sequence + 1] = part
 
+    def replace_state(self, index: int, value: mx.array) -> None:
+        """Replace state ``index`` for every sequence."""
+        state = self._states[index]
+        check_array(value, name=f"state {index}", shape=state.shape, dtype=state.dtype)
+        self._states[index] = value
+
     def depends_on(self, *arrays: mx.array) -> None:
         self._states[0] = mx.depends(self._states[0], list(arrays))
-
-    @property
-    def states(self) -> list[mx.array]:
-        """Every sequence's states, which a forward's handle reads and replaces."""
-        return self._states
 
     @property
     def max_rollback(self) -> int:
@@ -94,17 +95,14 @@ class StateCacheHandle(LayerCacheHandle):
     def __init__(self, storage: StateStorage, *, offset: mx.array):
         super().__init__()
         self._storage = storage
-        self._states = tuple(storage.states)
+        self._states = storage.state
         self._offset = offset
 
     def __getitem__(self, index: int) -> mx.array:
         return self._states[index]
 
     def __setitem__(self, index: int, value: mx.array) -> None:
-        states = self._storage.states
-        state = states[index]
-        check_array(value, name="state", shape=state.shape, dtype=state.dtype)
-        states[index] = value
+        self._storage.replace_state(index, value)
 
     def depends_on(self, *arrays: mx.array) -> None:
         self._storage.depends_on(*arrays)
