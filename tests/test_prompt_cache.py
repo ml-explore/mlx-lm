@@ -886,9 +886,9 @@ class TestPromptCache(unittest.TestCase):
         shard_prompt_cache(rank_0, 0, 2)
         shard_prompt_cache(rank_1, 1, 2)
 
-        for full_c, c0, c1 in zip(self._leaf_caches(full), *map(
-            self._leaf_caches, (rank_0, rank_1)
-        )):
+        for full_c, c0, c1 in zip(
+            self._leaf_caches(full), *map(self._leaf_caches, (rank_0, rank_1))
+        ):
             self.assertEqual(full_c.offset, c0.offset)
             for name in ("keys", "values"):
                 array = getattr(full_c, name)
@@ -929,7 +929,9 @@ class TestPromptCache(unittest.TestCase):
             self.assertEqual(full_c.offset, got.offset)
             for name in ("keys", "values"):
                 mx.eval(getattr(full_c, name), getattr(got, name))
-                self.assertTrue(mx.array_equal(getattr(full_c, name), getattr(got, name)))
+                self.assertTrue(
+                    mx.array_equal(getattr(full_c, name), getattr(got, name))
+                )
 
 
 if __name__ == "__main__":

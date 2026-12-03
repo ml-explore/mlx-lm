@@ -117,7 +117,7 @@ class Indexer(nn.Module):
         if mask is not None:
             scores = mx.where(mask, scores, -float("inf"))
         topk = mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
-            ..., -self.index_topk:
+            ..., -self.index_topk :
         ]
         # The slice shares the score-sized parent's buffer: copy it, or the
         # parent stays pinned for as long as the top-k is in use.
