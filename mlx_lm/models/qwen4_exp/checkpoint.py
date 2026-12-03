@@ -112,14 +112,23 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             if mx.issubdtype(v.dtype, mx.floating):
                 weights[q] = v * scale
 
+    has_vision = "vision_tower" in model.model
     out, experts = {}, {}
     for k, v in weights.items():
-        # Not in this text-only port: the MTP head and the vision tower.
+        # Not in this port: the MTP head.
         if k.startswith(("mtp.", "model.mtp.")):
             continue
-        if k.startswith(
-            ("model.visual.", "model.vision_tower.", "visual.", "vision_tower.")
-        ):
+        if k.startswith(("model.visual.", "model.vision_tower.", "vision_tower.")):
+            if has_vision:
+                # The Conv3d patch embedding as a Linear.
+                if v.ndim == 5 and k.startswith("vision_tower."):
+                    v = v.transpose(0, 4, 1, 2, 3)
+                if v.ndim == 5:
+                    v = v.reshape(v.shape[0], -1)
+                k = k.removeprefix("model.").split(".", 1)[1]
+                out["model.vision_tower." + k] = v
+            continue
+        if k.startswith("visual."):
             continue
 
         # Prefixes: HF `model.language_model.`, mlx-vlm `language_model.`.

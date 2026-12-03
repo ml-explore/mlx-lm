@@ -984,6 +984,47 @@ class TestModels(unittest.TestCase):
         moe = qwen4_exp.ModelArgs.from_dict(config)
         self.assertEqual(moe.text.layer_types, args.text.layer_types)
 
+        # An image prompt in chunks, then decoding, matches one full forward.
+        vision = dict(
+            depth=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=4,
+            out_hidden_size=64,
+            num_position_embeddings=16,
+        )
+        model = qwen4_exp.Model(
+            qwen4_exp.ModelArgs(
+                model_type="qwen4_exp",
+                text_config=args.text_config,
+                vision_config=vision,
+                image_token_id=99,
+            )
+        )
+        image = mx.random.uniform(-1, 1, (3, 64, 96))
+        ids = mx.array([[5, 6, 7] + [99] * 6 + list(range(10, 31))])
+        emb = model.embed_inputs(ids[0], pixel_values=[image])
+        full = model(ids, input_embeddings=emb[None])
+        cache = make_prompt_cache(model)
+        emb = model.embed_inputs(ids[0, :25], pixel_values=[image])
+        steps = [
+            model(ids[:, :5], cache=cache, input_embeddings=emb[None, :5]),
+            model(ids[:, 5:25], cache=cache, input_embeddings=emb[None, 5:]),
+        ]
+        steps += [model(ids[:, i : i + 1], cache=cache) for i in range(25, 30)]
+        steps = mx.concatenate(steps, axis=1)
+        self.assertTrue(mx.allclose(steps, full[:, :30], atol=1e-4))
+
+        tower = dict(tree_flatten(model.model.vision_tower.parameters()))
+        ckpt = {"vision_tower." + k: v for k, v in tower.items()}
+        w = tower["patch_embed.proj.weight"]
+        w = w.reshape(w.shape[0], 3, 2, 16, 16).transpose(0, 2, 3, 4, 1)
+        ckpt["vision_tower.patch_embed.proj.weight"] = w
+        out = model.sanitize(ckpt)
+        self.assertEqual(set(out), {"model.vision_tower." + k for k in tower})
+        for k, v in tower.items():
+            self.assertTrue(mx.array_equal(out["model.vision_tower." + k], v), k)
+
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
 

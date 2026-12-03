@@ -8,6 +8,7 @@ from mlx_lm.models.base import BaseModelArgs
 __all__ = [
     "ModelArgs",
     "TextArgs",
+    "VisionArgs",
 ]
 
 
@@ -59,11 +60,15 @@ class TextArgs(BaseModelArgs):
     sparse_prefill_fused: bool = True
     rope_theta: float = field(init=False)
     partial_rotary_factor: float = field(init=False)
+    mrope_section: list[int] = field(init=False)
 
     def __post_init__(self) -> None:
         self.rope_theta = float(self.rope_parameters["rope_theta"])
         self.partial_rotary_factor = float(
             self.rope_parameters.get("partial_rotary_factor", 1.0)
+        )
+        self.mrope_section = list(
+            self.rope_parameters.get("mrope_section", [11, 11, 10])
         )
         self.output_gate_type = self.output_gate_type or self.hidden_act
         if not self.layer_types:
@@ -80,10 +85,30 @@ class TextArgs(BaseModelArgs):
 
 
 @dataclass
+class VisionArgs(BaseModelArgs):
+    depth: int
+    hidden_size: int
+    intermediate_size: int
+    num_heads: int
+    out_hidden_size: int
+    num_position_embeddings: int
+    in_channels: int = 3
+    patch_size: int = 16
+    spatial_merge_size: int = 2
+    temporal_patch_size: int = 2
+    rope_parameters: dict[str, Any] | None = None
+
+
+@dataclass
 class ModelArgs(BaseModelArgs):
     model_type: str
     text_config: dict[str, Any]
+    vision_config: dict[str, Any] | None = None
+    image_token_id: int = 248056
     text: TextArgs = field(init=False)
+    vision: VisionArgs | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self.text = TextArgs.from_dict(self.text_config)
+        if self.vision_config:
+            self.vision = VisionArgs.from_dict(self.vision_config)
