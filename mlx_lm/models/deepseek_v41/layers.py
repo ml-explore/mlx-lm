@@ -7,7 +7,6 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.cache import (
-    IdentityEncoding,
     ShapeDtype,
     TokenStorageFactory,
 )
@@ -602,10 +601,7 @@ class DecoderLayer(nn.Module):
         probe = token_storage(
             rows={"keys": ShapeDtype((1, 128), dtype=dtype)}, window=None
         )
-        if (
-            probe.window is not None
-            or probe.encoding_policy.encoding != IdentityEncoding()
-        ):
+        if probe.window is not None or probe.encoding_policy is not None:
             raise ValueError(
                 "DeepSeek-V4.1 keeps its own cache for now; it can't follow "
                 f"{token_storage}."

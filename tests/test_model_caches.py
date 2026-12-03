@@ -18,8 +18,8 @@ import mlx.nn as nn
 import mlx_lm.models
 from mlx_lm.cache import (
     DenseTokenStorage,
-    EncodingPolicy,
     IdentityEncoding,
+    LengthEncodingPolicy,
     TokenStorageFactory,
 )
 from tests.test_cache import Request, decode_batch, reference_log_probabilities
@@ -231,7 +231,7 @@ class TestModelCaches(unittest.TestCase):
         # Every other package reads its rows through the handles, which follow
         # any encoding: here one without groups for the tiny heads to fit.
         token_storage = functools.partial(
-            DenseTokenStorage, encoding_policy=EncodingPolicy(RenamedIdentity())
+            DenseTokenStorage, encoding_policy=LengthEncodingPolicy(RenamedIdentity())
         )
         for group in GROUPS:
             for package, build in group.TINY_MODELS.items():

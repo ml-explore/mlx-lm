@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -16,6 +16,7 @@ import mlx.nn as nn
 from mlx_lm.cache import (
     DenseTokenStorage,
     Encoding,
+    EncodingContext,
     EncodingPolicy,
     IdentityEncoding,
     KeyCache,
@@ -23,6 +24,7 @@ from mlx_lm.cache import (
     KVCacheHandle,
     LayerCacheHandle,
     LayerEntry,
+    LengthEncodingPolicy,
     ModelCache,
     QuantizedEncoding,
     RawKVCache,
@@ -43,10 +45,11 @@ def token_storage_for(
     *, max_rollback: int = 0, encoding: Encoding = IdentityEncoding()
 ) -> TokenStorageFactory:
     """Dense storage, with keys and values in ``encoding``."""
+    policy = None if encoding == IdentityEncoding() else LengthEncodingPolicy(encoding)
     return functools.partial(
         DenseTokenStorage,
         max_rollback=max_rollback,
-        encoding_policy=EncodingPolicy(encoding),
+        encoding_policy=policy,
     )
 
 
@@ -740,12 +743,16 @@ class TestCache(unittest.TestCase):
         with self.assertRaises(ValueError):
             DenseTokenStorage(rows={}, window=None)
         q4 = QuantizedEncoding(bits=4, group_size=64)
-        with self.assertRaises(ValueError):
-            DenseTokenStorage(
-                rows={"keys": ShapeDtype((1, 96), dtype=mx.float32)},
-                window=None,
-                encoding_policy=EncodingPolicy(q4, from_length=5000),
-            )
+        for bad_row in (
+            ShapeDtype((1, 96), dtype=mx.float32),
+            ShapeDtype((1, 64), dtype=mx.int32),
+        ):
+            with self.subTest(row=bad_row), self.assertRaises(ValueError):
+                DenseTokenStorage(
+                    rows={"keys": bad_row},
+                    window=None,
+                    encoding_policy=LengthEncodingPolicy(q4, from_length=5000),
+                )
 
     def test_copy_refusals(self):
         def windowed(*, num_heads: int = 1, max_rollback: int = 0) -> ModelCache:
@@ -1076,7 +1083,7 @@ class TestCache(unittest.TestCase):
         token_storage = functools.partial(
             DenseTokenStorage,
             max_rollback=2,
-            encoding_policy=EncodingPolicy(q8, from_length=6),
+            encoding_policy=LengthEncodingPolicy(q8, from_length=6),
         )
         layer = KVCache(
             num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
@@ -1086,8 +1093,11 @@ class TestCache(unittest.TestCase):
         encodings = []
         for _ in range(4):
             (handle,) = cache.allocate_tokens(num_tokens=2)
+            with self.assertRaises(ValueError):
+                _ = handle.encoding
             x = mx.random.normal((1, 1, 2, 32))
             handle.update_and_fetch(x, x)
+            self.assertEqual(handle.encoding, layer.storage.encoding)
             encodings.append(layer.storage.encoding)
         identity = IdentityEncoding()
         self.assertEqual(encodings, [identity, identity, q8, q8])
@@ -1116,6 +1126,51 @@ class TestCache(unittest.TestCase):
         handle.update_and_fetch(x[:, :, :1], x[:, :, :1])
         self.assertEqual(layer.storage.encoding, q8)
 
+    def test_custom_encoding_policy(self):
+        # A custom multi-stage policy checks all rows upfront, switches at both
+        # thresholds, stays at the lower bit width after rollback, and is
+        # refused by RawKVCache.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        q4 = QuantizedEncoding(bits=4, group_size=64)
+
+        class TwoStagePolicy(EncodingPolicy):
+            def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
+                q8.check_rows(rows)
+                q4.check_rows(rows)
+
+            def choose(self, context: EncodingContext) -> Encoding:
+                if context.longest >= 8:
+                    return q4
+                if context.longest >= 4:
+                    return q8
+                return IdentityEncoding()
+
+        two_stage = functools.partial(
+            DenseTokenStorage, max_rollback=2, encoding_policy=TwoStagePolicy()
+        )
+        with self.assertRaises(ValueError):
+            KVCache(num_heads=1, key_dim=32, dtype=mx.float32, token_storage=two_stage)
+        with self.assertRaises(ValueError):
+            RawKVCache(
+                num_heads=1, key_dim=64, dtype=mx.float32, token_storage=two_stage
+            )
+        layer = KVCache(
+            num_heads=1, key_dim=64, dtype=mx.float32, token_storage=two_stage
+        )
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        stages = []
+        for _ in range(4):
+            (handle,) = cache.allocate_tokens(num_tokens=2)
+            x = mx.random.normal((1, 1, 2, 64))
+            handle.update_and_fetch(x, x)
+            stages.append(handle.encoding)
+        self.assertEqual(stages, [IdentityEncoding(), q8, q8, q4])
+        cache.rollback((2,))
+        (handle,) = cache.allocate_tokens(num_tokens=1)
+        handle.update_and_fetch(x[:, :, :1], x[:, :, :1])
+        self.assertEqual(handle.encoding, q4)
+
     def test_key_cache(self):
         # Keys only, next to the attention's keys and values: as written, then 8
         # bits once a sequence holds 6 tokens, scored in their encoding.
@@ -1123,7 +1178,7 @@ class TestCache(unittest.TestCase):
         token_storage = functools.partial(
             DenseTokenStorage,
             max_rollback=2,
-            encoding_policy=EncodingPolicy(q8, from_length=6),
+            encoding_policy=LengthEncodingPolicy(q8, from_length=6),
         )
         index = KeyCache(
             num_heads=2, key_dim=32, dtype=mx.float32, token_storage=token_storage
@@ -1175,7 +1230,7 @@ class TestCache(unittest.TestCase):
         # The switch to 8 bits re-encodes the rows stored before it.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         token_storage = functools.partial(
-            DenseTokenStorage, encoding_policy=EncodingPolicy(q8, from_length=6)
+            DenseTokenStorage, encoding_policy=LengthEncodingPolicy(q8, from_length=6)
         )
         layer = KVCache(
             num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage
@@ -1206,7 +1261,10 @@ class TestCache(unittest.TestCase):
     def test_raw_cache_refuses_encodings(self):
         # A layer that reads its keys and values itself gets them as written.
         q8 = QuantizedEncoding(bits=8, group_size=32)
-        for policy in (EncodingPolicy(q8), EncodingPolicy(q8, from_length=5000)):
+        for policy in (
+            LengthEncodingPolicy(q8),
+            LengthEncodingPolicy(q8, from_length=5000),
+        ):
             token_storage = functools.partial(DenseTokenStorage, encoding_policy=policy)
             with self.subTest(policy=policy), self.assertRaises(ValueError):
                 RawKVCache(
@@ -1268,7 +1326,7 @@ class TestCache(unittest.TestCase):
             with self.subTest(**arguments), self.assertRaises(ValueError):
                 DenseTokenStorage(rows=rows, window=None, **arguments)
         with self.assertRaises(ValueError):
-            EncodingPolicy(QuantizedEncoding(), from_length=-1)
+            LengthEncodingPolicy(QuantizedEncoding(), from_length=-1)
 
         # A cap leaves smaller windows alone.
         token_storage = functools.partial(DenseTokenStorage, max_kv_size=8)
@@ -1337,7 +1395,7 @@ class TestCache(unittest.TestCase):
         # Rows quantized past 6 tokens are as written again, too.
         q8 = QuantizedEncoding(bits=8, group_size=32)
         token_storage = functools.partial(
-            DenseTokenStorage, encoding_policy=EncodingPolicy(q8, from_length=6)
+            DenseTokenStorage, encoding_policy=LengthEncodingPolicy(q8, from_length=6)
         )
         layer = KVCache(
             num_heads=1, key_dim=32, dtype=mx.float32, token_storage=token_storage

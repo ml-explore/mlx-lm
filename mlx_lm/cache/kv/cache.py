@@ -2,7 +2,7 @@
 
 import mlx.core as mx
 
-from mlx_lm.cache.kv.encodings import Encoded, Encoding, IdentityEncoding
+from mlx_lm.cache.kv.encodings import Encoded, Encoding
 from mlx_lm.cache.kv.storage import TokenStorage, TokenStorageFactory
 from mlx_lm.cache.layer_cache import LayerCache, LayerCacheHandle, Mask, ShapeDtype
 
@@ -37,8 +37,8 @@ class TokenCacheHandle(LayerCacheHandle):
         self._num_tokens = num_tokens
         self._offset = offset
         self._positions = positions
-        # What the forward wrote, read by layers that share this cache.
-        self._fetched: dict[str, Encoded] | None = None
+        # What the forward wrote, and the encoding it was stored in.
+        self._write_result: tuple[dict[str, Encoded], Encoding] | None = None
 
     def make_mask(
         self,
@@ -79,22 +79,25 @@ class TokenCacheHandle(LayerCacheHandle):
 
     @property
     def encoding(self) -> Encoding:
-        """How the rows are stored now."""
-        return self._storage.encoding
+        """How the rows this forward wrote are encoded, even after the storage
+        switches to another encoding."""
+        _, encoding = self._written()
+        return encoding
 
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
-        self._fetched = self._storage.write(
+        written, encoding = self._storage.write(
             rows,
             starts=self._starts,
             num_tokens=self._num_tokens,
             positions=self._positions,
         )
-        return self._fetched
+        self._write_result = written, encoding
+        return written
 
-    def _written(self) -> dict[str, Encoded]:
-        if self._fetched is None:
+    def _written(self) -> tuple[dict[str, Encoded], Encoding]:
+        if self._write_result is None:
             raise ValueError("Nothing was written in this forward yet.")
-        return self._fetched
+        return self._write_result
 
 
 class TokenCache(LayerCache):
@@ -141,7 +144,7 @@ class KVCacheHandle(TokenCacheHandle):
         return rows["keys"], rows["values"]
 
     def keys_and_values(self) -> tuple[Encoded, Encoded]:
-        rows = self._written()
+        rows, _ = self._written()
         return rows["keys"], rows["values"]
 
     def take(self, positions: mx.array) -> tuple[mx.array, mx.array]:
@@ -162,7 +165,7 @@ class KVCacheHandle(TokenCacheHandle):
         sinks: mx.array | None = None,
     ) -> mx.array:
         """Attention over what ``update_and_fetch`` returned."""
-        return self._storage.encoding.attention(
+        return self.encoding.attention(
             queries, keys, values, scale=scale, mask=mask, sinks=sinks
         )
 
@@ -234,10 +237,10 @@ class RawKVCache(TokenCache):
         )
 
         policy = storage.encoding_policy
-        if policy.encoding != IdentityEncoding():
+        if policy is not None:
             raise ValueError(
                 "A layer that reads its keys and values itself keeps them as "
-                f"written; it can't follow {policy}."
+                f"written; it takes no encoding policy, not {policy}."
             )
 
         super().__init__(window=window, storage=storage)
@@ -271,17 +274,18 @@ class KeyCacheHandle(TokenCacheHandle):
         # One product per key head reads each key once; one per query head would make
         # 8-bit keys slower than bf16.
         grouped = queries.reshape(num_sequences, num_key_heads, -1, key_dim)
-        scores = self._storage.encoding.scores(grouped, keys)
+        scores = self.encoding.scores(grouped, keys)
         return scores.reshape(num_sequences, num_query_heads, num_tokens, num_keys)
 
     def decode(self, keys: Encoded) -> mx.array:
         """``keys`` as one array, for reads ``scores`` doesn't cover."""
-        return self._storage.encoding.decode(keys)
+        return self.encoding.decode(keys)
 
     @property
     def keys(self) -> Encoded:
         """What ``update_and_fetch`` returned in this forward, for ties."""
-        return self._written()["keys"]
+        rows, _ = self._written()
+        return rows["keys"]
 
     @property
     def num_keys(self) -> int:

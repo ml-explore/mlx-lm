@@ -2,10 +2,11 @@
 
 import abc
 import dataclasses
+from collections.abc import Mapping
 
 import mlx.core as mx
 
-from mlx_lm.cache.layer_cache import Mask
+from mlx_lm.cache.layer_cache import Mask, ShapeDtype
 from mlx_lm.layers.attention import quantized_scaled_dot_product_attention
 
 __all__ = [
@@ -13,7 +14,9 @@ __all__ = [
     "Encoding",
     "IdentityEncoding",
     "QuantizedEncoding",
+    "EncodingContext",
     "EncodingPolicy",
+    "LengthEncodingPolicy",
 ]
 
 # Rows as stored: the arrays an encoding makes of them, with the tokens on the
@@ -25,9 +28,9 @@ class Encoding(abc.ABC):
     """How rows are stored: encoded from what a layer writes, decoded back, and
     read by the kernels as stored."""
 
-    def check_width(self, width: int, *, name: str) -> None:
-        """Raise unless rows of ``name``, ``width`` wide, can be stored so."""
-        del width, name
+    def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
+        """Raise unless this encoding can store ``rows``."""
+        del rows
 
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
@@ -99,11 +102,17 @@ class QuantizedEncoding(Encoding):
     bits: int = 8
     group_size: int = 64
 
-    def check_width(self, width: int, *, name: str) -> None:
-        if width % self.group_size:
-            raise ValueError(
-                f"Groups of {self.group_size} don't divide {name} of width {width}."
-            )
+    def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
+        for name, row in rows.items():
+            if not mx.issubdtype(row.dtype, mx.floating):
+                raise ValueError(
+                    f"Can't quantize {name} of {row.dtype}; quantization needs a float."
+                )
+            _, width = row.shape
+            if width % self.group_size:
+                raise ValueError(
+                    f"Groups of {self.group_size} don't divide {name} of width {width}."
+                )
 
     def encode(self, array: mx.array) -> Encoded:
         return tuple(mx.quantize(array, group_size=self.group_size, bits=self.bits))
@@ -152,9 +161,32 @@ class QuantizedEncoding(Encoding):
         )
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class EncodingContext:
+    """What a token storage tells an encoding policy before a write.
+
+    ``longest`` is the longest any sequence has been since the storage was last
+    empty, so rollbacks don't revert an encoding switch.
+    """
+
+    longest: int
+
+
+class EncodingPolicy(abc.ABC):
+    """Chooses which ``Encoding`` a token storage keeps rows in."""
+
+    @abc.abstractmethod
+    def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
+        """Raise unless ``rows`` can follow this policy."""
+
+    @abc.abstractmethod
+    def choose(self, context: EncodingContext) -> Encoding:
+        """The encoding to store rows in under ``context``."""
+
+
 @dataclasses.dataclass(frozen=True)
-class EncodingPolicy:
-    """Rows as they are until a sequence holds ``from_length`` tokens, then in
+class LengthEncodingPolicy(EncodingPolicy):
+    """Rows as written until a sequence reaches ``from_length`` tokens, then in
     ``encoding``, which stays after a rollback below the length."""
 
     encoding: Encoding
@@ -166,9 +198,10 @@ class EncodingPolicy:
                 f"from_length can't be negative, but is {self.from_length}."
             )
 
-    def next_encoding(self, current: Encoding, *, length: int) -> Encoding:
-        """The encoding for rows stored in ``current``, once the longest
-        sequence holds ``length`` tokens."""
-        if length >= self.from_length:
+    def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
+        self.encoding.check_rows(rows)
+
+    def choose(self, context: EncodingContext) -> Encoding:
+        if context.longest >= self.from_length:
             return self.encoding
-        return current
+        return IdentityEncoding()
