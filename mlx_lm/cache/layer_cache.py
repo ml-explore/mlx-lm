@@ -53,7 +53,8 @@ class LayerCacheHandle(abc.ABC):
 
     @abc.abstractmethod
     def depends_on(self, *arrays: mx.array) -> None:
-        """Evaluating the cache evaluates ``arrays`` too."""
+        """Evaluating the cache evaluates ``arrays`` too. Call after the
+        forward's writes."""
 
 
 class Storage(abc.ABC):
@@ -84,7 +85,8 @@ class Storage(abc.ABC):
 
     @abc.abstractmethod
     def depends_on(self, *arrays: mx.array) -> None:
-        """Evaluating the storage evaluates ``arrays`` too."""
+        """Evaluating the storage evaluates ``arrays`` too. Need not survive
+        later writes."""
 
     def reserve(self, length: int) -> None:
         """Make room for sequences of ``length`` tokens, if the storage grows with

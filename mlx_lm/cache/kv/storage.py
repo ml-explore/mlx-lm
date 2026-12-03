@@ -302,12 +302,26 @@ class DenseTokenStorage(TokenStorage):
         )
 
     def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
-        self._checked_rows(contents, length=length, longest=longest)
+        if not isinstance(contents, StoredTokens):
+            raise ValueError(
+                f"A token storage takes StoredTokens, not {type(contents).__name__}."
+            )
+        if contents.ranges != self._live_ranges(length, longest=longest):
+            raise ValueError(
+                f"Rows of positions {contents.ranges} are not what a sequence of "
+                f"{length} tokens that held {longest} keeps here."
+            )
+
+        for (start, stop), rows in zip(contents.ranges, contents.rows, strict=True):
+            decoded = {
+                name: contents.encoding.decode(stored) for name, stored in rows.items()
+            }
+            self._check_rows(decoded, num_sequences=1, num_tokens=stop - start)
 
     def write_sequence(
         self, sequence: int, *, contents: StoredTokens, length: int, longest: int
     ) -> None:
-        decoded = self._checked_rows(contents, length=length, longest=longest)
+        self.check_sequence(contents, length=length, longest=longest)
 
         # The encoding stays after a rollback, so follow the longest.
         self._apply_policy(longest)
@@ -315,10 +329,10 @@ class DenseTokenStorage(TokenStorage):
         if contents.encoding != self._encoding:
             rows = tuple(
                 {
-                    name: self._encoding.encode(array)
-                    for name, array in range_rows.items()
+                    name: self._encoding.encode(contents.encoding.decode(stored))
+                    for name, stored in range_rows.items()
                 }
-                for range_rows in decoded
+                for range_rows in rows
             )
 
         # Only grow: the other sequences may need more slots than this one.
@@ -350,6 +364,11 @@ class DenseTokenStorage(TokenStorage):
         return mx.broadcast_to(mx.arange(end), (len(starts), end))
 
     def take(self, positions: mx.array) -> dict[str, mx.array]:
+        if positions.ndim != 2 or positions.shape[0] != self._num_sequences:
+            raise ValueError(
+                f"Expected positions [sequences, picked] for {self._num_sequences} "
+                f"sequences, not of shape {tuple(positions.shape)}."
+            )
         # From the whole buffers: a gather from a slice of them is slower.
         slots = self._slot_of(positions)[:, None, :, None]
         taken = _map_rows(
@@ -434,30 +453,6 @@ class DenseTokenStorage(TokenStorage):
             return None
         return end
 
-    def _checked_rows(
-        self, contents: Any, *, length: int, longest: int
-    ) -> tuple[dict[str, mx.array], ...]:
-        """The rows of ``contents``, decoded; raise unless a sequence of ``length``
-        tokens that held ``longest`` keeps them here."""
-        if not isinstance(contents, StoredTokens):
-            raise ValueError(
-                f"A token storage takes StoredTokens, not {type(contents).__name__}."
-            )
-        if contents.ranges != self._live_ranges(length, longest=longest):
-            raise ValueError(
-                f"Rows of positions {contents.ranges} are not what a sequence of "
-                f"{length} tokens that held {longest} keeps here."
-            )
-
-        decoded = []
-        for (start, stop), rows in zip(contents.ranges, contents.rows, strict=True):
-            range_rows = {
-                name: contents.encoding.decode(stored) for name, stored in rows.items()
-            }
-            self._check_rows(range_rows, num_sequences=1, num_tokens=stop - start)
-            decoded.append(range_rows)
-        return tuple(decoded)
-
     def _live_ranges(self, length: int, *, longest: int) -> tuple[tuple[int, int], ...]:
         """The positions a query can still attend in a sequence of ``length``
         tokens that held ``longest``, in ranges apart: all of them, or the sinks
@@ -519,8 +514,7 @@ class DenseTokenStorage(TokenStorage):
         if sources is None:
             return
 
-        _, num_slots = self._slots_for(max(starts) + num_tokens)
-        indices = sources[:, None, :num_slots, None]
+        indices = sources[:, None, :, None]
 
         def moved(array: mx.array) -> mx.array:
             return mx.take_along_axis(array, indices, axis=_TOKEN_AXIS)
@@ -598,6 +592,10 @@ class DenseTokenStorage(TokenStorage):
         if self._ring is None:
             return end
         return min(end, self._ring.capacity)
+
+    @property
+    def _num_sequences(self) -> int:
+        return next(iter(self._rows.values()))[0].shape[0]
 
     @property
     def _num_slots(self) -> int:
@@ -781,6 +779,7 @@ class Ring:
         held = self.slot_positions(
             positions[:, :1] - 1, num_tokens=num_tokens, start=start
         )
+        # Map through the old ring before switching to the new size.
         sources = self.slot_of(mx.maximum(held, 0))
         self._size = size
         return sources

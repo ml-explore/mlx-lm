@@ -1,7 +1,5 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any
-
 import mlx.core as mx
 
 from mlx_lm.cache.kv.encodings import Encoded, Encoding, IdentityEncoding
@@ -40,7 +38,7 @@ class TokenCacheHandle(LayerCacheHandle):
         self._offset = offset
         self._positions = positions
         # What the forward wrote, read by layers that share this cache.
-        self._fetched: Any = None
+        self._fetched: dict[str, Encoded] | None = None
 
     def make_mask(
         self,
@@ -85,14 +83,15 @@ class TokenCacheHandle(LayerCacheHandle):
         return self._storage.encoding
 
     def _write(self, rows: dict[str, mx.array]) -> dict[str, Encoded]:
-        return self._storage.write(
+        self._fetched = self._storage.write(
             rows,
             starts=self._starts,
             num_tokens=self._num_tokens,
             positions=self._positions,
         )
+        return self._fetched
 
-    def _written(self) -> Any:
+    def _written(self) -> dict[str, Encoded]:
         if self._fetched is None:
             raise ValueError("Nothing was written in this forward yet.")
         return self._fetched
@@ -139,21 +138,16 @@ class KVCacheHandle(TokenCacheHandle):
         self, keys: mx.array, values: mx.array
     ) -> tuple[Encoded, Encoded]:
         rows = self._write({"keys": keys, "values": values})
-        self._fetched = rows["keys"], rows["values"]
-        return self._fetched
+        return rows["keys"], rows["values"]
 
     def keys_and_values(self) -> tuple[Encoded, Encoded]:
-        return self._written()
+        rows = self._written()
+        return rows["keys"], rows["values"]
 
     def take(self, positions: mx.array) -> tuple[mx.array, mx.array]:
         """The keys and values at ``positions`` [sequences, picked], decoded:
         [sequences, heads, picked, dim] each, for a layer that reads only some."""
         self._written()
-        if positions.ndim != 2 or positions.shape[0] != len(self._starts):
-            raise ValueError(
-                f"Expected positions [sequences, picked] for {len(self._starts)} "
-                f"sequences, not of shape {tuple(positions.shape)}."
-            )
         rows = self._storage.take(positions)
         return rows["keys"], rows["values"]
 
@@ -253,8 +247,7 @@ class KeyCacheHandle(TokenCacheHandle):
     def update_and_fetch(self, keys: mx.array) -> Encoded:
         """Store keys [sequences, heads, tokens, key_dim]; return those the
         queries see, as stored."""
-        self._fetched = self._write({"keys": keys})["keys"]
-        return self._fetched
+        return self._write({"keys": keys})["keys"]
 
     def scores(
         self,
@@ -288,7 +281,7 @@ class KeyCacheHandle(TokenCacheHandle):
     @property
     def keys(self) -> Encoded:
         """What ``update_and_fetch`` returned in this forward, for ties."""
-        return self._written()
+        return self._written()["keys"]
 
     @property
     def num_keys(self) -> int:
