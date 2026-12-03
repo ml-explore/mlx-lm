@@ -915,8 +915,11 @@ class TestModels(unittest.TestCase):
                     ckpt[p + name] = v[:r]
                     ckpt[inject + name] = v[r:]
             p = pre + "layers.1.ple.ple_embedding.ngram_embedding."
+            ckpt[p + "weight_scale"] = mx.array([2.0])
             for name in ("weight", "scales", "biases"):
                 table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(n)])
+                if name != "weight":
+                    table = table / 2
                 rows = math.ceil(table.shape[0] / 128) * 128
                 table = mx.pad(table, [(0, rows - table.shape[0]), (0, 0)])
                 for i, part in enumerate(mx.split(table, 4)):
@@ -971,6 +974,15 @@ class TestModels(unittest.TestCase):
         for i, x in enumerate((a, b)):
             alone = model(mx.concatenate([x, step[:1]], axis=1))[:, -1:]
             self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-4))
+
+        # A Qwen4 MoE config as transformers saves it.
+        layer_types = ["linear_attention"] * 3 + ["indexed_attention"]
+        config = {
+            "model_type": "qwen4_moe",
+            "text_config": {**args.text_config, "layer_types": layer_types},
+        }
+        moe = qwen4_exp.ModelArgs.from_dict(config)
+        self.assertEqual(moe.text.layer_types, args.text.layer_types)
 
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
