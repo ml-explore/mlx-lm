@@ -11,8 +11,10 @@ from mlx_lm.cache.kv.cache import (
 )
 from mlx_lm.cache.kv.encodings import (
     Encoding,
+    EncodingContext,
     EncodingPolicy,
     IdentityEncoding,
+    LengthEncodingPolicy,
     QuantizedEncoding,
 )
 from mlx_lm.cache.kv.storage import (
@@ -45,7 +47,9 @@ __all__ = [
     "Encoding",
     "IdentityEncoding",
     "QuantizedEncoding",
+    "EncodingContext",
     "EncodingPolicy",
+    "LengthEncodingPolicy",
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",

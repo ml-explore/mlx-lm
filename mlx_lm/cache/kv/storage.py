@@ -12,8 +12,10 @@ import mlx.core as mx
 from mlx_lm.cache.kv.encodings import (
     Encoded,
     Encoding,
+    EncodingContext,
     EncodingPolicy,
     IdentityEncoding,
+    LengthEncodingPolicy,
     QuantizedEncoding,
 )
 from mlx_lm.cache.layer_cache import (
@@ -39,6 +41,8 @@ _TOKEN_AXIS = 2
 # Dense buffers grow by a multiple of this many slots.
 _LENGTH_CHUNK = 256
 
+_IDENTITY = IdentityEncoding()
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class StoredTokens:
@@ -54,9 +58,7 @@ class TokenStorage(Storage):
     """Rows per sequence along a position axis: named arrays of [heads, width]
     per token, for every position or the last ``window`` plus ``max_rollback``.
     With ``max_kv_size``, a layer whose window is missing or larger keeps its
-    first ``num_sinks`` positions and the last ``max_kv_size - num_sinks``.
-    Before every write and copy it asks ``encoding_policy`` which encoding to
-    keep them in."""
+    first ``num_sinks`` positions and the last ``max_kv_size - num_sinks``."""
 
     def __init__(
         self,
@@ -66,7 +68,6 @@ class TokenStorage(Storage):
         max_rollback: int = 0,
         max_kv_size: int | None = None,
         num_sinks: int = 4,
-        encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding()),
     ):
         super().__init__()
         if not rows:
@@ -100,15 +101,10 @@ class TokenStorage(Storage):
         self._empty_rows = {}
         for name, row in rows.items():
             num_heads, width = row.shape
-            # Found now, not once the policy first encodes.
-            encoding_policy.encoding.check_width(width, name=name)
             self._empty_rows[name] = mx.zeros((0, num_heads, 0, width), row.dtype)
         self._window = window
         self._max_rollback = max_rollback
         self._num_sinks = num_sinks
-        self._encoding_policy = encoding_policy
-        # Until the first write or copy asks the policy.
-        self._encoding: Encoding = IdentityEncoding()
 
     def write(
         self,
@@ -117,10 +113,11 @@ class TokenStorage(Storage):
         starts: tuple[int, ...],
         num_tokens: int,
         positions: mx.array,
-    ) -> dict[str, Encoded]:
+    ) -> tuple[dict[str, Encoded], Encoding]:
         """Store a forward's rows, at ``positions`` [sequences, tokens]; return
-        those its queries attend to, laid out as ``key_positions`` says."""
-        self._check_rows(rows, num_sequences=len(starts), num_tokens=num_tokens)
+        those its queries attend to, laid out as ``key_positions`` says, and the
+        encoding they are in."""
+        self._check_arrays(rows, num_sequences=len(starts), num_tokens=num_tokens)
         return self._write(
             rows, starts=starts, num_tokens=num_tokens, positions=positions
         )
@@ -180,13 +177,14 @@ class TokenStorage(Storage):
         return self._max_rollback
 
     @property
+    @abc.abstractmethod
     def encoding(self) -> Encoding:
         """How the rows are stored now."""
-        return self._encoding
 
     @property
-    def encoding_policy(self) -> EncodingPolicy:
-        return self._encoding_policy
+    def encoding_policy(self) -> EncodingPolicy | None:
+        """The policy that chooses encodings; None when rows stay as written."""
+        return None
 
     @property
     def window(self) -> int | None:
@@ -205,7 +203,7 @@ class TokenStorage(Storage):
         starts: tuple[int, ...],
         num_tokens: int,
         positions: mx.array,
-    ) -> dict[str, Encoded]:
+    ) -> tuple[dict[str, Encoded], Encoding]:
         """``write``, after the rows are checked."""
 
     def _returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
@@ -221,7 +219,7 @@ class TokenStorage(Storage):
         """``end`` when every sequence's rows are positions 0 to ``end - 1``, in
         order; otherwise None."""
 
-    def _check_rows(
+    def _check_arrays(
         self, rows: Mapping[str, mx.array], *, num_sequences: int, num_tokens: int
     ) -> None:
         """Raise unless ``rows`` holds ``num_sequences`` x ``num_tokens`` rows of
@@ -245,7 +243,9 @@ TokenStorageFactory = Callable[..., TokenStorage]
 class DenseTokenStorage(TokenStorage):
     """A buffer per encoded array, [sequences, heads, slots, width]: a slot per
     position, or with a window, the slots of a ``Ring``. The slots grow in
-    chunks, by an eighth at least, or to what ``reserve`` asked for."""
+    chunks, by an eighth at least, or to what ``reserve`` asked for. Before
+    every write and copy it asks ``encoding_policy``, if any, which encoding to
+    keep its rows in."""
 
     def __init__(
         self,
@@ -255,7 +255,7 @@ class DenseTokenStorage(TokenStorage):
         max_rollback: int = 0,
         max_kv_size: int | None = None,
         num_sinks: int = 4,
-        encoding_policy: EncodingPolicy = EncodingPolicy(IdentityEncoding()),
+        encoding_policy: EncodingPolicy | None = None,
     ):
         super().__init__(
             rows=rows,
@@ -263,8 +263,12 @@ class DenseTokenStorage(TokenStorage):
             max_rollback=max_rollback,
             max_kv_size=max_kv_size,
             num_sinks=num_sinks,
-            encoding_policy=encoding_policy,
         )
+        if encoding_policy is not None:
+            # Found now, not once the policy first encodes.
+            encoding_policy.check_rows(rows)
+        self._encoding_policy = encoding_policy
+        self._encoding: Encoding = _IDENTITY
         self._ring: "Ring | None" = None
         if self._window is not None:
             self._ring = Ring(
@@ -316,7 +320,7 @@ class DenseTokenStorage(TokenStorage):
             decoded = {
                 name: contents.encoding.decode(stored) for name, stored in rows.items()
             }
-            self._check_rows(decoded, num_sequences=1, num_tokens=stop - start)
+            self._check_arrays(decoded, num_sequences=1, num_tokens=stop - start)
 
     def write_sequence(
         self, sequence: int, *, contents: StoredTokens, length: int, longest: int
@@ -384,11 +388,19 @@ class DenseTokenStorage(TokenStorage):
         self._rows = {**self._rows, name: tied}
 
     @property
+    def encoding(self) -> Encoding:
+        return self._encoding
+
+    @property
+    def encoding_policy(self) -> EncodingPolicy | None:
+        return self._encoding_policy
+
+    @property
     def state(self) -> tuple[mx.array, ...]:
         return tuple(array for encoded in self._rows.values() for array in encoded)
 
     def _reset(self) -> None:
-        self._encoding = IdentityEncoding()
+        self._encoding = _IDENTITY
         self._rows = {
             name: self._encoding.encode(mx.zeros_like(empty))
             for name, empty in self._empty_rows.items()
@@ -396,6 +408,7 @@ class DenseTokenStorage(TokenStorage):
         if self._ring is not None:
             self._ring.reset()
         self._reserved = 0
+        self._longest = 0
 
     def _read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
@@ -413,7 +426,7 @@ class DenseTokenStorage(TokenStorage):
         starts: tuple[int, ...],
         num_tokens: int,
         positions: mx.array,
-    ) -> dict[str, Encoded]:
+    ) -> tuple[dict[str, Encoded], Encoding]:
         end = max(starts) + num_tokens
         self._apply_policy(end)
         encoded = {name: self._encoding.encode(array) for name, array in rows.items()}
@@ -426,11 +439,12 @@ class DenseTokenStorage(TokenStorage):
 
         slots = self._slots_in_use(end)
         if slots == self._num_slots:
-            return self._rows
-        return {
+            return self._rows, self._encoding
+        sliced = {
             name: tuple(array[:, :, :slots] for array in arrays)
             for name, arrays in self._rows.items()
         }
+        return sliced, self._encoding
 
     def _returns_only_attended_rows(self, *, starts: tuple[int, ...]) -> bool:
         # A full ring of exactly the window holds only what the newest query
@@ -471,7 +485,11 @@ class DenseTokenStorage(TokenStorage):
         return tuple(ranges)
 
     def _apply_policy(self, length: int) -> None:
-        encoding = self._encoding_policy.next_encoding(self._encoding, length=length)
+        if self._encoding_policy is None:
+            return
+
+        self._longest = max(self._longest, length)
+        encoding = self._encoding_policy.choose(EncodingContext(longest=self._longest))
         if encoding == self._encoding:
             return
 
@@ -645,6 +663,10 @@ class TransientTokenStorage(TokenStorage):
         del arrays
 
     @property
+    def encoding(self) -> Encoding:
+        return _IDENTITY
+
+    @property
     def max_rollback(self) -> int:
         # It keeps no rows to roll back to.
         return 0
@@ -660,10 +682,10 @@ class TransientTokenStorage(TokenStorage):
         starts: tuple[int, ...],
         num_tokens: int,
         positions: mx.array,
-    ) -> dict[str, Encoded]:
+    ) -> tuple[dict[str, Encoded], Encoding]:
         del num_tokens, positions
         self._check_from_start(starts)
-        return {name: (array,) for name, array in rows.items()}
+        return {name: (array,) for name, array in rows.items()}, _IDENTITY
 
     def _aligned_key_end(
         self, *, starts: tuple[int, ...], num_tokens: int
@@ -689,10 +711,10 @@ def make_token_storage(
 ) -> TokenStorageFactory:
     """Dense token storage with rollback room, a size cap, and rows quantized to
     ``bits`` once a sequence holds ``quantize_from`` tokens."""
-    encoding_policy = EncodingPolicy(IdentityEncoding())
+    encoding_policy = None
     if bits is not None:
         quantized = QuantizedEncoding(bits=bits, group_size=group_size)
-        encoding_policy = EncodingPolicy(quantized, from_length=quantize_from)
+        encoding_policy = LengthEncodingPolicy(quantized, from_length=quantize_from)
     return functools.partial(
         DenseTokenStorage,
         max_rollback=max_rollback,
