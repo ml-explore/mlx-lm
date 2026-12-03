@@ -37,16 +37,13 @@ class BaseModelArgs:
 
 
 class BaseModel(nn.Module):
-    """The base of every model, built-in or plug-in. ``model_args`` is the class
-    of its arguments, set in the class body: ``model_args = ModelArgs``.
+    """The base of every model.
 
     Its ``__call__`` takes the inputs [sequences, tokens] positionally and the
     rest by keyword: ``model(inputs, cache=cache, input_embeddings=...)``. Given
     no cache, it runs on ``self.transient_cache``. Every module below
     that takes a cache follows the same rule: its data positionally, then
     ``cache`` and the rest by keyword."""
-
-    model_args: type[BaseModelArgs]
 
     def create_cache(
         self, *, token_storage: TokenStorageFactory = DenseTokenStorage
