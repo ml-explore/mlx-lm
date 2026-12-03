@@ -383,7 +383,10 @@ class Attention(nn.Module):
         )
 
         if sparse:
-            out = self._sparse_attention(q, keys, values, *selection)
+            if not isinstance(kv_cache, KVCacheHandle):
+                # A slice of the legacy buffers is not contiguous: read them whole.
+                keys, values = kv_cache.keys, kv_cache.values
+            out = self._sparse_attention(q, keys, values, *selection, cache=kv_cache)
         else:
             if selection is not None:
                 # The selection is causal and has no padding: it replaces `mask`.
@@ -401,6 +404,8 @@ class Attention(nn.Module):
         values: mx.array,
         tok: mx.array,
         valid: mx.array,
+        *,
+        cache: Any,
     ) -> mx.array:
         """Attention of each query over its selected key positions only: one Metal
         kernel at prefill if it supports the inputs, else gather + SDPA."""
@@ -413,11 +418,17 @@ class Attention(nn.Module):
                 return out[None]
         B, H, S, _ = q.shape
         if S == 1:
-            # The picked rows of every kv head, [B, kv_heads, picked, head_dim]. The
-            # keys may be a slice of the buffers, which a flat view would copy.
-            rows = tok.reshape(B, 1, -1, 1)
-            k = mx.take_along_axis(keys, rows, axis=2)
-            v = mx.take_along_axis(values, rows, axis=2)
+            if isinstance(cache, KVCacheHandle):
+                k, v = cache.take(tok[:, 0])
+            else:
+                # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t)
+                # is row (b * kv_heads + g) * T + t. Faster than take_along_axis for
+                # B > 1.
+                T = keys.shape[2]
+                first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1)
+                rows = first + tok[:, :1]
+                k = mx.take(keys.reshape(-1, keys.shape[-1]), rows, axis=0)
+                v = mx.take(values.reshape(-1, values.shape[-1]), rows, axis=0)
             return mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask=valid[:, None]
             )

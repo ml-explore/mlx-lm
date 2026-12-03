@@ -167,6 +167,11 @@ class TokenStorage(Storage):
         negative where there is none. Past a shorter sequence's end, rows carry
         positions after its queries, which the mask hides."""
 
+    @abc.abstractmethod
+    def take(self, positions: mx.array) -> dict[str, mx.array]:
+        """The rows at ``positions`` [sequences, picked], decoded: [sequences,
+        heads, picked, width] per name."""
+
     @property
     def max_rollback(self) -> int | None:
         # Without a window every row is kept.
@@ -343,6 +348,15 @@ class DenseTokenStorage(TokenStorage):
             last = positions[:, -1:]
             return ring.slot_positions(last, num_tokens=num_tokens, start=start)
         return mx.broadcast_to(mx.arange(end), (len(starts), end))
+
+    def take(self, positions: mx.array) -> dict[str, mx.array]:
+        # From the whole buffers: a gather from a slice of them is slower.
+        slots = self._slot_of(positions)[:, None, :, None]
+        taken = _map_rows(
+            lambda array: mx.take_along_axis(array, slots, axis=_TOKEN_AXIS),
+            self._rows,
+        )
+        return {name: self._encoding.decode(encoded) for name, encoded in taken.items()}
 
     def depends_on(self, *arrays: mx.array) -> None:
         # The first stored array, as evaluating the rows evaluates it.
@@ -624,6 +638,10 @@ class TransientTokenStorage(TokenStorage):
         del num_tokens
         self._check_from_start(starts)
         return positions
+
+    def take(self, positions: mx.array) -> dict[str, mx.array]:
+        del positions
+        raise ValueError("A transient storage keeps no rows to take.")
 
     def depends_on(self, *arrays: mx.array) -> None:
         del arrays
