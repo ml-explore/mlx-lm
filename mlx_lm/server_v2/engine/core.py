@@ -23,6 +23,7 @@ from mlx_lm.generate import TextState, TextStateMachine
 from mlx_lm.models import cache
 from mlx_lm.server_v2 import settings
 from mlx_lm.server_v2.engine import distributed, errors, generations, protocol
+from mlx_lm.utils import maybe_set_recommended_wired_limit
 
 __all__ = ["Engine", "EngineStatus"]
 
@@ -91,6 +92,8 @@ class Engine:
         self._model = model
         self.config = config
         self.error: BaseException | None = None
+        # The wired limit to restore when the engine closes.
+        self._old_wired_limit: int | None = None
 
         # Set by the warm-up before the OK status; read-only after it.
         self._vocab_size = 0
@@ -120,6 +123,11 @@ class Engine:
         """
         if self._task is not None:
             raise RuntimeError("An engine can start only once.")
+
+        # A model above the default wired limit pages its weights in and out
+        # on every use, which slows all work and can trip the GPU watchdog.
+        # Raise the limit before the warm-up evaluates the model.
+        self._old_wired_limit = maybe_set_recommended_wired_limit()
 
         # Not only parameters: the worker thread cannot evaluate, e.g. RoPE
         mx.eval(self._model.state)
@@ -189,6 +197,11 @@ class Engine:
             self._add_command(_Close())
 
         await self.join()
+
+        # The worker stopped, so no async eval is in flight.
+        if self._old_wired_limit is not None:
+            mx.set_wired_limit(self._old_wired_limit)
+            self._old_wired_limit = None
 
     async def join(self) -> None:
         """Wait until the engine stops, e.g. on a rank without a server."""
