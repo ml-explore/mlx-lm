@@ -1327,6 +1327,9 @@ class TestCache(unittest.TestCase):
                 DenseTokenStorage(rows=rows, window=None, **arguments)
         with self.assertRaises(ValueError):
             LengthEncodingPolicy(QuantizedEncoding(), from_length=-1)
+        for group_size in (0, -64):
+            with self.subTest(group_size=group_size), self.assertRaises(ValueError):
+                QuantizedEncoding(group_size=group_size)
 
         # A cap leaves smaller windows alone.
         token_storage = functools.partial(DenseTokenStorage, max_kv_size=8)
