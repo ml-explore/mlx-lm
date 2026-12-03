@@ -5,6 +5,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import mlx.core as mx
 
@@ -19,9 +20,12 @@ from mlx_lm.models.cache import (
     KVCache,
     QuantizedKVCache,
     RotatingKVCache,
+    gather_prompt_cache,
     load_prompt_cache,
     make_prompt_cache,
     save_prompt_cache,
+    shard_prompt_cache,
+    shardable_prompt_cache,
     trim_prompt_cache,
 )
 from mlx_lm.utils import load
@@ -834,6 +838,98 @@ class TestPromptCache(unittest.TestCase):
         mask = create_attention_mask(h, c, window_size=4)
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
+
+    def _replicated_cache(self):
+        """A cache list in the shape of an MLA model's: CacheLists of two KV
+        caches, with distinct values so a wrong slice shows up."""
+
+        def kv(keys_dim, values_dim, tag):
+            c = KVCache()
+            shape = (1, 1, 6, keys_dim)
+            c.keys = mx.arange(6 * keys_dim).reshape(shape) + 100 * tag
+            c.values = mx.arange(6 * values_dim).reshape(shape[:-1] + (values_dim,))
+            c.values += 1000 * tag
+            c.offset = 6
+            return c
+
+        return [CacheList(kv(8, 4, 0), kv(8, 4, 1)), kv(8, 4, 2)]
+
+    @staticmethod
+    def _leaf_caches(prompt_cache):
+        for c in prompt_cache:
+            if isinstance(c, CacheList):
+                yield from c.caches
+            else:
+                yield c
+
+    def test_shardable_prompt_cache(self):
+        cache = self._replicated_cache()
+        self.assertTrue(shardable_prompt_cache(cache, 2))
+        self.assertTrue(shardable_prompt_cache(cache, 4))
+        # One rank has nothing to shard.
+        self.assertFalse(shardable_prompt_cache(cache, 1))
+        # A feature dimension that does not divide the ranks.
+        self.assertFalse(shardable_prompt_cache(cache, 3))
+        # Only plain KV caches shard.
+        cache[0].caches[0].trim(1)
+        cache[1] = RotatingKVCache(max_size=4)
+        self.assertFalse(shardable_prompt_cache(cache, 2))
+        # An empty cache does not block sharding.
+        cache = self._replicated_cache()
+        cache[0].caches[0].keys = None
+        self.assertTrue(shardable_prompt_cache(cache, 2))
+
+    def test_shard_prompt_cache(self):
+        full = self._replicated_cache()
+        rank_0 = copy.deepcopy(full)
+        rank_1 = copy.deepcopy(full)
+        shard_prompt_cache(rank_0, 0, 2)
+        shard_prompt_cache(rank_1, 1, 2)
+
+        for full_c, c0, c1 in zip(self._leaf_caches(full), *map(
+            self._leaf_caches, (rank_0, rank_1)
+        )):
+            self.assertEqual(full_c.offset, c0.offset)
+            for name in ("keys", "values"):
+                array = getattr(full_c, name)
+                d = array.shape[-1] // 2
+                self.assertTrue(mx.array_equal(getattr(c0, name), array[..., :d]))
+                self.assertTrue(mx.array_equal(getattr(c1, name), array[..., d:]))
+
+    def test_shard_gather_roundtrip(self):
+        size = 2
+        full = self._replicated_cache()
+        ranks = [copy.deepcopy(full) for _ in range(size)]
+        for rank in range(size):
+            shard_prompt_cache(ranks[rank], rank, size)
+
+        def contributions(prompt_cache):
+            # The arrays this rank contributes, in the gather's order.
+            out = []
+            for c in self._leaf_caches(prompt_cache):
+                for name in ("keys", "values"):
+                    array = getattr(c, name)
+                    if array is not None:
+                        out.append(mx.moveaxis(array, -1, 0))
+            return out
+
+        per_rank = [contributions(ranks[rank]) for rank in range(size)]
+        indices = iter(range(len(per_rank[0])))
+        group = mock.Mock(size=lambda: size)
+
+        def all_gather(array, group=None, stream=None):
+            # What the real collective returns: the ranks in order, axis 0.
+            i = next(indices)
+            return mx.concatenate([per_rank[rank][i] for rank in range(size)], axis=0)
+
+        with mock.patch.object(mx.distributed, "all_gather", all_gather):
+            gather_prompt_cache(ranks[0], group)
+
+        for full_c, got in zip(self._leaf_caches(full), self._leaf_caches(ranks[0])):
+            self.assertEqual(full_c.offset, got.offset)
+            for name in ("keys", "values"):
+                mx.eval(getattr(full_c, name), getattr(got, name))
+                self.assertTrue(mx.array_equal(getattr(full_c, name), getattr(got, name)))
 
 
 if __name__ == "__main__":

@@ -370,6 +370,8 @@ class _Worker:
 
         # Whether every layer's cache can drop its last tokens.
         self._trimmable = False
+        # Whether the store keeps a slice of each entry per rank.
+        self._store_sharded = False
 
         # Every request from its submit to its end, by handle.
         self._generations: dict[int, generations.Generation] = {}
@@ -389,8 +391,16 @@ class _Worker:
         Return the vocabulary size.
         """
         distributed.sync_seed(self._group)
-        vocab_size, trimmable = _probe_model(self._model)
+        vocab_size, trimmable, probe_cache = _probe_model(self._model)
         self._trimmable = _sync_trimmable(trimmable, group=self._group)
+
+        # Every rank of a tensor-parallel group holds the same replicated
+        # cache, so the store keeps a slice per rank and gathers on a fetch.
+        self._store_sharded = (
+            self._group is not None
+            and getattr(self._model, "replicated_kv_cache", False)
+            and cache.shardable_prompt_cache(probe_cache, self._group.size())
+        )
 
         self._cache_store = cache.LRUPromptCache(
             max_size=self._config.prompt_cache_size,
@@ -572,6 +582,10 @@ class _Worker:
         )
         if prompt_cache is None:
             prompt_cache = cache.make_prompt_cache(self._model)
+        elif self._store_sharded:
+            # The store holds one slice per rank: rebuild the full cache.
+            # Every rank fetches the same entry, so all ranks gather here.
+            cache.gather_prompt_cache(prompt_cache, self._group)
 
         num_cached = len(tokens) - 1 - len(rest)
         return prompt_cache, num_cached
@@ -621,6 +635,10 @@ class _Worker:
         cache_type: str = "assistant",
     ) -> None:
         """Keep a cache in the cache store, at the same size on every rank."""
+        # The stored cache is dead: slice it in place, no copy.
+        if self._store_sharded:
+            cache.shard_prompt_cache(prompt_cache, self.rank, self._group.size())
+
         # A pipeline rank holds only its layers: every rank counts the largest.
         nbytes = sum(c.nbytes for c in prompt_cache)
         nbytes = distributed.all_max(self._group, nbytes)
@@ -752,8 +770,9 @@ def _context_max_tokens(
     return max_tokens
 
 
-def _probe_model(model: nn.Module) -> tuple[int, bool]:
-    """Run the model once; return its vocabulary size and whether its cache trims."""
+def _probe_model(model: nn.Module) -> tuple[int, bool, list[Any]]:
+    """Run the model once; return the vocabulary size, whether the cache
+    trims, and the cache itself."""
     prompt_cache = cache.make_prompt_cache(model)
     if names := _unbatchable(prompt_cache):
         raise ValueError(f"The cache of this model cannot batch: {names}.")
@@ -761,7 +780,7 @@ def _probe_model(model: nn.Module) -> tuple[int, bool]:
     logits = model(mx.zeros((1, cache.KVCache.step), mx.uint32), cache=prompt_cache)
     mx.eval(logits)
     vocab_size = logits.shape[-1]
-    return vocab_size, _all_trimmable(prompt_cache)
+    return vocab_size, _all_trimmable(prompt_cache), prompt_cache
 
 
 def _unbatchable(prompt_cache: list[Any]) -> set[str]:

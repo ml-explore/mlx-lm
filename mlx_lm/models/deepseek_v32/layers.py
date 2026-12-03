@@ -114,9 +114,12 @@ class Indexer(nn.Module):
             scores = (mx.maximum(scores, 0) * weights).sum(axis=1, keepdims=True)
         if mask is not None:
             scores = mx.where(mask, scores, -float("inf"))
-        return mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
-            ..., -self.index_topk :
+        topk = mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
+            ..., -self.index_topk:
         ]
+        # The slice shares the score-sized parent's buffer: copy it, or the
+        # parent stays pinned for as long as the top-k is in use.
+        return mx.contiguous(topk)
 
 
 class DeepseekV32Attention(nn.Module):
