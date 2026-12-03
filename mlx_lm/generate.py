@@ -608,11 +608,13 @@ def speculative_generate_step(
           list of trimmable legacy caches for both models. Default: a new
           ``ModelCache`` with ``kv_bits``.
         draft_cache (ModelCache, optional): The draft model's cache, able to
-          roll back ``num_draft_tokens - 1``. Default: a new one, when
-          ``prompt_cache`` is a ``ModelCache``.
+          roll back ``num_draft_tokens - 1`` and holding as many tokens as
+          ``prompt_cache``. Default: a new one, when ``prompt_cache`` is a
+          ``ModelCache``.
         prefill_step_size (int): Step size for processing the prompt.
-        kv_bits (int, optional): Number of bits to use for KV cache quantization.
-          None implies no cache quantization. Default: ``None``.
+        kv_bits (int, optional): Number of bits to use for KV cache quantization,
+          in the caches made here. None implies no cache quantization.
+          Default: ``None``.
         kv_group_size (int): Group size for KV cache quantization. Default: ``64``.
         quantized_kv_start (int): Step to begin using a quantized KV cache.
            when ``kv_bits`` is non-None. Default: ``5000``.
@@ -625,40 +627,45 @@ def speculative_generate_step(
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
 
-    token_storage = make_token_storage(
-        max_rollback=num_draft_tokens,
-        bits=kv_bits,
-        group_size=kv_group_size,
-        quantize_from=quantized_kv_start,
-    )
+    if kv_bits is not None and (
+        isinstance(prompt_cache, ModelCache) or draft_cache is not None
+    ):
+        raise ValueError(
+            "A given ModelCache has its encoding from the token storage it "
+            "was made with: give kv_bits to that instead."
+        )
+
+    # The model drops up to every draft token, the drafter one fewer.
+    model_rollback = num_draft_tokens
+    draft_rollback = max(num_draft_tokens - 1, 0)
+    storage_options = {
+        "bits": kv_bits,
+        "group_size": kv_group_size,
+        "quantize_from": quantized_kv_start,
+    }
+    token_storage = make_token_storage(max_rollback=model_rollback, **storage_options)
+    draft_storage = make_token_storage(max_rollback=draft_rollback, **storage_options)
     # A first forward that reads arrays made on another stream is slower.
     with mx.stream(stream):
         if prompt_cache is None:
             prompt_cache = model.create_cache(token_storage=token_storage)
-        elif isinstance(prompt_cache, ModelCache) and kv_bits is not None:
-            raise ValueError(
-                "A given ModelCache has its encoding from the token storage it "
-                "was made with: give kv_bits to that instead."
-            )
         if isinstance(prompt_cache, ModelCache):
             model_cache = prompt_cache
             if draft_cache is None:
-                if any(model_cache.lengths):
-                    raise ValueError(
-                        "A prompt_cache that holds tokens needs the draft_cache "
-                        "that holds them too."
-                    )
-                draft_cache = draft_model.create_cache(token_storage=token_storage)
+                draft_cache = draft_model.create_cache(token_storage=draft_storage)
+            for cache in (model_cache, draft_cache):
+                _continue_one_sequence(cache)
+            if model_cache.lengths != draft_cache.lengths:
+                raise ValueError(
+                    f"The prompt_cache holds {model_cache.lengths[0]} tokens and the "
+                    f"draft_cache {draft_cache.lengths[0]}: speculative decoding "
+                    "needs both to hold the same tokens."
+                )
 
-            # The model drops up to every draft token, the drafter one fewer.
-            needs = (
-                (model_cache, num_draft_tokens),
-                (draft_cache, num_draft_tokens - 1),
-            )
+            needs = ((model_cache, model_rollback), (draft_cache, draft_rollback))
             # Room for the prompt, the first new tokens and the drafts past them.
             num_new = len(prompt) + _reserved_new_tokens(max_tokens) + num_draft_tokens
             for cache, needed in needs:
-                _continue_one_sequence(cache)
                 limit = cache.max_rollback
                 if limit is not None and limit < needed:
                     raise ValueError(

@@ -102,6 +102,10 @@ class QuantizedEncoding(Encoding):
     bits: int = 8
     group_size: int = 64
 
+    def __post_init__(self) -> None:
+        if self.group_size < 1:
+            raise ValueError(f"group_size must be positive, not {self.group_size}.")
+
     def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
         for name, row in rows.items():
             if not mx.issubdtype(row.dtype, mx.floating):

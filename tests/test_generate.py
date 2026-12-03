@@ -8,7 +8,7 @@ from typing import List
 
 import mlx.core as mx
 
-from mlx_lm.cache import DenseTokenStorage
+from mlx_lm.cache import DenseTokenStorage, ModelCache
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -22,7 +22,7 @@ from mlx_lm.generate import (
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.utils import load
-from tests.test_cache import tiny_qwen3_next
+from tests.test_cache import tiny_llama, tiny_qwen3_next
 
 
 class TestGenerate(unittest.TestCase):
@@ -233,11 +233,32 @@ class TestGenerate(unittest.TestCase):
         with self.assertRaises(ValueError):
             next(gen)
 
+    def test_speculative_draft_rolls_back_one_fewer(self):
+        # A drafter whose window holds one draft token fewer still fits.
+        mx.random.seed(0)
+        model = tiny_llama(sliding_window=4)
+        draft = tiny_llama(sliding_window=2)
+        mx.eval(model.parameters(), draft.parameters())
+        prompt = mx.array([1, 2, 3, 4, 5])
+
+        expected = [t for t, _ in generate_step(prompt, model, max_tokens=8)]
+        gen = speculative_generate_step(
+            prompt, model, draft, num_draft_tokens=3, max_tokens=8
+        )
+        self.assertEqual([t for t, _, _ in gen], expected)
+
     def test_model_cache_refusals(self):
         prompt = mx.array([1, 2, 3])
         two_sequences = self.model.create_cache()
         two_sequences.allocate_sequence()
         two_sequences.allocate_sequence()
+
+        def holding_prompt() -> ModelCache:
+            cache = self.model.create_cache()
+            cache.allocate_sequence()
+            self.model(prompt[None], cache=cache.allocate_tokens(num_tokens=3))
+            return cache
+
         refused = [
             # Options a given cache has from its token storage.
             generate_step(
@@ -249,6 +270,13 @@ class TestGenerate(unittest.TestCase):
                 prompt_cache=self.model.create_cache(),
                 max_kv_size=64,
             ),
+            speculative_generate_step(
+                prompt,
+                self.model,
+                self.model,
+                draft_cache=self.model.create_cache(),
+                kv_bits=4,
+            ),
             # Generation continues one sequence.
             generate_step(prompt, self.model, prompt_cache=two_sequences),
             # A legacy list holds both models' caches.
@@ -259,6 +287,17 @@ class TestGenerate(unittest.TestCase):
                 prompt_cache=make_prompt_cache(self.model)
                 + make_prompt_cache(self.model),
                 draft_cache=self.model.create_cache(),
+            ),
+            # Both models' caches hold the same tokens.
+            speculative_generate_step(
+                prompt,
+                self.model,
+                self.model,
+                prompt_cache=holding_prompt(),
+                draft_cache=self.model.create_cache(),
+            ),
+            speculative_generate_step(
+                prompt, self.model, self.model, draft_cache=holding_prompt()
             ),
         ]
         for gen in refused:
