@@ -50,7 +50,7 @@ class ModelArgs(BaseModelArgs):
     # Other optional parameters
     position_embedding_type: str = "rope"
     tie_word_embeddings: bool = True
-    time_step_limit: Tuple[float, float] = (0.001, 100.0)
+    time_step_limit: Tuple[float, float] = (0.0, float("inf"))
 
     # rope_theta may arrive as a flat field (older configs) or nested under
     # rope_parameters (newer transformers releases, e.g. Granite 4.0 Hybrid
