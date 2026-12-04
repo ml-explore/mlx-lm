@@ -61,6 +61,7 @@ MODEL_REMAPPING = {
     "deepseek_v41_text": "deepseek_v41",
     "qwen3_5_moe": "qwen3_5",
     "qwen3_vl_moe": "qwen3_vl",
+    "qwen4_moe": "qwen4_exp",
     "solar_open": "glm4_moe",
     # Package names cannot have hyphens.
     "lfm2-vl": "lfm2_vl",
