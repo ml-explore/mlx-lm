@@ -3,7 +3,8 @@
 """Packages whose make_cache gives some layers a sliding window, and mistral3,
 which takes its language model from ministral3, mistral4 or llama."""
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import mlx.nn as nn
 

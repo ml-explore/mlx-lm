@@ -10,7 +10,7 @@ import functools
 import pkgutil
 import types
 import unittest
-from typing import Callable
+from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn

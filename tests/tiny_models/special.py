@@ -4,7 +4,7 @@
 concatenated or shared keys and values, looped layers, sparse-attention
 indexers, layers without attention, and models that reach into their caches."""
 
-from typing import Callable
+from collections.abc import Callable
 
 import mlx.nn as nn
 
