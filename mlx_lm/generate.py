@@ -571,7 +571,10 @@ def speculative_generate_step(
                 logits = processor(tokens, logits)
 
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-        y = sampler(logprobs)
+        # Greedy argmax is shift-invariant; feeding logits directly avoids
+        # materializing full-vocab logsumexp when callers only eval tokens,
+        # while still returning exact lazy logprobs.
+        y = greedy_sampler(logits) if sampler is greedy_sampler else sampler(logprobs)
         return y, logprobs
 
     def _step(model, cache, y, n_predict=1):
@@ -614,7 +617,12 @@ def speculative_generate_step(
             return mx.array([], mx.uint32)
         ys = []
         for _ in range(num_draft):
-            y, _ = _step(draft_model, draft_cache, y)
+            if not logits_processors and sampler is greedy_sampler:
+                logits = draft_model(y[None], cache=draft_cache)[:, -1, :]
+                quantize_cache_fn(draft_cache)
+                y = greedy_sampler(logits)
+            else:
+                y, _ = _step(draft_model, draft_cache, y)
             mx.async_eval(y)
             ys.append(y)
         return mx.concatenate(ys)
