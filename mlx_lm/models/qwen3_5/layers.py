@@ -143,7 +143,11 @@ class GatedDeltaNet(nn.Module):
 class DecoderLayer(nn.Module):
     def __init__(self, args: TextModelArgs, layer_idx: int):
         super().__init__()
-        self.is_linear = (layer_idx + 1) % args.full_attention_interval != 0
+        lt = args.layer_types
+        if lt is not None and layer_idx < len(lt):
+            self.is_linear = lt[layer_idx] != "full_attention"
+        else:
+            self.is_linear = (layer_idx + 1) % args.full_attention_interval != 0
         if self.is_linear:
             self.linear_attn = GatedDeltaNet(args)
         else:

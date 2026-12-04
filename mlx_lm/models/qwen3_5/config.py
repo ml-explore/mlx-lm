@@ -31,6 +31,9 @@ class TextModelArgs(BaseModelArgs):
     attention_bias: bool = False
     head_dim: Optional[int] = None
     full_attention_interval: int = 4
+    # Explicit per-layer attention types (e.g. after attention-layer pruning).
+    # When present and long enough, overrides the full_attention_interval rule.
+    layer_types: Optional[List[str]] = None
 
     # MoE fields (optional, for Qwen3_5MoeForConditionalGeneration)
     num_experts: int = 0
