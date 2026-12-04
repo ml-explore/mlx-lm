@@ -164,6 +164,49 @@ class TestGenerate(unittest.TestCase):
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
 
+    def test_speculative_greedy_skips_draft_logsumexp(self):
+        from unittest import mock
+
+        prompt = mx.array(self.tokenizer.encode("Hello"))
+        lse_calls = 0
+        orig_lse = mx.logsumexp
+
+        def counting_lse(*args, **kwargs):
+            nonlocal lse_calls
+            lse_calls += 1
+            return orig_lse(*args, **kwargs)
+
+        with mock.patch.object(mx, "logsumexp", counting_lse):
+            spec_out = [
+                (int(t), lp, bool(fd))
+                for t, lp, fd in speculative_generate_step(
+                    prompt,
+                    self.model,
+                    self.model,
+                    num_draft_tokens=2,
+                    max_tokens=5,
+                    sampler=make_sampler(temp=0.0),
+                )
+            ]
+
+        # 5 tokens with nd=2 and identical draft/target => 2 verify steps,
+        # 0 logsumexp nodes built on draft steps.
+        verify_steps = sum(1 for _, _, fd in spec_out if not fd) + (
+            1 if spec_out[-1][2] else 0
+        )
+        self.assertEqual(lse_calls, verify_steps)
+
+        plain_out = [
+            (int(t), lp)
+            for t, lp in generate_step(
+                prompt, self.model, max_tokens=5, sampler=make_sampler(temp=0.0)
+            )
+        ]
+        self.assertEqual([t for t, _, _ in spec_out], [t for t, _ in plain_out])
+        for (_, lp_s, _), (_, lp_p) in zip(spec_out, plain_out):
+            mx.eval(lp_s, lp_p)
+            self.assertTrue(mx.allclose(lp_s, lp_p, atol=1e-4).item())
+
     def test_stream_generate_input_embeddings(self):
         sampler = make_sampler(temp=0.0)  # determinate sampler
 
