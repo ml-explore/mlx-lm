@@ -4,7 +4,7 @@
 full-attention keys and values: llama, and mimo to youtu_llm with the Qwen
 vision-language models. full_attention_a has the others."""
 
-from typing import Callable
+from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn

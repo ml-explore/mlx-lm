@@ -3,7 +3,7 @@
 """Packages with recurrent layers that keep a state cache (gated delta, Mamba,
 RWKV, short convolutions), alone or next to attention layers."""
 
-from typing import Callable
+from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn

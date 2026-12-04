@@ -5,7 +5,7 @@ full-attention keys and values: apertus to llama4_text, and mistral4 with the
 DeepSeek models it builds on. full_attention_b has the others."""
 
 import math
-from typing import Callable
+from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn
