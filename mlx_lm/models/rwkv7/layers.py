@@ -6,6 +6,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ShapeDtype, StateCache, StateCacheHandle, TokenStorageFactory
 from mlx_lm.models.rwkv7.config import ModelArgs
 from mlx_lm.models.rwkv7.kernels import wkv7_kernel
 
@@ -160,11 +161,10 @@ class Rwkv7TimeMixing(nn.Module):
             bias=False,
         )
 
-    def __call__(self, x, v_first, cache):
-        if cache is None:
-            token_shift_cache, state_cache = None, None
-        else:
-            token_shift_cache, state_cache = cache[0], cache[1]
+    def __call__(
+        self, x: mx.array, *, v_first: mx.array | None, cache: StateCacheHandle
+    ) -> tuple[mx.array, mx.array]:
+        token_shift_cache, state_cache = cache[0], cache[1]
 
         B, L, D = x.shape
         x_prev = self.token_shift(x, token_shift_cache)
@@ -208,9 +208,8 @@ class Rwkv7TimeMixing(nn.Module):
             out + (receptance * key * self.r_k).sum(axis=-1, keepdims=True) * value
         ).reshape([B, L, D])
 
-        if cache is not None:
-            cache[0] = x[:, -1:, :]
-            cache[1] = new_state_cache
+        cache[0] = x[:, -1:, :]
+        cache[1] = new_state_cache
 
         out = self.o_proj(out * gate)
         return out, v_first
@@ -250,12 +249,11 @@ class Rwkv7ChannelMixing(nn.Module):
 
         self.token_shift = TokenShift()
 
-    def __call__(self, x, cache) -> mx.array:
-        state = cache[2] if cache is not None else None
+    def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
+        state = cache[2]
         x_prev = self.token_shift(x, state)
         xx = addcmul(x, x_prev - x, self.x_k)
-        if cache is not None:
-            cache[2] = x[:, -1:, :]
+        cache[2] = x[:, -1:, :]
         return self.value(nn.relu2(self.key(xx)))
 
 
@@ -270,11 +268,29 @@ class Rwkv7Layer(nn.Module):
         self.attn_norm = nn.LayerNorm(args.hidden_size, eps=args.norm_eps)
         self.ffn_norm = nn.LayerNorm(args.hidden_size, eps=args.norm_eps)
 
-    def __call__(self, x, v_first, cache):
+    def __call__(
+        self, x: mx.array, *, v_first: mx.array | None, cache: StateCacheHandle
+    ) -> tuple[mx.array, mx.array]:
         if self.layer_idx == 0:
             x = self.pre_norm(x)
 
-        h, v_first = self.attn(self.attn_norm(x), v_first, cache)
+        h, v_first = self.attn(self.attn_norm(x), v_first=v_first, cache=cache)
         h = x + h
-        out = h + self.ffn(self.ffn_norm(h), cache)
+        out = h + self.ffn(self.ffn_norm(h), cache=cache)
         return out, v_first
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        """One cache for both mixings: the time mixing's last input and wkv
+        state, then the channel mixing's last input."""
+        del token_storage
+        last_input = (1, self.attn.hidden_size)
+        wkv_state = (self.attn.num_heads, self.attn.head_dim, self.attn.head_dim)
+        return StateCache(
+            (
+                ShapeDtype(last_input, dtype=dtype),
+                ShapeDtype(wkv_state, dtype=dtype),
+                ShapeDtype(last_input, dtype=dtype),
+            )
+        )

@@ -6,9 +6,18 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import (
+    ShapeDtype,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
+from mlx_lm.models.deepseek_v41.cache import (
+    CompressedCache,
+    CompressedCacheHandle,
+    append,
+)
 from mlx_lm.models.deepseek_v41.config import ModelArgs
 from mlx_lm.models.deepseek_v41.kernels import sinkhorn
 
@@ -20,11 +29,9 @@ __all__ = [
     "Experts",
     "HyperConnection",
     "Indexer",
-    "LayerCache",
     "MoE",
     "Router",
     "SharedMLP",
-    "append",
     "collapse",
 ]
 
@@ -54,63 +61,6 @@ def _apply_rope(
     return mx.concatenate([head, tail.astype(x.dtype)], axis=-1)
 
 
-def append(cached: Optional[mx.array], new: mx.array) -> mx.array:
-    if cached is None:
-        return new
-    return mx.concatenate([cached, new], axis=1)
-
-
-class LayerCache:
-    """Cache for one decoder layer: the sliding window, the closed compressed
-    groups and their index keys, and the rows of the group that is still open.
-    """
-
-    def __init__(self, window_size: int):
-        self.window_size = window_size
-        self.offset = 0
-        self.window = None
-        self.compress_kv = None
-        self.index_k = None
-        self.pending_kv = None
-        self.pending_gate = None
-
-    def update_window(self, kv: mx.array) -> mx.array:
-        """Return the window with kv appended, and keep its last rows."""
-        window = append(self.window, kv)
-        self.window = window[:, -self.window_size :]
-        self.offset += kv.shape[1]
-        return window
-
-    @property
-    def state(self) -> tuple[Optional[mx.array], ...]:
-        return (
-            self.window,
-            self.compress_kv,
-            self.index_k,
-            self.pending_kv,
-            self.pending_gate,
-            mx.array(self.offset),
-        )
-
-    def is_trimmable(self) -> bool:
-        # Evicted window rows and closed compressed groups cannot be restored.
-        return False
-
-    def empty(self) -> bool:
-        return self.offset == 0
-
-    @property
-    def nbytes(self) -> int:
-        arrays = (
-            self.window,
-            self.compress_kv,
-            self.index_k,
-            self.pending_kv,
-            self.pending_gate,
-        )
-        return sum(a.nbytes for a in arrays if a is not None)
-
-
 class DeepseekV41SwiGLU(nn.Module):
     """DeepSeek-V4.1's clamped SwiGLU activation."""
 
@@ -138,7 +88,7 @@ class Compressor(nn.Module):
         self.kv_norm = nn.RMSNorm(args.head_dim, eps=args.rms_norm_eps)
 
     def __call__(
-        self, x: mx.array, start_pos: int, cache: LayerCache
+        self, x: mx.array, start_pos: int, cache: CompressedCacheHandle
     ) -> tuple[Optional[mx.array], int]:
         """Pool each full group of ratio tokens into one latent. Return the
         latents, or None if no group is full, and the index of the first one."""
@@ -146,12 +96,12 @@ class Compressor(nn.Module):
             return self.kv_norm(self.kv_proj(x)), start_pos
 
         h = x.astype(mx.float32)
-        pending = 0 if cache.pending_kv is None else cache.pending_kv.shape[1]
-        kv = append(cache.pending_kv, self.kv_proj(h))
-        gate = append(cache.pending_gate, self.gate_proj(h))
+        pending_kv, pending_gate = cache.open_group
+        pending = 0 if pending_kv is None else pending_kv.shape[1]
+        kv = append(pending_kv, self.kv_proj(h))
+        gate = append(pending_gate, self.gate_proj(h))
         full = kv.shape[1] - kv.shape[1] % self.ratio
-        cache.pending_kv = kv[:, full:]
-        cache.pending_gate = gate[:, full:]
+        cache.keep_open_group(kv[:, full:], gate[:, full:])
         # A group takes the position of its first token, and the RoPE scale
         # multiplies the offset by the ratio, so return the group index.
         first = (start_pos - pending) // self.ratio
@@ -334,6 +284,7 @@ class Attention(nn.Module):
         self.num_heads = args.num_attention_heads
         self.head_dim = args.head_dim
         self.rope_dim = args.qk_rope_head_dim
+        self.window = args.sliding_window
         self.o_groups = args.o_groups
         ratios = args.compress_ratios
         self.ratio = int(ratios[layer_id]) if layer_id < len(ratios) else 0
@@ -391,7 +342,7 @@ class Attention(nn.Module):
         *,
         start_pos: int,
         window_idx: mx.array,
-        cache: LayerCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> mx.array:
         batch, length, _ = x.shape
@@ -442,11 +393,11 @@ class Attention(nn.Module):
         x: mx.array,
         *,
         start_pos: int,
-        cache: LayerCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> None:
         """Add the new compressed KV and index keys to the cache, and share them."""
-        latent, first = self.compressor(x, start_pos, cache)
+        latent, first = self.compressor(x, start_pos=start_pos, cache=cache)
         if latent is not None:
             kv = _apply_rope(
                 latent,
@@ -456,7 +407,7 @@ class Attention(nn.Module):
                 scale=self.ratio,
             )
             kv = _fake_quant_fp4(kv, block_size=16, e4m3_scale=True)
-            cache.compress_kv = append(cache.compress_kv, kv)
+            cache.add_compress_kv(kv)
             if self.is_index_source:
                 k = self.indexer.k_norm(self.indexer.k_proj(latent))
                 k = _apply_rope(
@@ -467,7 +418,7 @@ class Attention(nn.Module):
                     scale=self.ratio,
                 )
                 k = _fake_quant_fp4(k, block_size=32)
-                cache.index_k = append(cache.index_k, k)
+                cache.add_index_k(k)
         shared["compress_kv"] = cache.compress_kv
         if self.is_index_source:
             shared["index_k"] = cache.index_k
@@ -626,7 +577,7 @@ class DecoderLayer(nn.Module):
         *,
         start_pos: int,
         window_idx: mx.array,
-        cache: LayerCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> tuple[mx.array, mx.array]:
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
@@ -640,3 +591,19 @@ class DecoderLayer(nn.Module):
         h = self.mlp(self.post_attention_layernorm(collapse(streams, attn_pre)))
         streams = _expand(h, streams, ffn_post, ffn_comb)
         return streams, ffn_pre
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> CompressedCache:
+        # The stopgap keeps its own arrays: it can't cap or encode them, as the
+        # storage of keys without a window shows. Any quantization group divides
+        # its 128.
+        probe = token_storage(
+            rows={"keys": ShapeDtype((1, 128), dtype=dtype)}, window=None
+        )
+        if probe.window is not None or probe.encoding_policy is not None:
+            raise ValueError(
+                "DeepSeek-V4.1 keeps its own cache for now; it can't follow "
+                f"{token_storage}."
+            )
+        return CompressedCache(window_size=self.self_attn.window)

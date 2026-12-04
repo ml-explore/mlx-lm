@@ -5,7 +5,9 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.nanochat.config import ModelArgs
 from mlx_lm.models.nanochat.layers import TransformerBlock, rms_norm
 
@@ -23,17 +25,10 @@ class NanoChatModel(nn.Module):
         self.wte = nn.Embedding(args.vocab_size, args.hidden_size)
         self.h = [TransformerBlock(args) for _ in range(args.num_hidden_layers)]
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.wte(inputs)
         # Critical: norm after token embedding
         h = rms_norm(h)
-
-        if cache is None:
-            cache = [None] * len(self.h)
 
         mask = create_attention_mask(h, cache[0])
 
@@ -51,7 +46,7 @@ def softcap(logits, cap=15.0):
     return cap * mx.tanh(logits / cap)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -60,10 +55,10 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         out = self.transformer(inputs, cache=cache)
         logits = self.lm_head(out)
 

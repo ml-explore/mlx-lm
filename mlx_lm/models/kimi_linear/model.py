@@ -1,13 +1,15 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.kimi_linear import checkpoint
 from mlx_lm.models.kimi_linear.config import ModelArgs
 from mlx_lm.models.kimi_linear.layers import KimiDecoderLayer
@@ -31,14 +33,8 @@ class KimiLinearModel(nn.Module):
                 self.attn_idx = i
                 break
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         ssm_mask = create_ssm_mask(h, cache[self.ssm_idx])
         attn_mask = create_attention_mask(h, cache[self.attn_idx], return_array=True)
@@ -50,7 +46,7 @@ class KimiLinearModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -62,11 +58,11 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        out = self.model(inputs, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         if self.lm_head is None:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
@@ -102,7 +98,7 @@ class Model(nn.Module):
         caches: List[Any] = []
         for layer in self.layers:
             if layer.is_linear:
-                caches.append(ArraysCache(size=4))
+                caches.append(legacy_cache.ArraysCache(size=4))
             else:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

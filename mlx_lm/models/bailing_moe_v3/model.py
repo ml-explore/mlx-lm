@@ -1,16 +1,16 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any
-
 import mlx.core as mx
 from mlx import nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.bailing_moe_v3 import checkpoint
 from mlx_lm.models.bailing_moe_v3.config import ModelArgs
 from mlx_lm.models.bailing_moe_v3.layers import BailingDecoderLayer
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.base import BaseModel
 
 __all__ = [
     "BailingModel",
@@ -35,10 +35,8 @@ class BailingModel(nn.Module):
             None,
         )
 
-    def __call__(self, inputs: mx.array, cache: Any | None = None) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         hidden = self.word_embeddings(inputs)
-        if cache is None:
-            cache = [None] * len(self.layers)
         attention_mask = (
             create_attention_mask(
                 hidden, cache[self.attention_index], return_array=True
@@ -57,7 +55,7 @@ class BailingModel(nn.Module):
         return self.norm(hidden)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -69,8 +67,12 @@ class Model(nn.Module):
             else nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         )
 
-    def __call__(self, inputs: mx.array, cache: Any | None = None) -> mx.array:
-        hidden = self.model(inputs, cache)
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        hidden = self.model(inputs, cache=cache)
         if self.lm_head is None:
             return self.model.word_embeddings.as_linear(hidden)
         return self.lm_head(hidden)
@@ -107,6 +109,10 @@ class Model(nn.Module):
 
     def make_cache(self):
         return [
-            ArraysCache(size=4) if layer.is_linear else KVCache()
+            (
+                legacy_cache.ArraysCache(size=4)
+                if layer.is_linear
+                else legacy_cache.KVCache()
+            )
             for layer in self.layers
         ]

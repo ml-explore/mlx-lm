@@ -1,11 +1,11 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models import llama
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.smollm3 import checkpoint
 from mlx_lm.models.smollm3.config import ModelArgs
 from mlx_lm.models.smollm3.layers import NoPE
@@ -15,7 +15,7 @@ __all__ = [
 ]
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     """Wrapper around Llama that respects NoPE layers in SmolLM-3."""
 
     def __init__(self, args: ModelArgs):
@@ -34,10 +34,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
-        out = self.model(inputs, cache, input_embeddings)
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

@@ -112,8 +112,12 @@ class _SparsePrefillTests:
         x = mx.random.normal((1, 64, 64))
         qr = mx.random.normal((1, 64, 32))
         mask = create_causal_mask(64)
-        stock = indexer(x, qr, mask)
-        blocked = attention.blocked_topk(indexer, x, qr, mask, None, block=16)
+        # Each call writes the first layer's indexer keys, to a cache of its own
+        # that keeps nothing.
+        _, stock_cache = model.transient_cache(x)[0]
+        _, blocked_cache = model.transient_cache(x)[0]
+        stock = indexer(x, qr=qr, mask=mask, cache=stock_cache)
+        blocked = attention.blocked_topk(indexer, x, qr, mask, blocked_cache, block=16)
         # Rows with fewer than index_topk causal keys also select masked keys.
         rows = slice(indexer.index_topk - 1, None)
         self.assertTrue(

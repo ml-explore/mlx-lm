@@ -1,14 +1,16 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
-from mlx_lm.models.cache import CacheList, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v32 import checkpoint
 from mlx_lm.models.deepseek_v32.config import ModelArgs
 from mlx_lm.models.deepseek_v32.layers import DeepseekV32DecoderLayer, DeepseekV32MLP
@@ -30,43 +32,23 @@ class DeepseekV32Model(PipelineMixin, nn.Module):
         ]
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        h = self.embed_tokens(inputs)
 
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
+        mask = create_attention_mask(h, cache[0][0], return_array=True)
 
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
-        mask = create_attention_mask(
-            h, cache[0][0] if cache[0] else None, return_array=True
-        )
-
-        # Receive from the previous process in the pipeline
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
+        h = self.pipeline_receive(h)
 
         for layer, c in zip(self.pipeline_layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
-        # Send to the next process in the pipeline
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1][0].keys = mx.depends(cache[-1][0].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
+        # The send is tied to the last layer's first cache.
+        h = self.pipeline_send(h, cache=cache[-1][0])
 
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config
@@ -75,11 +57,11 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         return self.lm_head(out)
 
     def sanitize(self, weights):
@@ -155,4 +137,7 @@ class Model(nn.Module):
         return self.model.pipeline_layers
 
     def make_cache(self):
-        return [CacheList(KVCache(), KVCache()) for _ in self.layers]
+        return [
+            legacy_cache.CacheList(legacy_cache.KVCache(), legacy_cache.KVCache())
+            for _ in self.layers
+        ]

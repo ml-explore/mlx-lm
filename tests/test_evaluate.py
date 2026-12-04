@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 
+from mlx_lm.cache import ModelCache
 from mlx_lm.evaluate import MLXLM
 
 
@@ -64,8 +65,8 @@ class TestMLXLM(unittest.TestCase):
                 return [int(token) for token in text.split()]
 
         class Model:
-            def make_cache(self):
-                return []
+            def create_cache(self):
+                return ModelCache([])
 
             def __call__(self, inputs, cache=None):
                 logits = mx.arange(11, dtype=mx.float32)

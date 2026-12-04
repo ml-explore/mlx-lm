@@ -3,7 +3,9 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.phi3small import checkpoint
 from mlx_lm.models.phi3small.config import ModelArgs
 from mlx_lm.models.phi3small.layers import TransformerBlock
@@ -31,44 +33,39 @@ class Phi3Model(nn.Module):
             args.hidden_size, eps=args.layer_norm_epsilon
         )
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
         if self.mup_embedding_multiplier:
             h = self.mup_embedding_multiplier * h
 
-        if cache is None:
-            cache = [None] * len(self.layers)
-
         mask = create_attention_mask(h, cache[0], return_array=True)
 
         for layer, c in zip(self.layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.final_layernorm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.model_type = args.model_type
         self.model = Phi3Model(args)
         self.args = args
         self.mup_width_multiplier = args.mup_width_multiplier
+        dummy_ids = [100256, 100258, 100259, 100260, 100264, 100265]
+        dummy_ids += list(range(100267, 100352))
+        # Only those in the vocabulary.
         self._dummy_tokenizer_ids = mx.array(
-            [100256, 100258, 100259, 100260, 100264, 100265]
-            + list(range(100267, 100352))
+            [i for i in dummy_ids if i < args.vocab_size], dtype=mx.int32
         )
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         out = self.model.embed_tokens.as_linear(out)
         if self.mup_width_multiplier:
             out = out / self.mup_width_multiplier

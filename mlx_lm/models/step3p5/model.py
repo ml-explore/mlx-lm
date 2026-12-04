@@ -1,13 +1,15 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, List, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.step3p5 import checkpoint
 from mlx_lm.models.step3p5.config import ModelArgs
 from mlx_lm.models.step3p5.layers import Step3p5DecoderLayer, Step3p5MLP
@@ -39,15 +41,8 @@ class Step3p5Model(nn.Module):
             (i for i, l in enumerate(self.layers) if not l.is_sliding), None
         )
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[List[Any]] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
-
-        if cache is None:
-            cache = [None] * self.num_layers
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        h = self.embed_tokens(inputs)
 
         full_mask = None
         swa_mask = None
@@ -67,7 +62,7 @@ class Step3p5Model(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -76,11 +71,11 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         return self.lm_head(out)
 
     def sanitize(self, weights):
@@ -165,9 +160,9 @@ class Model(nn.Module):
     def make_cache(self):
         return [
             (
-                RotatingKVCache(max_size=self.args.sliding_window)
+                legacy_cache.RotatingKVCache(max_size=self.args.sliding_window)
                 if layer.is_sliding
-                else KVCache()
+                else legacy_cache.KVCache()
             )
             for layer in self.layers
         ]

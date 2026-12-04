@@ -3,6 +3,7 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.models.muse_glimmer.config import ModelArgs
@@ -26,6 +27,9 @@ class Attention(nn.Module):
 
         self.layer_type = args.layer_types[layer_idx]
         self.is_sliding = self.layer_type == "sliding_attention"
+        self.window = None
+        if self.is_sliding:
+            self.window = args.sliding_window
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
 
         self.q_proj = nn.Linear(dim, self.n_heads * self.head_dim, bias=False)
@@ -38,7 +42,9 @@ class Attention(nn.Module):
         if self.use_rope:
             self.rope = nn.RoPE(self.head_dim, traditional=False, base=args.rope_theta)
 
-    def __call__(self, x: mx.array, mask=None, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, L, _ = x.shape
 
         q = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim)
@@ -54,12 +60,11 @@ class Attention(nn.Module):
         v = v.transpose(0, 2, 1, 3)
 
         if self.use_rope:
-            offset = cache.offset if cache is not None else 0
+            offset = cache.offset
             q = self.rope(q, offset=offset)
             k = self.rope(k, offset=offset)
 
-        if cache is not None:
-            k, v = cache.update_and_fetch(k, v)
+        k, v = cache.update_and_fetch(k, v)
 
         out = scaled_dot_product_attention(
             q, k, v, cache=cache, scale=self.scale, mask=mask
@@ -100,10 +105,12 @@ class DecoderLayer(nn.Module):
             args.hidden_size, eps=args.post_norm_eps
         )
 
-    def __call__(self, x: mx.array, mask=None, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         residual = x
         h = self.input_layernorm(x)
-        h = self.self_attn(h, mask, cache)
+        h = self.self_attn(h, mask=mask, cache=cache)
         h = self.post_attention_layernorm(h)
         h = residual + h
 
@@ -112,3 +119,14 @@ class DecoderLayer(nn.Module):
         h = self.mlp(h)
         h = self.post_feedforward_layernorm(h)
         return residual + h
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )

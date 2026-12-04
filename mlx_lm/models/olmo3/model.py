@@ -1,12 +1,12 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.olmo3.config import ModelArgs
 from mlx_lm.models.olmo3.layers import Olmo3DecoderLayer
 
@@ -32,15 +32,8 @@ class Olmo3Model(nn.Module):
         self.ga_idx = args.layer_types.index("full_attention")
         self.layer_types = args.layer_types
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         full_mask = create_attention_mask(h, cache[self.ga_idx])
         sliding_window_mask = create_attention_mask(
@@ -49,12 +42,12 @@ class Olmo3Model(nn.Module):
 
         for layer, c, layer_type in zip(self.layers, cache, self.layer_types):
             mask = full_mask if layer_type == "full_attention" else sliding_window_mask
-            h = layer(h, mask, cache=c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -64,11 +57,11 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
-        out = self.model(inputs, cache)
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:
@@ -83,7 +76,9 @@ class Model(nn.Module):
         caches = []
         for lt in self.model.layer_types:
             if lt == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             else:
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.args.sliding_window)
+                )
         return caches

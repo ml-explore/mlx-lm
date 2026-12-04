@@ -6,10 +6,24 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    IdentityEncoding,
+    KeyCache,
+    KeyCacheHandle,
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.qwen4_exp.config import TextArgs
 
 __all__ = [
@@ -116,10 +130,7 @@ class GatedDeltaNet(nn.Module):
         self.out_proj = nn.Linear(self.value_dim, d, bias=False)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: mx.array | None = None,
-        cache: Any | None = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         B, S, _ = x.shape
         mixed_qkv = self.in_proj_qkv(x)
@@ -129,15 +140,14 @@ class GatedDeltaNet(nn.Module):
 
         conv_state = (
             cache[0]
-            if (cache is not None and cache[0] is not None)
+            if cache[0] is not None
             else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
         )
         if mask is not None:
             mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
-        if cache is not None:
-            n_keep = self.conv_kernel_size - 1
-            cache[0] = _keep_last(conv_input, n=n_keep, lengths=cache.lengths)
+        n_keep = self.conv_kernel_size - 1
+        cache[0] = _keep_last(conv_input, n=n_keep, lengths=cache.lengths)
         conv_out = nn.silu(self.conv1d(conv_input))
 
         q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
@@ -147,7 +157,7 @@ class GatedDeltaNet(nn.Module):
 
         q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
 
-        state = cache[1] if cache is not None else None
+        state = cache[1]
         out, state = gated_delta_update(
             q,
             k,
@@ -160,9 +170,8 @@ class GatedDeltaNet(nn.Module):
             mask=mask,
             use_kernel=not self.training,
         )
-        if cache is not None:
-            cache[1] = state
-            cache.advance(S)
+        cache[1] = state
+        cache.advance(S)
 
         return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
 
@@ -191,40 +200,14 @@ class QSAIndexer(nn.Module):
             rotary_dim, base=args.rope_theta, scale=self.compress_ratio
         )
 
-    def _update_cache(
-        self, raw_k: mx.array, cache: Any, pad: mx.array | None
-    ) -> mx.array:
-        """Add the raw keys to the cache and return all of them. The values buffer
-        holds the key of each complete block at the block's last row; no other row is
-        read. In token rows, the block keys follow trim, save/load and batching of the
-        cache without other code."""
-        S = raw_k.shape[1]
-        r = self.compress_ratio
-        # The values of the new rows are written below.
-        keys = cache.update_and_fetch(raw_k[:, None], raw_k[:, None])[0][:, 0]
-        n = keys.shape[1]
-        # Each new row gets the mean of the r rows that end at it. Rows before row 0
-        # are zeros: they are in no block.
-        start = n - S - (r - 1)
-        rows = keys[:, max(start, 0) :]
-        if start < 0:
-            rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
-        # Window i is rows i to i + r - 1 of `rows`, as a strided view.
-        B, m, d = rows.shape
-        windows = mx.as_strided(rows, (B, S, r, d), (m * d, d, d, 1))
-        pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
-        # Row t gets RoPE at t - pad - (r - 1): the first token of a block ending at t.
-        offset = start if pad is None else start - pad
-        block_keys = self.rope(self.k_layernorm(pooled), offset=offset)
-        cache.values[..., n - S : n, :] = block_keys[:, None]
-        return keys
-
     def __call__(
-        self, x: mx.array, cache: Any | None = None
+        self, x: mx.array, *, cache: tuple[KeyCacheHandle, KeyCacheHandle]
     ) -> tuple[mx.array, mx.array] | None:
         """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
         picked blocks, then the query's own partial block. None when all keys fit in
-        the budget (causal attention)."""
+        the budget (causal attention). ``cache`` holds the keys, then each row's
+        block key: that of the block ending at the row."""
+        key_cache, block_cache = cache
         B, S, _ = x.shape
         r = self.compress_ratio
         qk = self.index_qk_proj(x)
@@ -233,29 +216,38 @@ class QSAIndexer(nn.Module):
         # One key head (`indexer_kv_heads` is 1).
         raw_k = qk[..., split:].reshape(B, S, self.head_dim)
 
-        offset = cache.offset if cache is not None else 0
+        offset = key_cache.offset
         # With left padding, each row's blocks start at its first real token.
-        pad = getattr(cache, "left_padding", None)
-        if cache is not None:
-            raw_k = self._update_cache(raw_k, cache, pad)
+        pad = getattr(key_cache, "left_padding", None)
+        q_pos = mx.array(offset).reshape(-1, 1) + mx.arange(S)
+        # Each query's column: its position, after the padding.
+        q_cols = q_pos if pad is None else q_pos + pad[:, None]
+        raw_k = key_cache.decode(key_cache.update_and_fetch(raw_k[:, None]))[:, 0]
         kv_len = raw_k.shape[1]
+
+        # Each new row's block key: the mean of the r rows ending at it, with RoPE
+        # at the first of them. Rows before row 0 are zeros: they are in no block.
+        window = q_cols[..., None] - (r - 1) + mx.arange(r)
+        window = mx.broadcast_to(window, (B, S, r)).reshape(B, -1, 1)
+        rows = mx.take_along_axis(raw_k, mx.maximum(window, 0), axis=1)
+        rows = mx.where(window >= 0, rows, 0).reshape(B, S, r, -1)
+        pooled = rows.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
+        block_rows = self.rope(self.k_layernorm(pooled), offset=offset - (r - 1))
+        block_rows = block_cache.update_and_fetch(block_rows[:, None])
+        block_rows = block_cache.decode(block_rows)[:, 0]
 
         # Every visible token fits in the budget: the causal mask is enough.
         if kv_len <= self.token_budget:
             return None
 
         n_blocks = kv_len // r
-        if cache is None:
-            blocks = raw_k[:, : n_blocks * r].reshape(B, n_blocks, r, self.head_dim)
-            block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-            block_keys = self.block_rope(self.k_layernorm(block_keys))
-        elif pad is None:
-            block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
+        if pad is None:
+            block_keys = block_rows[:, r - 1 : n_blocks * r : r]
         else:
             # A block that runs past the buffer is never visible.
             ends = pad[:, None] + mx.arange(r - 1, n_blocks * r, r)
             ends = mx.minimum(ends, kv_len - 1)[..., None]
-            block_keys = mx.take_along_axis(cache.values[:, 0], ends, axis=1)
+            block_keys = mx.take_along_axis(block_rows, ends, axis=1)
 
         q = self.q_layernorm(q).transpose(0, 2, 1, 3)
         q = self.rope(q, offset=offset).astype(mx.float32)
@@ -265,7 +257,6 @@ class QSAIndexer(nn.Module):
             n_complete = (offset + 1 + mx.arange(S)) // r
             all_visible = offset + 1 >= n_blocks * r
         else:
-            q_pos = offset.reshape(-1, 1) + mx.arange(S)
             n_complete = mx.maximum(q_pos + 1, 0) // r
             all_visible = False
         n_complete = mx.broadcast_to(n_complete, (B, S))
@@ -300,9 +291,7 @@ class QSAIndexer(nn.Module):
         if pad is not None:
             tok = tok + pad[:, None, None]
         picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
-        valid = mx.repeat(picked, r, axis=-1) & (
-            tok <= mx.arange(kv_len - S, kv_len)[:, None]
-        )
+        valid = mx.repeat(picked, r, axis=-1) & (tok <= q_cols[..., None])
         # The own block can run past the buffer: those positions are masked.
         return mx.minimum(tok, kv_len - 1), mx.stop_gradient(valid)
 
@@ -342,15 +331,19 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: mx.array | str | None = None,
-        cache: Any | None = None,
+        *,
+        mask: Mask | None = None,
+        cache: tuple[KVCacheHandle, KeyCacheHandle, KeyCacheHandle],
     ) -> mx.array:
         B, S, _ = x.shape
-        # `cache` holds the attention keys and values, then the indexer keys.
-        kv_cache, idx_cache = (
-            (cache[0], cache[1]) if cache is not None else (None, None)
+        # `cache` holds the attention keys and values, then the indexer's keys and
+        # block keys.
+        kv_cache = cache[0]
+        index_cache = (
+            legacy_cache.key_cache_handle(cache[1]),
+            legacy_cache.key_cache_handle(cache[2]),
         )
-        offset = kv_cache.offset if kv_cache is not None else 0
+        offset = kv_cache.offset
 
         q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
@@ -362,14 +355,23 @@ class Attention(nn.Module):
 
         q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
 
-        if kv_cache is not None:
-            k, v = kv_cache.update_and_fetch(k, v)
+        k, v = kv_cache.update_and_fetch(k, v)
 
-        selection = self.indexer(x, idx_cache)
-        # A hand-built quantized cache gives (packed keys, scales, biases) and uses
+        selection = self.indexer(x, cache=index_cache)
+        # Keep the indexer caches in the graph: within the budget nothing reads
+        # their keys.
+        for index_keys in index_cache:
+            kv_cache.depends_on(*index_keys.keys)
+
+        # The sparse path reads the keys and values as written; quantized ones take
         # the masked path (quantized SDPA).
-        quantized = hasattr(kv_cache, "bits")
-        kv_len = (k[0] if quantized else k).shape[2]
+        if isinstance(kv_cache, KVCacheHandle):
+            quantized = kv_cache.encoding != IdentityEncoding()
+            keys, values = k[0], v[0]
+        else:
+            quantized = hasattr(kv_cache, "bits")
+            keys, values = (k[0], v[0]) if quantized else (k, v)
+        kv_len = keys.shape[2]
         # Decode always reads only the picked keys. Sparse prefill supports one sequence;
         # below its minimum context the masked path is faster.
         sparse = (
@@ -377,24 +379,18 @@ class Attention(nn.Module):
             and self.sparse_attention
             and not self.training
             and not quantized
-            and (S == 1 or (B == 1 and kv_len >= self._min_context(q, k, v)))
+            and (S == 1 or (B == 1 and kv_len >= self._min_context(q, keys, values)))
         )
 
         if sparse:
-            # A slice of the cache buffers is not contiguous: gather from them.
-            keys, values = (
-                (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
-            )
-            out = self._sparse_attention(q, keys, values, *selection)
+            if not isinstance(kv_cache, KVCacheHandle):
+                # A slice of the legacy buffers is not contiguous: read them whole.
+                keys, values = kv_cache.keys, kv_cache.values
+            out = self._sparse_attention(q, keys, values, *selection, cache=kv_cache)
         else:
             if selection is not None:
                 # The selection is causal and has no padding: it replaces `mask`.
                 mask = _key_mask(*selection, kv_len)
-            elif kv_cache is not None:
-                # Nothing reads the indexer cache: keep its graph from growing.
-                kv_cache.keys = mx.depends(
-                    kv_cache.keys, (idx_cache.keys, idx_cache.values)
-                )
             out = scaled_dot_product_attention(
                 q, k, v, cache=kv_cache, scale=self.scale, mask=mask
             )
@@ -408,6 +404,8 @@ class Attention(nn.Module):
         values: mx.array,
         tok: mx.array,
         valid: mx.array,
+        *,
+        cache: Any,
     ) -> mx.array:
         """Attention of each query over its selected key positions only: one Metal
         kernel at prefill if it supports the inputs, else gather + SDPA."""
@@ -420,13 +418,17 @@ class Attention(nn.Module):
                 return out[None]
         B, H, S, _ = q.shape
         if S == 1:
-            # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
-            # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
-            T = keys.shape[2]
-            first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1)
-            rows = first + tok[:, :1]
-            k = mx.take(keys.reshape(-1, keys.shape[-1]), rows, axis=0)
-            v = mx.take(values.reshape(-1, values.shape[-1]), rows, axis=0)
+            if isinstance(cache, KVCacheHandle):
+                k, v = cache.take(tok[:, 0])
+            else:
+                # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t)
+                # is row (b * kv_heads + g) * T + t. Faster than take_along_axis for
+                # B > 1.
+                T = keys.shape[2]
+                first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1)
+                rows = first + tok[:, :1]
+                k = mx.take(keys.reshape(-1, keys.shape[-1]), rows, axis=0)
+                v = mx.take(values.reshape(-1, values.shape[-1]), rows, axis=0)
             return mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask=valid[:, None]
             )
@@ -576,17 +578,16 @@ class NGramEmbedding(nn.Module):
         self._sizes = mx.array(sizes, dtype=mx.int64)
         self._offsets = mx.array(offsets, dtype=mx.int64)
 
-    def __call__(self, ids: mx.array, cache: Any | None = None) -> mx.array:
+    def __call__(self, ids: mx.array, *, cache: StateCacheHandle) -> mx.array:
         n, eos = self.ngram_size, self.eos_token_id
         # Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and
         # the zeros that batching puts in a new row read as EOS (no tokens yet).
-        if cache is not None and cache[3] is not None:
+        if cache[3] is not None:
             prev = cache[3] ^ eos
         else:
             prev = mx.full((ids.shape[0], n - 1), eos, ids.dtype)
         history = mx.concatenate([prev, ids], axis=1)
-        if cache is not None:
-            cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+        cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
 
         tokens = self._ngram_tokens(history.astype(mx.int64))
 
@@ -644,15 +645,15 @@ class PLELayer(nn.Module):
     def __call__(
         self,
         hidden: mx.array,
-        ids: mx.array,
-        cache: Any | None = None,
         *,
+        ids: mx.array,
+        cache: StateCacheHandle,
         mask: mx.array | None = None,
     ) -> mx.array:
         if mask is not None:
             # Padding reads as EOS, like the start of a prompt.
             ids = mx.where(mask, ids, self.ple_embedding.eos_token_id)
-        emb = self.ple_embedding(ids, cache)
+        emb = self.ple_embedding(ids, cache=cache)
 
         key = self.norm_key(self.key_proj(emb))
         key = key.reshape(*key.shape[:-1], self.hc, self.d)
@@ -673,12 +674,11 @@ class PLELayer(nn.Module):
         n = self.short_conv_state_len
         state = (
             cache[2]
-            if (cache is not None and cache[2] is not None)
+            if cache[2] is not None
             else mx.zeros((x.shape[0], n, x.shape[-1]), dtype=x.dtype)
         )
         full = mx.concatenate([state, x], axis=1)
-        if cache is not None:
-            cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
+        cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
         return nn.silu(self.conv1d(full))
 
 
@@ -736,20 +736,66 @@ class DecoderLayer(nn.Module):
         self,
         h: mx.array,
         *,
-        mask: mx.array | str | None,
-        conv_mask: mx.array | None,
-        cache: Any | None,
+        mask: Mask | None = None,
+        conv_mask: mx.array | None = None,
+        cache: StateCacheHandle | tuple[KVCacheHandle, KeyCacheHandle, KeyCacheHandle],
         ids: mx.array,
     ) -> mx.array:
         if self.ple is not None:
-            h = h + self.ple(h, ids, cache, mask=conv_mask)
+            h = h + self.ple(h, ids=ids, cache=cache, mask=conv_mask)
 
         x, inject = self.attn_hyper_connection(h)
         if self.layer_type == "linear_attention":
-            x = self.linear_attn(x, conv_mask, cache)
+            x = self.linear_attn(x, mask=conv_mask, cache=cache)
         else:
-            x = self.self_attn(x, mask, cache)
+            x = self.self_attn(x, mask=mask, cache=cache)
         h = _inject(h, x, inject)
 
         x, inject = self.mlp_hyper_connection(h)
         return _inject(h, self.mlp(x), inject)
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        """A linear layer's deltanet states, then its PLE's conv window and
+        n-gram history; an attention layer's keys and values, then its
+        indexer's keys and block keys."""
+        if self.layer_type == "linear_attention":
+            mixer = self.linear_attn
+            conv_window = (mixer.conv_kernel_size - 1, mixer.conv_dim)
+            recurrent_state = (mixer.n_v, mixer.dv, mixer.dk)
+            states = [
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(recurrent_state, dtype=mx.float32),
+            ]
+            if self.ple is not None:
+                ple = self.ple
+                conv_state = (ple.short_conv_state_len, ple.hc * ple.d)
+                states.append(ShapeDtype(conv_state, dtype=dtype))
+                history = (ple.ple_embedding.ngram_size - 1,)
+                states.append(ShapeDtype(history, dtype=mx.int64))
+            return StateCache(states)
+
+        attention = self.self_attn
+        keys_and_values = KVCache(
+            num_heads=attention.n_kv_heads,
+            key_dim=attention.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
+        index_keys, block_keys = [
+            KeyCache(
+                num_heads=1,
+                key_dim=attention.indexer.head_dim,
+                dtype=dtype,
+                token_storage=token_storage,
+            )
+            for _ in range(2)
+        ]
+        # Keys without a window get one only from a max_kv_size cap.
+        if index_keys.storage.window is not None:
+            raise ValueError(
+                "Qwen4-exp's sparse attention reads key columns as positions; "
+                "it can't keep a max_kv_size cap."
+            )
+        return keys_and_values, index_keys, block_keys

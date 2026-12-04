@@ -1,13 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.nemotron_h import checkpoint
 from mlx_lm.models.nemotron_h.config import ModelArgs
 from mlx_lm.models.nemotron_h.layers import NemotronHBlock
@@ -40,15 +40,9 @@ class NemotronHModel(nn.Module):
             elif b == "M":
                 break
 
-    def __call__(
-        self,
-        inputs,
-        cache: Optional[Any] = None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         hidden_states = self.embeddings(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.layers)
         attn_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
         ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
 
@@ -69,7 +63,7 @@ class NemotronHModel(nn.Module):
         return self.norm_f(hidden_states)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -78,10 +72,10 @@ class Model(nn.Module):
         self.model_type = args.model_type
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         out = self.backbone(inputs, cache=cache)
         return self.lm_head(out)
 
@@ -103,7 +97,17 @@ class Model(nn.Module):
         caches = []
         for l in self.layers:
             if l.block_type == "M":
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
             elif l.block_type == "*":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> list[LayerEntry]:
+        """The MLP and MoE blocks have no cache, so they get no entry."""
+        return [
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
+            for layer in self.layers
+            if layer.block_type == "M" or layer.block_type == "*"
+        ]

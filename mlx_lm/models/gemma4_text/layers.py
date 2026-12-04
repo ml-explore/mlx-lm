@@ -1,11 +1,11 @@
 # Copyright © 2025 Apple Inc.
 
 from functools import partial
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.rope import initialize_rope
@@ -46,6 +46,9 @@ class Attention(nn.Module):
         self.layer_idx = layer_idx
         self.layer_type = config.layer_types[layer_idx]
         self.is_sliding = self.layer_type == "sliding_attention"
+        self.window = None
+        if self.is_sliding:
+            self.window = config.sliding_window
         self.has_kv = layer_idx < config.num_hidden_layers - config.num_kv_shared_layers
 
         self.head_dim = (
@@ -97,10 +100,11 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        shared_kv: Optional[tuple] = None,
-        offset: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | None = None,
+        shared_kv: tuple[mx.array, mx.array] | None = None,
+        offset: mx.array | None = None,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -119,7 +123,7 @@ class Attention(nn.Module):
             if not self.use_k_eq_v:
                 values = self.v_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
 
-            offset = mx.array(cache.offset) if cache is not None else 0
+            offset = mx.array(cache.offset)
 
             keys = self.k_norm(keys)
             keys = keys.transpose(0, 2, 1, 3)
@@ -131,7 +135,7 @@ class Attention(nn.Module):
         queries = queries.transpose(0, 2, 1, 3)
         queries = self.rope(queries, offset=offset)
 
-        if cache is not None:
+        if shared_kv is None:
             keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
@@ -278,17 +282,18 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        per_layer_input: Optional[mx.array] = None,
-        shared_kv: Optional[tuple] = None,
-        offset: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | None = None,
+        per_layer_input: mx.array | None = None,
+        shared_kv: tuple[mx.array, mx.array] | None = None,
+        offset: mx.array | None = None,
     ) -> mx.array:
         residual = x
 
         h = self.input_layernorm(x)
         h, shared_kv, offset = self.self_attn(
-            h, mask, cache, shared_kv=shared_kv, offset=offset
+            h, mask=mask, cache=cache, shared_kv=shared_kv, offset=offset
         )
         h = self.post_attention_layernorm(h)
         h = residual + h
@@ -332,3 +337,14 @@ class DecoderLayer(nn.Module):
             h = h * self.layer_scalar
 
         return h, shared_kv, offset
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )

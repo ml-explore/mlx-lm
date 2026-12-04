@@ -3,6 +3,8 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.dbrx import checkpoint
 from mlx_lm.models.dbrx.config import ModelArgs
 from mlx_lm.models.dbrx.layers import DBRX
@@ -12,7 +14,7 @@ __all__ = [
 ]
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.model_type = args.model_type
@@ -21,11 +23,11 @@ class Model(nn.Module):
         self.args = args
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.transformer(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.transformer(inputs, cache=cache)
         return self.lm_head(out)
 
     def sanitize(self, weights):

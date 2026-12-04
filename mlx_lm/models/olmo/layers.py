@@ -5,6 +5,13 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    Mask,
+    ModelCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.olmo.config import ModelArgs
@@ -27,7 +34,7 @@ class TransformerBlock(nn.Module):
         self.att_norm = nn.LayerNorm(dim, affine=False)
         self.ff_norm = nn.LayerNorm(dim, affine=False)
 
-        head_dim = dim // self.n_heads
+        self.head_dim = head_dim = dim // self.n_heads
         self.scale = head_dim**-0.5
 
         self.att_proj = nn.Linear(dim, 3 * dim, bias=False)
@@ -42,10 +49,7 @@ class TransformerBlock(nn.Module):
         self.args = args
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         r = self.attend(self.att_norm(x), mask, cache)
         h = x + r
@@ -54,6 +58,16 @@ class TransformerBlock(nn.Module):
 
         out = h + self.ff_out(swiglu(x2, x1))
         return out
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.n_heads,
+            key_dim=self.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
 
     def attend(
         self,
@@ -70,13 +84,9 @@ class TransformerBlock(nn.Module):
         keys = keys.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
         values = values.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -97,20 +107,13 @@ class Transformer(nn.Module):
             self.ff_out = nn.Linear(args.d_model, args.embedding_size, bias=False)
         self.norm = nn.LayerNorm(args.d_model, affine=False)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.wte(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.blocks)
 
         mask = create_attention_mask(h, cache[0])
 
         for block, c in zip(self.blocks, cache):
-            h = block(h, mask, c)
+            h = block(h, mask=mask, cache=c)
 
         h = self.norm(h)
 

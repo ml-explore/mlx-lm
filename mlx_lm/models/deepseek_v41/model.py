@@ -8,21 +8,18 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v41 import checkpoint
+from mlx_lm.models.deepseek_v41.cache import CompressedCacheHandle, CompressedStorage
 from mlx_lm.models.deepseek_v41.config import ModelArgs
-from mlx_lm.models.deepseek_v41.layers import (
-    DecoderLayer,
-    LayerCache,
-    append,
-    collapse,
-)
+from mlx_lm.models.deepseek_v41.layers import DecoderLayer, collapse
 
 __all__ = [
     "Model",
     "TextModel",
 ]
 
-# The shared state that grows each step, kept in the LayerCache field of that name.
+# The shared state that grows each step; a stage sends only its new entries.
 _CACHE_FIELDS = ("compress_kv", "index_k")
 
 # A view at a byte offset that is not a multiple of its item size reads the
@@ -155,7 +152,7 @@ class TextModel(PipelineMixin, nn.Module):
         self.args = args
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[LayerCache]] = None
+        self, inputs: mx.array, *, cache: Optional[list[CompressedCacheHandle]] = None
     ) -> mx.array:
         h = self.embed_tokens(inputs)
         batch, length, _ = h.shape
@@ -182,7 +179,7 @@ class TextModel(PipelineMixin, nn.Module):
         for layer, layer_cache in zip(layers, cache, strict=True):
             streams, pre_mix = layer(
                 streams,
-                pre_mix,
+                pre_mix=pre_mix,
                 start_pos=start_pos,
                 window_idx=window_idx,
                 cache=layer_cache,
@@ -193,21 +190,27 @@ class TextModel(PipelineMixin, nn.Module):
             sent = self._send(streams, pre_mix, start_pos, shared)
             streams, pre_mix = mx.depends([streams, pre_mix], sent)
             # Prefill only evaluates the cache, which must still send.
-            cache[-1].window = mx.depends(cache[-1].window, sent)
+            cache[-1].depends_on(sent)
         out = collapse(streams, pre_mix)
         if size > 1:
             # Rank 0 runs the last layers, and every rank needs its output.
             out = mx.distributed.all_gather(out)[:batch]
         return self.norm(out)
 
-    def make_cache(self) -> list[LayerCache]:
-        return [LayerCache(self.args.sliding_window) for _ in self.pipeline_layers]
+    def make_cache(self) -> list[CompressedCacheHandle]:
+        # For the legacy callers: a handle per layer, kept across forwards.
+        handles = []
+        for _ in self.pipeline_layers:
+            storage = CompressedStorage(window_size=self.args.sliding_window)
+            storage.allocate_sequences(1)
+            handles.append(CompressedCacheHandle(storage))
+        return handles
 
     def _receive(
         self,
         like: mx.array,
         start_pos: int,
-        cache: LayerCache,
+        cache: CompressedCacheHandle,
         shared: dict[str, Optional[mx.array]],
     ) -> tuple[mx.array, mx.array]:
         """Receive the streams and pre_mix, and put the shared state in `shared`."""
@@ -221,12 +224,16 @@ class TextModel(PipelineMixin, nn.Module):
         streams = parts.pop("streams")
         pre_mix = parts.pop("pre_mix")
         for key, part in parts.items():
-            if key in _CACHE_FIELDS:
-                # The first layer never writes this field, so it keeps the
-                # entries of the source in the stage before.
+            # The first layer never adds compressed KV or index keys, so it
+            # keeps those of the source in the stage before.
+            if key == "compress_kv":
                 if part.shape[1]:
-                    setattr(cache, key, append(getattr(cache, key), part))
-                shared[key] = getattr(cache, key)
+                    cache.add_compress_kv(part)
+                shared[key] = cache.compress_kv
+            elif key == "index_k":
+                if part.shape[1]:
+                    cache.add_index_k(part)
+                shared[key] = cache.index_k
             elif key == "candidates":
                 keys = _index_keys(self.args, self._shared_in[key], start_pos + length)
                 mask = mx.repeat(part, self.args.candidate_block_size, axis=-1)
@@ -275,7 +282,7 @@ class TextModel(PipelineMixin, nn.Module):
         self._shared_out = _crossing(self.args, self.end_idx)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config
@@ -284,9 +291,9 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[LayerCache]] = None
+        self, inputs: mx.array, *, cache: Optional[list[CompressedCacheHandle]] = None
     ) -> mx.array:
-        return self.lm_head(self.model(inputs, cache))
+        return self.lm_head(self.model(inputs, cache=cache))
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return checkpoint.sanitize(self, weights)
@@ -337,5 +344,5 @@ class Model(nn.Module):
     def layers(self) -> list[DecoderLayer]:
         return self.model.pipeline_layers
 
-    def make_cache(self) -> list[LayerCache]:
+    def make_cache(self) -> list[CompressedCacheHandle]:
         return self.model.make_cache()

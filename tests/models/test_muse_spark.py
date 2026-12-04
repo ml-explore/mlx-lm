@@ -4,14 +4,14 @@ import unittest
 from types import SimpleNamespace
 
 import mlx.core as mx
-import test_models
 from mlx.utils import tree_flatten, tree_map
-from model_parallel_tests import Group
 
 from mlx_lm.chat_templates.muse_spark import RESPONSE_FORMAT
 from mlx_lm.generate import TextStateMachine
 from mlx_lm.models import muse_spark
 from mlx_lm.models.cache import RotatingKVCache
+from tests import test_models
+from tests.model_parallel_tests import Group
 
 # Layers 0-2 are sliding (window 8) with RoPE, layer 3 is full and NoPE.
 CONFIG = {
