@@ -915,8 +915,11 @@ class TestModels(unittest.TestCase):
                     ckpt[p + name] = v[:r]
                     ckpt[inject + name] = v[r:]
             p = pre + "layers.1.ple.ple_embedding.ngram_embedding."
+            ckpt[p + "weight_scale"] = mx.array([2.0])
             for name in ("weight", "scales", "biases"):
                 table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(n)])
+                if name != "weight":
+                    table = table / 2
                 rows = math.ceil(table.shape[0] / 128) * 128
                 table = mx.pad(table, [(0, rows - table.shape[0]), (0, 0)])
                 for i, part in enumerate(mx.split(table, 4)):
@@ -971,6 +974,56 @@ class TestModels(unittest.TestCase):
         for i, x in enumerate((a, b)):
             alone = model(mx.concatenate([x, step[:1]], axis=1))[:, -1:]
             self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-4))
+
+        # A Qwen4 MoE config as transformers saves it.
+        layer_types = ["linear_attention"] * 3 + ["indexed_attention"]
+        config = {
+            "model_type": "qwen4_moe",
+            "text_config": {**args.text_config, "layer_types": layer_types},
+        }
+        moe = qwen4_exp.ModelArgs.from_dict(config)
+        self.assertEqual(moe.text.layer_types, args.text.layer_types)
+
+        # An image prompt in chunks, then decoding, matches one full forward.
+        vision = dict(
+            depth=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=4,
+            out_hidden_size=64,
+            num_position_embeddings=16,
+        )
+        model = qwen4_exp.Model(
+            qwen4_exp.ModelArgs(
+                model_type="qwen4_exp",
+                text_config=args.text_config,
+                vision_config=vision,
+                image_token_id=99,
+            )
+        )
+        image = mx.random.uniform(-1, 1, (3, 64, 96))
+        ids = mx.array([[5, 6, 7] + [99] * 6 + list(range(10, 31))])
+        emb = model.embed_inputs(ids[0], pixel_values=[image])
+        full = model(ids, input_embeddings=emb[None])
+        cache = make_prompt_cache(model)
+        emb = model.embed_inputs(ids[0, :25], pixel_values=[image])
+        steps = [
+            model(ids[:, :5], cache=cache, input_embeddings=emb[None, :5]),
+            model(ids[:, 5:25], cache=cache, input_embeddings=emb[None, 5:]),
+        ]
+        steps += [model(ids[:, i : i + 1], cache=cache) for i in range(25, 30)]
+        steps = mx.concatenate(steps, axis=1)
+        self.assertTrue(mx.allclose(steps, full[:, :30], atol=1e-4))
+
+        tower = dict(tree_flatten(model.model.vision_tower.parameters()))
+        ckpt = {"vision_tower." + k: v for k, v in tower.items()}
+        w = tower["patch_embed.proj.weight"]
+        w = w.reshape(w.shape[0], 3, 2, 16, 16).transpose(0, 2, 3, 4, 1)
+        ckpt["vision_tower.patch_embed.proj.weight"] = w
+        out = model.sanitize(ckpt)
+        self.assertEqual(set(out), {"model.vision_tower." + k for k in tower})
+        for k, v in tower.items():
+            self.assertTrue(mx.array_equal(out["model.vision_tower." + k], v), k)
 
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
