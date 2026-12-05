@@ -30,7 +30,9 @@ from transformers import PreTrainedTokenizer
 
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
+    CacheList,
     QuantizedKVCache,
+    RotatingKVCache,
     TokenBuffer,
     can_trim_prompt_cache,
     load_prompt_cache,
@@ -313,6 +315,18 @@ class GenerationResponse:
     finish_reason: Optional[str] = None
 
 
+# A prompt this short is run in one model call together with the first step.
+SINGLE_PASS_PROMPT_SIZE = 64
+
+
+def _fits_without_rotation(cache, n):
+    if isinstance(cache, CacheList):
+        return all(_fits_without_rotation(c, n) for c in cache.caches)
+    if isinstance(cache, RotatingKVCache):
+        return cache.offset + n <= cache.max_size
+    return True
+
+
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
     if kv_bits is None:
         return
@@ -446,8 +460,16 @@ def generate_step(
         prompt_processed_tokens = 0
         prompt_progress_callback(prompt_processed_tokens, total_prompt_tokens)
         while total_prompt_tokens - prompt_processed_tokens > 1:
-            remaining = (total_prompt_tokens - prompt_processed_tokens) - 1
-            n_to_process = min(prefill_step_size, remaining)
+            remaining = total_prompt_tokens - prompt_processed_tokens
+            # The last token runs alone so that the last layer and the head
+            # run on one row. For a short prompt a second call costs more.
+            if (
+                remaining <= min(prefill_step_size, SINGLE_PASS_PROMPT_SIZE)
+                and kv_bits is None
+                and all(_fits_without_rotation(c, remaining) for c in prompt_cache)
+            ):
+                break
+            n_to_process = min(prefill_step_size, remaining - 1)
             processed = prompt[:n_to_process]
             _model_call(
                 input_tokens=processed[None],
