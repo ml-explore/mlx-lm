@@ -1,0 +1,18 @@
+target: 32 MoE layers, 40 experts, top-8, 1.64 MiB per expert
+prompt 0: 256 tokens, 55 rounds, 4.65 tok/round, 95.8 tok/s (greedy 221.7 tok/s, x0.43, match=False)
+prompt 1: 256 tokens, 80 rounds, 3.20 tok/round, 114.8 tok/s (greedy 215.6 tok/s, x0.53, match=False)
+prompt 2: 256 tokens, 58 rounds, 4.41 tok/round, 154.4 tok/s (greedy 232.3 tok/s, x0.66, match=True)
+prompt 3: 256 tokens, 90 rounds, 2.84 tok/round, 97.8 tok/s (greedy 224.6 tok/s, x0.44, match=False)
+prompt 4: 256 tokens, 55 rounds, 4.65 tok/round, 164.2 tok/s (greedy 230.7 tok/s, x0.71, match=False)
+prompt 5: 256 tokens, 56 rounds, 4.57 tok/round, 162.5 tok/s (greedy 229.3 tok/s, x0.71, match=True)
+prompt 6: 256 tokens, 52 rounds, 4.92 tok/round, 173.4 tok/s (greedy 220.8 tok/s, x0.79, match=False)
+prompt 7: 256 tokens, 75 rounds, 3.41 tok/round, 109.9 tok/s (greedy 212.7 tok/s, x0.52, match=False)
+prompt 8: 256 tokens, 79 rounds, 3.24 tok/round, 105.9 tok/s (greedy 214.3 tok/s, x0.49, match=False)
+prompt 9: 256 tokens, 55 rounds, 4.65 tok/round, 156.5 tok/s (greedy 223.1 tok/s, x0.70, match=False)
+prompt 10: 256 tokens, 48 rounds, 5.33 tok/round, 180.7 tok/s (greedy 223.4 tok/s, x0.81, match=False)
+prompt 11: 256 tokens, 71 rounds, 3.61 tok/round, 120.2 tok/s (greedy 222.5 tok/s, x0.54, match=False)
+prompt 12: 256 tokens, 74 rounds, 3.46 tok/round, 112.8 tok/s (greedy 216.3 tok/s, x0.52, match=False)
+prompt 13: 256 tokens, 68 rounds, 3.76 tok/round, 121.5 tok/s (greedy 218.7 tok/s, x0.56, match=False)
+prompt 14: 256 tokens, 48 rounds, 5.33 tok/round, 171.4 tok/s (greedy 218.1 tok/s, x0.79, match=False)
+prompt 15: 256 tokens, 72 rounds, 3.56 tok/round, 116.6 tok/s (greedy 214.0 tok/s, x0.54, match=False)
+1036 verify rounds, mean accepted drafts 2.97 -> runs/granite

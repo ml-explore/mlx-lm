@@ -1,0 +1,24 @@
+timing full verify pass, rows 1..8, 6 contexts x 15 reps
+timing MoE-only (expert matmuls of all layers)
+repeated-expert test on MoE layer 0
+
+rows  verify ms   MoE ms  experts read  MiB unique  MoE GB/s
+   1       4.14     1.41           256       420.0     312.9
+   2       5.13     2.16           405       664.7     322.9
+   3       5.97     2.81           519       851.8     317.3
+   4       6.75     3.39           605       993.1     307.2
+   5       7.45     3.96           661      1083.9     286.9
+   6       8.16     4.54           711      1166.8     269.6
+   7       8.92     5.08           766      1257.5     259.3
+   8       9.21     5.41           806      1322.9     256.5
+
+rows   same ms  distinct ms  distinct uniq  sorted
+   1     0.232        0.233              8  
+   2     0.239        0.238             16  
+   3     0.238        0.266             24  
+   4     0.255        0.315             32  
+   5     0.276        0.349             40  
+   6     0.287        0.374             40  
+   7     0.305        0.392             40  
+   8     0.315        0.397             40  yes
+-> runs/granite_stock_dec3/bench.json
