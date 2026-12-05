@@ -159,7 +159,13 @@ def main():
                     help="MoE layers to dump: comma list, 'all', or 'auto' (first, middle, last; "
                          "all 48 layers of Qwen3-30B-A3B would be ~18 GB of weights)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--fused", action="store_true",
+                    help="run MoE layers (target and draft) through fused_moe's distinct-expert kernel")
     args = ap.parse_args()
+    if args.fused:
+        import fused_moe.fused as fused
+
+        fused.install()
 
     os.makedirs(args.out, exist_ok=True)
     target, draft, tok = common.load_pair(args.target, args.draft)

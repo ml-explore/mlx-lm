@@ -136,7 +136,13 @@ def main():
     ap.add_argument("--micro-layer", type=int, default=0, help="MoE layer for the repeated-expert test")
     ap.add_argument("--no-chat", action="store_true")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--fused", action="store_true",
+                    help="run the MoE layers through fused_moe's distinct-expert Metal kernel")
     args = ap.parse_args()
+    if args.fused:
+        import fused_moe.fused as fused
+
+        fused.install()
 
     from mlx_lm import load
 
@@ -191,6 +197,11 @@ def run(target, prompts, args):
         print(f"{x['rows']:>4} {x['same']['ms']:>9.3f} {x['distinct']['ms']:>12.3f} "
               f"{x['distinct']['unique_experts']:>14}  {'yes' if x['sorted_path'] else ''}")
     common.untag(target)
+    if getattr(args, "fused", False):
+        import fused_moe.fused as fused
+
+        print(f"fused kernel calls: {fused.STATS['fused']}, stock fallbacks: {fused.STATS['fallback']} "
+              f"{fused.STATS['reasons']}")
     print(f"-> {os.path.join(args.out, 'bench.json')}")
 
 
