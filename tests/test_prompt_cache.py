@@ -537,6 +537,7 @@ class TestPromptCache(unittest.TestCase):
         self.assertTrue(
             mx.allclose(run_chunks([8, 1, 1, 3, 7], window_size=12), ref, atol=1e-5)
         )
+        self.assertEqual(RotatingKVCache(8, 3).make_mask(2, window_size=0), "causal")
 
         # Hybrid local sliding-window layers (window_size < max_size) remain unchanged
         cache_sw = RotatingKVCache(max_size=8, keep=3)

@@ -562,11 +562,7 @@ class RotatingKVCache(_BaseCache):
         self, N: int, window_size: Optional[int] = None, return_array: bool = False
     ):
         if N > 1:
-            window_size = (
-                self.max_size
-                if window_size is None
-                else min(self.max_size, window_size)
-            )
+            window_size = min(self.max_size, window_size or self.max_size)
             offset = min(self.max_size - 1, self.offset)
             if offset + N > window_size or return_array:
                 if self.keep > 0 and window_size >= self.max_size:
