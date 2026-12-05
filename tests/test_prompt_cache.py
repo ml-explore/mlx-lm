@@ -496,6 +496,46 @@ class TestPromptCache(unittest.TestCase):
         cmask = create_attention_mask(mx.zeros((1, 1, 32)), cache, window_size=5)
         self.assertTrue(mx.array_equal(cmask, mask))
 
+    def test_rotating_cache_keep_mask(self):
+        mx.random.seed(0)
+        T, H, D = 20, 2, 16
+        max_size, keep = 8, 3
+        q_all = mx.random.normal((1, H, T, D))
+        k_all = mx.random.normal((1, H, T, D))
+        v_all = mx.random.normal((1, H, T, D))
+        scale = D**-0.5
+
+        def run_chunks(chunks):
+            cache = RotatingKVCache(max_size=max_size, keep=keep)
+            outs = []
+            pos = 0
+            for c_len in chunks:
+                q = q_all[:, :, pos : pos + c_len, :]
+                k = k_all[:, :, pos : pos + c_len, :]
+                v = v_all[:, :, pos : pos + c_len, :]
+                mask = cache.make_mask(c_len)
+                kc, vc = cache.update_and_fetch(k, v)
+                outs.append(
+                    mx.fast.scaled_dot_product_attention(
+                        q, kc, vc, scale=scale, mask=mask
+                    )
+                )
+                pos += c_len
+            return mx.concatenate(outs, axis=2)
+
+        ref = run_chunks([1] * T)
+        for schedule in ([T], [5, 6, 9], [2, 8, 4, 6], [8, 8, 4]):
+            out = run_chunks(schedule)
+            self.assertTrue(mx.allclose(out, ref, atol=1e-5))
+
+        # Hybrid local sliding-window layers (window_size < max_size) remain unchanged
+        cache_sw = RotatingKVCache(max_size=8, keep=3)
+        kv = mx.zeros((1, 1, 10, 16))
+        cache_sw.update_and_fetch(kv, kv)
+        mask_sw = cache_sw.make_mask(4, window_size=5)
+        expected_sw = create_causal_mask(4, 7, window_size=5)
+        self.assertTrue(mx.array_equal(mask_sw, expected_sw))
+
     def test_batch_kv_cache(self):
         cache = BatchKVCache(left_padding=[2, 3, 4])
         k, v = mx.zeros((3, 1, 4, 8)), mx.zeros((3, 1, 4, 8))

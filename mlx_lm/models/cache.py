@@ -560,6 +560,13 @@ class RotatingKVCache(_BaseCache):
             window_size = window_size or self.max_size
             offset = min(self.max_size - 1, self.offset)
             if offset + N > window_size or return_array:
+                if self.keep > 0 and window_size >= self.max_size:
+                    mask = create_causal_mask(
+                        N, offset, window_size=max(0, window_size - self.keep)
+                    )
+                    rinds = mx.arange(offset + N)[None]
+                    linds = mx.arange(offset, offset + N)[:, None]
+                    return mask | ((rinds < self.keep) & (linds >= rinds))
                 return create_causal_mask(N, offset, window_size=window_size)
             else:
                 return "causal"
