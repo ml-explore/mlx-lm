@@ -2303,6 +2303,8 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(model, args.model_type, args.vocab_size, args.n_layers)
 
     def test_minicpm(self):
+        from dataclasses import replace
+
         from mlx_lm.models import minicpm
 
         args = minicpm.ModelArgs(
@@ -2322,6 +2324,45 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+        tied = minicpm.Model(replace(args, tie_word_embeddings=True))
+        weights = dict(tree_flatten(tied.parameters()))
+        embedding = weights["model.embed_tokens.weight"]
+        self.assertIs(model.sanitize(weights.copy())["lm_head.weight"], embedding)
+        for checkpoint in (weights.copy(), {**weights, "lm_head.weight": embedding}):
+            self.assertEqual(tied.sanitize(checkpoint).keys(), weights.keys())
+
+    def test_tied_quantized_embeddings(self):
+        config = dict(
+            hidden_size=64,
+            num_hidden_layers=1,
+            intermediate_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-5,
+            vocab_size=96,
+            tie_word_embeddings=True,
+            dim_model_base=32,
+            scale_depth=1.0,
+            scale_emb=1.0,
+            head_dim=32,
+            intermediate_size_mlp=128,
+            no_rope_layers=[1],
+            use_qk_norm=True,
+            rope_theta=10000.0,
+        )
+        tokens = mx.array([[1, 2, 3]])
+        for name in ("minicpm", "llama4_text", "seed_oss"):
+            with self.subTest(model=name):
+                arch = importlib.import_module(f"mlx_lm.models.{name}")
+                args = arch.ModelArgs.from_dict(dict(config, model_type=name))
+                model = arch.Model(args)
+                nn.quantize(model, group_size=32, bits=4)
+                dense_weights = model.model.embed_tokens(mx.arange(args.vocab_size))
+                expected = model.model(tokens) @ dense_weights.T
+                self.assertTrue(
+                    mx.allclose(model(tokens), expected, atol=1e-4, rtol=1e-4)
+                )
 
     def test_minicpm3(self):
         from mlx_lm.models import minicpm3
