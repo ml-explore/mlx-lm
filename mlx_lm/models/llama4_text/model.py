@@ -62,7 +62,7 @@ class Model(nn.Module):
     ) -> mx.array:
         h = self.model(inputs, cache)
         if self.tie_word_embeddings:
-            return h @ self.model.embed_tokens.weight.T
+            return self.model.embed_tokens.as_linear(h)
         else:
             return self.output(h)
 

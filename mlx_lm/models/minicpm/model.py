@@ -63,7 +63,7 @@ class Model(nn.Module):
         if not self.args.tie_word_embeddings:
             out = self.lm_head(out / (self.args.hidden_size / self.args.dim_model_base))
         else:
-            out = out @ self.model.embed_tokens.weight.T
+            out = self.model.embed_tokens.as_linear(out)
 
         return out
 
