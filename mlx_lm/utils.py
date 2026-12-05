@@ -7,6 +7,7 @@ import inspect
 import json
 import math
 import os
+import re
 import resource
 import shutil
 from decimal import Decimal
@@ -47,6 +48,7 @@ from .tokenizer_utils import load as _load_tokenizer
 MODEL_REMAPPING = {
     "mistral": "llama",
     "llava": "mistral3",
+    "pixtral": "mistral3",
     "phi-msft": "phixtral",
     "falcon_mamba": "mamba",
     "joyai_llm_flash": "deepseek_v3",
@@ -57,6 +59,15 @@ MODEL_REMAPPING = {
     "xverse": "llama",
     "gemma4_unified": "gemma4",  # encoder-free multimodal variant; vision/audio weights stripped by sanitize()
     "deepseek_v41_text": "deepseek_v41",
+    "qwen3_5_moe": "qwen3_5",
+    "qwen3_vl_moe": "qwen3_vl",
+    "solar_open": "glm4_moe",
+    # Package names cannot have hyphens.
+    "lfm2-vl": "lfm2_vl",
+    "lille-130m": "lille_130m",
+    "nemotron-nas": "nemotron_nas",
+    # Package names are lower case.
+    "Klear": "klear",
 }
 
 MODEL_ARCHITECTURE_REMAPPING = {
@@ -196,6 +207,19 @@ def _transform_awq_weights(
     return new_weights, mlx_quantization
 
 
+def model_package(config: dict) -> str:
+    """The package in ``mlx_lm.models`` of the model of a configuration."""
+    model_type = config["model_type"]
+    architectures = config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    for architecture in architectures:
+        remapped = MODEL_ARCHITECTURE_REMAPPING.get((model_type, architecture))
+        if remapped is not None:
+            return remapped
+    return MODEL_REMAPPING.get(model_type, model_type)
+
+
 def _get_classes(config: dict):
     """
     Retrieve the model and model args classes based on the configuration.
@@ -206,17 +230,7 @@ def _get_classes(config: dict):
     Returns:
         A tuple containing the Model class and the ModelArgs class.
     """
-    model_type = config["model_type"]
-    architectures = config.get("architectures") or ()
-    if isinstance(architectures, str):
-        architectures = (architectures,)
-    for architecture in architectures:
-        remapped = MODEL_ARCHITECTURE_REMAPPING.get((model_type, architecture))
-        if remapped is not None:
-            model_type = remapped
-            break
-    else:
-        model_type = MODEL_REMAPPING.get(model_type, model_type)
+    model_type = model_package(config)
     try:
         arch = importlib.import_module(f"mlx_lm.models.{model_type}")
     except ImportError as e:
@@ -477,6 +491,14 @@ def load_model(
         if "quantization_config" in text_config:
             config["quantization_config"] = text_config["quantization_config"]
 
+    if "quantization_config" not in config:
+        # NVIDIA ModelOpt exports keep their quantization metadata in a separate
+        # file rather than in config.json.
+        hf_quant_config = model_path / "hf_quant_config.json"
+        if hf_quant_config.exists():
+            with open(hf_quant_config, "r") as fid:
+                config["quantization_config"] = json.load(fid)
+
     model_args = model_args_class.from_dict(config)
 
     model = model_class(model_args)
@@ -493,7 +515,10 @@ def load_model(
                 return False
             if f"{p}.scales" not in weights:
                 return False
-            return infer_quant_config(p, m, weights)
+            params = infer_quant_config(p, m, weights)
+            if f"{p}.global_scale" in weights and _takes_global_scale(m):
+                params["global_scale"] = True
+            return params
 
         nn.quantize(
             model,
@@ -510,7 +535,7 @@ def load_model(
         # Handle legacy quantization config
         quant_method = quantization_config["quant_method"]
         if quant_method == "bitnet":
-            from .models.bitlinear_layers import bitnet_quantize
+            from mlx_lm.layers.common import bitnet_quantize
 
             model = bitnet_quantize(model, quantization_config)
         elif quant_method == "mxfp4":
@@ -536,6 +561,21 @@ def load_model(
             _quantize(quantization)
         elif quant_method == "compressed-tensors":
             quantization = _compressed_tensors_quantization(quantization_config)
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif quant_method == "modelopt":
+            # NVIDIA ModelOpt.
+            # hf_quant_config.json nests the settings, config.json does not.
+            settings = quantization_config.get("quantization", quantization_config)
+            algo = settings["quant_algo"]
+            if algo != "NVFP4":
+                raise ValueError(f"Unsupported modelopt quant_algo: {algo}")
+            quantization = {
+                "group_size": settings.get("group_size", 16),
+                "bits": 4,
+                "mode": "nvfp4",
+            }
             config["quantization"] = quantization
             config["quantization_config"] = quantization
             _quantize(quantization)
@@ -604,7 +644,18 @@ def load_tokenizer(model_path, tokenizer_config_extra=None, eos_token_ids=None):
         model_path,
         tokenizer_config_extra,
         eos_token_ids=eos_token_ids,
+        defaults=_tokenizer_defaults(model_path),
     )
+
+
+def _tokenizer_defaults(model_path: Path) -> Optional[Dict[str, Any]]:
+    """The TOKENIZER_DEFAULTS of the model package, if any."""
+    try:
+        package = model_package(load_config(model_path))
+        module = importlib.import_module(f"mlx_lm.models.{package}")
+    except (FileNotFoundError, KeyError, ValueError, ImportError):
+        return None
+    return getattr(module, "TOKENIZER_DEFAULTS", None)
 
 
 def load(
@@ -720,19 +771,35 @@ def sharded_load(
 
     # If pipelining then figure out which files we need for the local shard
     if pipeline_group is not None:
+        num_layers = len(model.model.layers)
         model.model.pipeline(pipeline_group)
+        start, end = model.model.start_idx, model.model.end_idx
 
         # Figure out which files we need for the local shard
         with open(model_path / "model.safetensors.index.json", "r") as fid:
             weight_index = json.load(fid)["weight_map"]
 
+        # Match weights by layer number, since sanitize can rename them.
+        ckpt_layers = set()
         local_files = set()
-        for k, _ in tree_flatten(model.parameters()):
-            if weight_index.get(k, None) is None:
-                raise ValueError(
-                    "Pipeline loading is only supported for MLX converted models."
-                )
-            local_files.add(weight_index[k])
+        for k, f in weight_index.items():
+            m = re.search(r"(?:^|\.)layers\.(\d+)\.", k)
+            if m is None:
+                # Every stage keeps the embeddings, the final norm and the head.
+                local_files.add(f)
+            else:
+                layer = int(m.group(1))
+                ckpt_layers.add(layer)
+                if start <= layer < end:
+                    local_files.add(f)
+
+        # Layers past the last model layer are MTP layers, which sanitize drops.
+        missing = set(range(num_layers)) - ckpt_layers
+        if missing:
+            raise ValueError(
+                f"The checkpoint has no weights for layers {sorted(missing)}. "
+                "Convert the model with mlx_lm.convert first."
+            )
 
         # Download weights for local shard
         _download(repo, allow_patterns=local_files)
@@ -942,12 +1009,19 @@ def save_model(
         )
 
 
+def _takes_global_scale(module: nn.Module) -> bool:
+    """Only some layers hold an nvfp4 tensor scale."""
+    params = inspect.signature(module.to_quantized).parameters
+    return "global_scale" in params
+
+
 def quantize_model(
     model: nn.Module,
     config: dict,
     group_size: Optional[int],
     bits: Optional[int],
     mode: str = "affine",
+    global_scale: bool = False,
     quant_predicate: Optional[Callable[[str, nn.Module], Union[bool, dict]]] = None,
 ) -> Tuple[nn.Module, dict]:
     """
@@ -959,6 +1033,8 @@ def quantize_model(
         group_size (Optional[int]): Group size for quantization.
         bits (Optional[int]): Bits per weight for quantization.
         mode (str): The quantization mode.
+        global_scale (bool): Use one ``nvfp4`` tensor scale per expert on the
+          switch layers. Only these layers support it for now.
         quant_predicate (Callable): A callable that decides how to quantize
           each layer based on the path. Accepts the layer `path` and the
           `module`. Returns either a bool to signify quantize/no quantize or
@@ -989,7 +1065,7 @@ def quantize_model(
         fine_grained_config = True
     else:
         fine_grained_config = False
-        quantized_config["quantization"] = quant_params
+        quantized_config["quantization"] = dict(quant_params)
 
     def wrapped_predicate(path, module):
         if not hasattr(module, "to_quantized"):
@@ -999,6 +1075,12 @@ def quantize_model(
         bool_or_params = True
         if quant_predicate is not None:
             bool_or_params = quant_predicate(path, module)
+        # The scale is a parameter of the layer, so the config must record it
+        # for the loader to rebuild the same shapes.
+        if global_scale and bool_or_params and _takes_global_scale(module):
+            if not isinstance(bool_or_params, dict):
+                bool_or_params = dict(quant_params)
+            bool_or_params["global_scale"] = True
         if isinstance(bool_or_params, dict):
             quantized_config["quantization"][path] = bool_or_params
         elif fine_grained_config and bool_or_params:
@@ -1031,7 +1113,7 @@ def dequantize_model(model: nn.Module) -> nn.Module:
     Returns:
         nn.Module: The model with dequantized layers.
     """
-    from .models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+    from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
 
     dequantize_layers = []
     for name, module in model.named_modules():
@@ -1047,14 +1129,30 @@ def dequantize_model(model: nn.Module) -> nn.Module:
             cls = SwitchLinear
         else:
             continue
-        weight = mx.dequantize(
-            module.weight,
-            module.scales,
-            module.biases,
-            module.group_size,
-            module.bits,
-            module.mode,
-        )
+        if (global_scale := module.get("global_scale")) is not None:
+            # dequantize takes one scalar nvfp4 tensor scale, so go per expert.
+            weight = mx.stack(
+                [
+                    mx.dequantize(
+                        module.weight[e],
+                        module.scales[e],
+                        group_size=module.group_size,
+                        bits=module.bits,
+                        mode=module.mode,
+                        global_scale=global_scale[e],
+                    )
+                    for e in range(global_scale.shape[0])
+                ]
+            )
+        else:
+            weight = mx.dequantize(
+                module.weight,
+                module.scales,
+                module.biases,
+                module.group_size,
+                module.bits,
+                module.mode,
+            )
         args = weight.shape[::-1]
         m = cls(*args, **kwargs)
         if bias:
@@ -1070,6 +1168,8 @@ def dequantize_model(model: nn.Module) -> nn.Module:
 def save_config(
     config: dict,
     config_path: Union[str, Path],
+    *,
+    keep_vision_config: bool = False,
 ) -> None:
     """Save the model configuration to the ``config_path``.
 
@@ -1078,10 +1178,13 @@ def save_config(
     Args:
         config (dict): The model configuration.
         config_path (Union[str, Path]): Model configuration file path.
+        keep_vision_config (bool): Keep ``vision_config``, for models that keep
+            their vision tower. Default: ``False``.
     """
     # Clean unused keys
     config.pop("_name_or_path", None)
-    config.pop("vision_config", None)
+    if not keep_vision_config:
+        config.pop("vision_config", None)
     if "quantization" in config:
         config["quantization_config"] = config["quantization"]
 
@@ -1110,8 +1213,14 @@ def save(
         hf_repo = None
 
     dst_path = Path(dst_path)
+    # Models with a vision tower need vision_config to load it again.
+    keep_vision_config = "vision_tower" in getattr(model, "model", {})
     save_model(dst_path, model, donate_model=donate_model)
-    save_config(config, config_path=dst_path / "config.json")
+    save_config(
+        config,
+        config_path=dst_path / "config.json",
+        keep_vision_config=keep_vision_config,
+    )
     tokenizer.save_pretrained(dst_path)
 
     for p in ["*.py", "generation_config.json"]:

@@ -22,10 +22,11 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
-    "mlx>=0.32.2; platform_system == 'Darwin'",
+    "mlx>=0.32.3; platform_system == 'Darwin'",
     "numpy",
     "transformers>=5.7.0",
     "sentencepiece",
+    "pillow",
     "protobuf",
     "pyyaml",
     "jinja2",
@@ -37,12 +38,14 @@ Repository = "https://github.com/ml-explore/mlx-lm"
 Issues = "https://github.com/ml-explore/mlx-lm/issues"
 
 [project.optional-dependencies]
-test = ["datasets", "lm-eval"]
+server = ["fastapi", "pydantic>=2", "uvicorn"]
+test = ["mlx-lm[server]", "datasets", "lm-eval", "Pillow", "httpx", "jsonschema", "openai"]
 train = ["datasets", "tqdm"]
 evaluate = ["lm-eval", "tqdm"]
-cuda13 = ["mlx[cuda13]>=0.32.2"]
-cuda12 = ["mlx[cuda12]>=0.32.2"]
-cpu = ["mlx[cpu]>=0.32.2"]
+vision = ["Pillow"]
+cuda13 = ["mlx[cuda13]>=0.32.3"]
+cuda12 = ["mlx[cuda12]>=0.32.3"]
+cpu = ["mlx[cpu]>=0.32.3"]
 
 [project.scripts]
 mlx_lm = "mlx_lm.cli:main"
@@ -59,6 +62,7 @@ mlx_lm = "mlx_lm.cli:main"
 "mlx_lm.generate" = "mlx_lm.generate:main"
 "mlx_lm.lora" = "mlx_lm.lora:main"
 "mlx_lm.perplexity" = "mlx_lm.perplexity:main"
+"mlx_lm.server_v2" = "mlx_lm.server_v2.cli:main"
 "mlx_lm.server" = "mlx_lm.server:main"
 "mlx_lm.share" = "mlx_lm.share:main"
 "mlx_lm.manage" = "mlx_lm.manage:main"

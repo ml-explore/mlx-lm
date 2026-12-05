@@ -2,6 +2,11 @@
 
 import unittest
 
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
+
+from mlx_lm.chat_templates import deepseek_v32
 from mlx_lm.tokenizer_utils import (
     BPEStreamingDetokenizer,
     NaiveStreamingDetokenizer,
@@ -10,6 +15,15 @@ from mlx_lm.tokenizer_utils import (
 )
 from mlx_lm.tool_parsers import pythonic
 from mlx_lm.utils import load_tokenizer
+
+
+def make_tokenizer(tokens, chat_template=None):
+    """A word-level tokenizer with the given vocab and chat template."""
+    vocab = {t: i for i, t in enumerate(["<unk>", *tokens])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+    tokenizer.chat_template = chat_template
+    return TokenizerWrapper(tokenizer)
 
 
 class TestTokenizers(unittest.TestCase):
@@ -156,6 +170,32 @@ class TestTokenizers(unittest.TestCase):
         self.assertIsNone(tokenizer.think_start_id)
         self.assertIsNone(tokenizer.think_end_id)
 
+    def test_thinking_from_vocab_or_template(self):
+        tokenizer = make_tokenizer(["[THINK]", "[/THINK]"])
+        self.assertEqual(tokenizer.think_start, "[THINK]")
+        self.assertEqual(tokenizer.think_end, "[/THINK]")
+
+        # The chat template writes the markers as text.
+        tokenizer = make_tokenizer([], chat_template="{{ '<think>' }}")
+        self.assertEqual(tokenizer.think_start, "<think>")
+        self.assertEqual(tokenizer.think_end, "</think>")
+
+    def test_thinking_kwarg_from_template(self):
+        messages = [{"role": "user", "content": "hi"}]
+        tokenizer = make_tokenizer(
+            ["<think>", "</think>"],
+            chat_template="{% if thinking is defined and thinking %}<think>{% endif %}",
+        )
+        self.assertEqual(
+            tokenizer.apply_chat_template(messages, tokenize=False), "<think>"
+        )
+        self.assertEqual(
+            tokenizer.apply_chat_template(
+                messages, tokenize=False, enable_thinking=False
+            ),
+            "",
+        )
+
     def test_find_token(self):
         # Check that _find returns a valid index when
         # searching for a think token in short system prompts
@@ -168,6 +208,24 @@ class TestTokenizers(unittest.TestCase):
         prompt = [HI, THINK_START, THINK_END, THINK_START]
         self.assertEqual(find(prompt, [THINK_START], start=0), 1)
         self.assertEqual(find(prompt, [THINK_START], start=0, reverse=True), 3)
+
+    def test_deepseek_v32_dict_arguments(self):
+        call = {"name": "f", "arguments": {"a": 1}}
+        expected = deepseek_v32.encode_arguments_to_dsml(
+            {**call, "arguments": '{"a": 1}'}
+        )
+        self.assertEqual(deepseek_v32.encode_arguments_to_dsml(call), expected)
+
+    def test_deepseek_v32_unused_kwargs(self):
+        messages = [{"role": "user", "content": "Hi"}]
+        expected = deepseek_v32.apply_chat_template(
+            messages, add_generation_prompt=True
+        )
+        # E.g. reasoning_effort, which other templates read.
+        out = deepseek_v32.apply_chat_template(
+            messages, add_generation_prompt=True, reasoning_effort="low"
+        )
+        self.assertEqual(out, expected)
 
 
 if __name__ == "__main__":
