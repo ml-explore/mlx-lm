@@ -34,7 +34,8 @@ def make_prompt_cache(
     num_layers = len(model.layers)
     if max_kv_size is not None:
         return [
-            RotatingKVCache(max_size=max_kv_size, keep=4) for _ in range(num_layers)
+            RotatingKVCache(max_size=max_kv_size, keep=min(4, max(0, max_kv_size - 1)))
+            for _ in range(num_layers)
         ]
     else:
         return [KVCache() for _ in range(num_layers)]
@@ -424,6 +425,10 @@ class RotatingKVCache(_BaseCache):
     step = 256
 
     def __init__(self, max_size, keep=0):
+        if keep < 0 or (keep > 0 and keep >= max_size):
+            raise ValueError(
+                f"keep ({keep}) must be non-negative and less than max_size ({max_size})."
+            )
         self.keep = keep
         self.keys = None
         self.values = None
@@ -557,16 +562,20 @@ class RotatingKVCache(_BaseCache):
         self, N: int, window_size: Optional[int] = None, return_array: bool = False
     ):
         if N > 1:
-            window_size = window_size or self.max_size
+            window_size = (
+                self.max_size
+                if window_size is None
+                else min(self.max_size, window_size)
+            )
             offset = min(self.max_size - 1, self.offset)
             if offset + N > window_size or return_array:
                 if self.keep > 0 and window_size >= self.max_size:
-                    mask = create_causal_mask(
-                        N, offset, window_size=max(0, window_size - self.keep)
-                    )
                     rinds = mx.arange(offset + N)[None]
                     linds = mx.arange(offset, offset + N)[:, None]
-                    return mask | ((rinds < self.keep) & (linds >= rinds))
+                    return (linds >= rinds) & (
+                        (rinds < self.keep)
+                        | (linds < rinds + (window_size - self.keep))
+                    )
                 return create_causal_mask(N, offset, window_size=window_size)
             else:
                 return "causal"

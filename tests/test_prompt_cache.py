@@ -505,7 +505,7 @@ class TestPromptCache(unittest.TestCase):
         v_all = mx.random.normal((1, H, T, D))
         scale = D**-0.5
 
-        def run_chunks(chunks):
+        def run_chunks(chunks, window_size=None, return_array=False):
             cache = RotatingKVCache(max_size=max_size, keep=keep)
             outs = []
             pos = 0
@@ -513,7 +513,9 @@ class TestPromptCache(unittest.TestCase):
                 q = q_all[:, :, pos : pos + c_len, :]
                 k = k_all[:, :, pos : pos + c_len, :]
                 v = v_all[:, :, pos : pos + c_len, :]
-                mask = cache.make_mask(c_len)
+                mask = cache.make_mask(
+                    c_len, window_size=window_size, return_array=return_array
+                )
                 kc, vc = cache.update_and_fetch(k, v)
                 outs.append(
                     mx.fast.scaled_dot_product_attention(
@@ -524,9 +526,17 @@ class TestPromptCache(unittest.TestCase):
             return mx.concatenate(outs, axis=2)
 
         ref = run_chunks([1] * T)
-        for schedule in ([T], [5, 6, 9], [2, 8, 4, 6], [8, 8, 4]):
+        for schedule in ([T], [5, 6, 9], [2, 8, 4, 6], [8, 8, 4], [8, 1, 1, 3, 7]):
             out = run_chunks(schedule)
             self.assertTrue(mx.allclose(out, ref, atol=1e-5))
+
+        # return_array=True before saturation and explicit window_size > max_size
+        self.assertTrue(
+            mx.allclose(run_chunks([5, 6, 9], return_array=True), ref, atol=1e-5)
+        )
+        self.assertTrue(
+            mx.allclose(run_chunks([8, 1, 1, 3, 7], window_size=12), ref, atol=1e-5)
+        )
 
         # Hybrid local sliding-window layers (window_size < max_size) remain unchanged
         cache_sw = RotatingKVCache(max_size=8, keep=3)
@@ -535,6 +545,19 @@ class TestPromptCache(unittest.TestCase):
         mask_sw = cache_sw.make_mask(4, window_size=5)
         expected_sw = create_causal_mask(4, 7, window_size=5)
         self.assertTrue(mx.array_equal(mask_sw, expected_sw))
+
+        # Invalid keep >= max_size rejected; make_prompt_cache clamps small max_kv_size
+        with self.assertRaises(ValueError):
+            RotatingKVCache(max_size=4, keep=4)
+
+        class _DummyModel:
+            layers = [None, None]
+
+        small_caches = make_prompt_cache(_DummyModel(), max_kv_size=4)
+        self.assertEqual(small_caches[0].keep, 3)
+        m_small = small_caches[0].make_mask(5)
+        self.assertEqual(m_small.shape, (5, 5))
+        self.assertEqual(m_small[4].tolist(), [True, True, True, False, True])
 
     def test_batch_kv_cache(self):
         cache = BatchKVCache(left_padding=[2, 3, 4])
