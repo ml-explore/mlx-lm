@@ -5,7 +5,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Protocol
 
 import mlx.core as mx
 
@@ -235,9 +235,13 @@ class TokenStorage(Storage):
             check_array(array, name=name, shape=shape, dtype=empty.dtype)
 
 
-# A storage class, or a functools.partial of one with the caller's settings: a
-# layer calls it with its rows and window.
-TokenStorageFactory = Callable[..., TokenStorage]
+class TokenStorageFactory(Protocol):
+    """A storage class, or a functools.partial of one with the caller's
+    settings: a layer calls it with its rows and window."""
+
+    def __call__(
+        self, *, rows: Mapping[str, ShapeDtype], window: int | None
+    ) -> TokenStorage: ...
 
 
 class DenseTokenStorage(TokenStorage):
