@@ -33,6 +33,7 @@ def quantized_scaled_dot_product_attention(
     mask: Optional[mx.array],
     group_size: int = 64,
     bits: int = 8,
+    sinks: mx.array | None = None,
 ) -> mx.array:
     B, n_q_heads, L, D = queries.shape
     n_kv_heads = q_keys[0].shape[-3]
@@ -65,7 +66,17 @@ def quantized_scaled_dot_product_attention(
             scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
         else:
             scores += mask
+    if sinks is not None:
+        # A sink is a logit per query head with no value.
+        if n_repeats > 1:
+            sinks = mx.reshape(sinks, (1, n_kv_heads, n_repeats, 1, 1))
+        else:
+            sinks = mx.reshape(sinks, (1, n_q_heads, 1, 1))
+        sinks = mx.broadcast_to(sinks.astype(scores.dtype), (*scores.shape[:-1], 1))
+        scores = mx.concatenate([scores, sinks], axis=-1)
     scores = mx.softmax(scores, axis=-1, precise=True)
+    if sinks is not None:
+        scores = scores[..., :-1]
     out = mx.quantized_matmul(
         scores, *q_values, transpose=False, group_size=group_size, bits=bits
     )

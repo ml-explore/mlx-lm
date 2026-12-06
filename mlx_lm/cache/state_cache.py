@@ -69,7 +69,8 @@ class StateStorage(Storage):
         """Replace state ``index`` for every sequence."""
         state = self._states[index]
         check_array(value, name=f"state {index}", shape=state.shape, dtype=state.dtype)
-        self._states[index] = value
+        # A copy if value views a bigger array, which the state would keep alive.
+        self._states[index] = mx.contiguous(value)
 
     def depends_on(self, *arrays: mx.array) -> None:
         self._states[0] = mx.depends(self._states[0], list(arrays))

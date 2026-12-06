@@ -10,6 +10,8 @@ from mlx_lm.cache import (
     KVCacheHandle,
     LayerEntry,
     Mask,
+    RawKVCache,
+    RawKVCacheHandle,
     ShapeDtype,
     StateCache,
     StateCacheHandle,
@@ -127,7 +129,11 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+        self,
+        x: mx.array,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | RawKVCacheHandle,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -320,7 +326,7 @@ class DecoderLayer(nn.Module):
         x: mx.array,
         *,
         mask: Mask | None = None,
-        cache: KVCacheHandle | StateCacheHandle,
+        cache: KVCacheHandle | RawKVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         residual = x
         h = self.input_layernorm(x)
@@ -339,11 +345,14 @@ class DecoderLayer(nn.Module):
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> LayerEntry:
         if self.is_attention_layer:
-            return KVCache(
-                num_heads=self.self_attn.n_kv_heads,
-                key_dim=self.self_attn.head_dim,
+            attention = self.self_attn
+            # Softcapped attention reads its keys and values itself, so raw.
+            cache_class = RawKVCache if attention.attn_logit_softcapping else KVCache
+            return cache_class(
+                num_heads=attention.n_kv_heads,
+                key_dim=attention.head_dim,
                 dtype=dtype,
-                window=self.self_attn.window,
+                window=attention.window,
                 token_storage=token_storage,
             )
         conv_window = (self.local_mixer.L_cache - 1, self.local_mixer.kv_dim)

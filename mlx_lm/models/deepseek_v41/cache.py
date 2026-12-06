@@ -143,7 +143,7 @@ class CompressedCacheHandle(LayerCacheHandle):
         the last ``window_size`` rows."""
         sequence = self._storage.sequence
         window = append(sequence.window, kv)
-        sequence.window = window[:, -self._storage.window_size :]
+        sequence.window = mx.contiguous(window[:, -self._storage.window_size :])
         sequence.offset += kv.shape[1]
         return window
 

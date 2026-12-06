@@ -101,7 +101,9 @@ class Compressor(nn.Module):
         kv = append(pending_kv, self.kv_proj(h))
         gate = append(pending_gate, self.gate_proj(h))
         full = kv.shape[1] - kv.shape[1] % self.ratio
-        cache.keep_open_group(kv[:, full:], gate[:, full:])
+        cache.keep_open_group(
+            mx.contiguous(kv[:, full:]), mx.contiguous(gate[:, full:])
+        )
         # A group takes the position of its first token, and the RoPE scale
         # multiplies the offset by the ratio, so return the group index.
         first = (start_pos - pending) // self.ratio
