@@ -1,12 +1,12 @@
 # Copyright © 2024 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.mimo_v2_flash import checkpoint
 from mlx_lm.models.mimo_v2_flash.config import ModelArgs
 from mlx_lm.models.mimo_v2_flash.layers import DecoderLayer
@@ -35,29 +35,22 @@ class LanguageModel(nn.Module):
         self.ga_idx = config.hybrid_layer_pattern.index(0)
         self.sliding_window_size = config.sliding_window_size
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        h = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.layers)
-
-        full_mask = create_attention_mask(x, cache[self.ga_idx])
+        full_mask = create_attention_mask(inputs, cache[self.ga_idx])
         swa_mask = create_attention_mask(
-            x, cache[self.swa_idx], window_size=self.sliding_window_size
+            inputs, cache[self.swa_idx], window_size=self.sliding_window_size
         )
 
         for l, c in zip(self.layers, cache):
             mask = swa_mask if l.is_sliding_window else full_mask
-            h = l(h, mask, cache=c)
+            h = l(h, mask=mask, cache=c)
 
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config
@@ -66,11 +59,11 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         return self.lm_head(out)
 
     def sanitize(self, weights):
@@ -91,7 +84,9 @@ class Model(nn.Module):
         caches = []
         for l in self.layers:
             if l.is_sliding_window:
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window_size))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.args.sliding_window_size)
+                )
             else:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

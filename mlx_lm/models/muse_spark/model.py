@@ -1,16 +1,18 @@
 # Copyright © 2026 Apple Inc.
 
 import re
-from typing import Any, Callable
+from typing import Callable
 
 import mlx.core as mx
 from mlx import nn
 from mlx.nn.layers.distributed import shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import splice
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.muse_spark import checkpoint
 from mlx_lm.models.muse_spark.config import ModelArgs, TextArgs
 from mlx_lm.models.muse_spark.kernels import pre_norm
@@ -48,7 +50,7 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
         self,
         inputs: mx.array,
         *,
-        cache: list[Any] | None = None,
+        cache: ModelCacheHandle,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         # input_embeddings are already normalized.
@@ -56,8 +58,6 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
         h = h.astype(mx.float32)
 
         layers = self.pipeline_layers
-        if cache is None:
-            cache = [None] * len(layers)
 
         fa_mask = create_attention_mask(h, cache[self.fa_idx])
         if self.swa_idx is not None:
@@ -82,15 +82,7 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
                 h, mask=mask, cache=c, attn_input=attn_input, next_norm=nxt
             )
 
-        # Send to the next process in the pipeline
-        if rank != 0:
-            h = mx.distributed.send(h, (rank - 1) % size)
-            if cache[-1] is not None:
-                cache[-1].keys = mx.depends(cache[-1].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
+        h = self.pipeline_send(h, cache=cache[-1])
 
         # The norm reads the fp32 stream.
         return self.norm(h).astype(mx.bfloat16)
@@ -170,7 +162,7 @@ def shard_experts_inplace(
     module.update(updates)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -186,10 +178,12 @@ class Model(nn.Module):
         self,
         inputs: mx.array,
         *,
-        cache: list[Any] | None = None,
+        cache: ModelCacheHandle | None = None,
         input_embeddings: mx.array | None = None,
         pixel_values: mx.array | list[mx.array] | None = None,
     ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         if pixel_values is not None:
             assert input_embeddings is None, "Pass pixel_values or input_embeddings."
             input_embeddings = self.embed_inputs(inputs, pixel_values=pixel_values)
@@ -297,12 +291,16 @@ class Model(nn.Module):
     def layers(self) -> list[TransformerBlock]:
         return self.model.language_model.pipeline_layers
 
-    def make_cache(self) -> list[KVCache | RotatingKVCache]:
+    def make_cache(
+        self,
+    ) -> list[legacy_cache.KVCache | legacy_cache.RotatingKVCache]:
         return [
             (
-                RotatingKVCache(max_size=self.model.language_model.sliding_window)
+                legacy_cache.RotatingKVCache(
+                    max_size=self.model.language_model.sliding_window
+                )
                 if layer.use_sliding
-                else KVCache()
+                else legacy_cache.KVCache()
             )
             for layer in self.layers
         ]

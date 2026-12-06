@@ -1,15 +1,23 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    LayerEntry,
+    RawKVCache,
+    RawKVCacheHandle,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
-from mlx_lm.models.cache import KVCache
 from mlx_lm.models.kimi_linear.config import ModelArgs
 
 __all__ = [
@@ -120,23 +128,13 @@ class KimiDeltaAttention(nn.Module):
         self.o_proj = nn.Linear(self.projection_dim, hidden, bias=False)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         B, T, _ = x.shape
         dtype = x.dtype
 
-        if cache is not None:
-            q_state, k_state, v_state, ssm_state = cache
-            lengths = cache.lengths
-        else:
-            q_state = None
-            k_state = None
-            v_state = None
-            ssm_state = None
-            lengths = None
+        q_state, k_state, v_state, ssm_state = cache
+        lengths = cache.lengths
 
         if q_state is None:
             s = mx.zeros((B, self.conv_kernel - 1, self.projection_dim), dtype=dtype)
@@ -148,10 +146,9 @@ class KimiDeltaAttention(nn.Module):
         k_conv, k_state = self.k_conv(self.k_proj(x), k_state, mask, lengths)
         v_conv, v_state = self.v_conv(self.v_proj(x), v_state, mask, lengths)
 
-        if cache is not None:
-            cache[0] = q_state
-            cache[1] = k_state
-            cache[2] = v_state
+        cache[0] = q_state
+        cache[1] = k_state
+        cache[2] = v_state
 
         q = q_conv.reshape(B, T, self.num_heads, self.head_dim)
         k = k_conv.reshape(B, T, self.num_heads, self.head_dim)
@@ -177,9 +174,8 @@ class KimiDeltaAttention(nn.Module):
             use_kernel=not self.training,
         )
 
-        if cache is not None:
-            cache[3] = ssm_state
-            cache.advance(T)
+        cache[3] = ssm_state
+        cache.advance(T)
 
         gate = self.g_b_proj(self.g_a_proj(x)).reshape(
             B, T, self.num_heads, self.head_dim
@@ -189,6 +185,22 @@ class KimiDeltaAttention(nn.Module):
             * mx.sigmoid(gate)
         ).reshape(B, T, -1)
         return self.o_proj(out)
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        """The queries', keys' and values' conv windows, then the recurrent state."""
+        del token_storage
+        conv_window = (self.conv_kernel - 1, self.projection_dim)
+        recurrent_state = (self.num_heads, self.head_dim, self.head_dim)
+        return StateCache(
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(recurrent_state, dtype=mx.float32),
+            )
+        )
 
 
 class KimiMLAAttention(nn.Module):
@@ -221,10 +233,7 @@ class KimiMLAAttention(nn.Module):
         self.o_proj = nn.Linear(self.num_heads * self.v_head_dim, hidden, bias=False)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[KVCache] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -239,8 +248,7 @@ class KimiMLAAttention(nn.Module):
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+        kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -266,6 +274,18 @@ class KimiMLAAttention(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> RawKVCache:
+        """The latent as keys and the rope keys as values."""
+        return RawKVCache(
+            num_heads=1,
+            key_dim=self.kv_lora_rank,
+            value_dim=self.qk_rope_head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
 
 
 @mx.compile
@@ -380,11 +400,17 @@ class KimiDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: RawKVCacheHandle | StateCacheHandle,
     ) -> mx.array:
-        attn_cache = None if cache is None else cache
-        y = self.self_attn(self.input_layernorm(x), mask, attn_cache)
+        attn_cache = cache
+        y = self.self_attn(self.input_layernorm(x), mask=mask, cache=attn_cache)
         h = x + y
         z = self.mlp(self.post_attention_layernorm(h))
         return h + z
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        return self.self_attn.layer_cache(dtype=dtype, token_storage=token_storage)

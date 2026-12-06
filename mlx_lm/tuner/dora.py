@@ -205,7 +205,7 @@ class DoRAEmbedding(nn.Module):
         denom = mx.stop_gradient(mx.linalg.norm(adapted, axis=-1))
 
         # Remove the norm and scale by the learned magnitude
-        out = (self.m[x] / denom)[..., None] * out
+        out = (self.m[x] / denom).astype(y.dtype)[..., None] * out
 
         return out
 

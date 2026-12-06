@@ -1,11 +1,12 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -62,6 +63,9 @@ class Attention(nn.Module):
         self.k_norm = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
 
         self.is_sliding_window = args.layer_types[layer_idx] == "sliding_attention"
+        self.window = None
+        if self.is_sliding_window:
+            self.window = args.sliding_window
         self.apply_rope_all_layers = "sliding_attention" not in args.layer_types
         self.use_rope = self.is_sliding_window or self.apply_rope_all_layers
 
@@ -75,10 +79,7 @@ class Attention(nn.Module):
             )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -92,14 +93,10 @@ class Attention(nn.Module):
         )
         values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            if self.use_rope:
-                queries = self.rope(queries, offset=cache.offset)
-                keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        elif self.use_rope:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        if self.use_rope:
+            queries = self.rope(queries, offset=cache.offset)
+            keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -222,12 +219,20 @@ class DecoderLayer(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )

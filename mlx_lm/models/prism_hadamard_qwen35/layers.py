@@ -51,7 +51,7 @@ class HadamardQuantizedLinear(nn.Module):
     def __call__(self, x):
         if self.block:
             x = hadamard_rotate(x, self.block, self.signs)
-        return mx.quantized_matmul(
+        out = mx.quantized_matmul(
             x,
             self.weight,
             self.scales,
@@ -60,6 +60,8 @@ class HadamardQuantizedLinear(nn.Module):
             group_size=self.group_size,
             bits=self.bits,
         )
+        # The float16 scales would widen activations of another dtype.
+        return out.astype(x.dtype)
 
 
 class HadamardQuantizedEmbedding(HadamardQuantizedLinear):

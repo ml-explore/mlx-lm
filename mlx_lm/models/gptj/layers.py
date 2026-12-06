@@ -1,10 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 from mlx import core as mx
 from mlx import nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.gptj.config import ModelArgs
@@ -47,10 +46,7 @@ class GPTJAttention(nn.Module):
         )
 
     def __call__(
-        self,
-        inputs: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
 
         B, L, D = inputs.shape
@@ -68,16 +64,11 @@ class GPTJAttention(nn.Module):
 
         q_rot = query[:, :, :, : self.rotary_dim]
         q_pass = query[:, :, :, self.rotary_dim :]
-        if cache is not None:
-            k_rot = self.rope(k_rot, offset=cache.offset)
-            q_rot = self.rope(q_rot, offset=cache.offset)
-        else:
-            k_rot = self.rope(k_rot)
-            q_rot = self.rope(q_rot)
+        k_rot = self.rope(k_rot, offset=cache.offset)
+        q_rot = self.rope(q_rot, offset=cache.offset)
         query = mx.concatenate([q_rot, q_pass], axis=-1)
         key = mx.concatenate([k_rot, k_pass], axis=-1)
-        if cache is not None:
-            key, value = cache.update_and_fetch(key, value)
+        key, value = cache.update_and_fetch(key, value)
 
         output = scaled_dot_product_attention(
             query, key, value, cache=cache, scale=self.scale_attn, mask=mask
@@ -117,10 +108,7 @@ class GPTJBlock(nn.Module):
         self.mlp = GPTJMLP(args=args)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
 
         residual = inputs
@@ -130,3 +118,13 @@ class GPTJBlock(nn.Module):
         hidden_states = attn_output + feed_forward_hidden_states + residual
 
         return hidden_states
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.attn.num_attention_heads,
+            key_dim=self.attn.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )

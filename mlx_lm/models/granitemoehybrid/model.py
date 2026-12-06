@@ -1,13 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.granitemoehybrid import checkpoint
 from mlx_lm.models.granitemoehybrid.config import ModelArgs
 from mlx_lm.models.granitemoehybrid.layers import GraniteMoeHybridLayer
@@ -39,15 +39,8 @@ class GraniteMoeHybridModel(nn.Module):
             args.layer_types.index("mamba") if "mamba" in args.layer_types else None
         )
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         hidden_states = self.embed_tokens(inputs) * self.embedding_multiplier
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         # Create masks based on what layer types exist
         attn_mask = None
@@ -65,7 +58,7 @@ class GraniteMoeHybridModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -76,10 +69,10 @@ class Model(nn.Module):
         self.logits_scaling = args.logits_scaling
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         out = self.model(inputs, cache=cache)
 
         if self.args.tie_word_embeddings:
@@ -109,7 +102,7 @@ class Model(nn.Module):
         caches = []
         for layer in self.layers:
             if layer.layer_type == "mamba":
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
             elif layer.layer_type == "attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

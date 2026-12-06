@@ -6,6 +6,7 @@ from typing import Any, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.iquestloopcoder.config import ModelArgs
@@ -112,4 +113,20 @@ class TransformerBlock(nn.Module):
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
             args.hidden_size, eps=args.rms_norm_eps
+        )
+
+    def layer_cache(
+        self,
+        *,
+        dtype: mx.Dtype,
+        token_storage: TokenStorageFactory,
+        window: int | None = None,
+    ) -> KVCache:
+        """One loop's keys and values; the loop decides the window."""
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=window,
+            token_storage=token_storage,
         )

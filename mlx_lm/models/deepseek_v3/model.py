@@ -1,13 +1,15 @@
 # Copyright © 2024 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.deepseek_v3 import checkpoint
 from mlx_lm.models.deepseek_v3.config import ModelArgs
 from mlx_lm.models.deepseek_v3.layers import DeepseekV3DecoderLayer, DeepseekV3MLP
@@ -31,36 +33,17 @@ class DeepseekV3Model(PipelineMixin, nn.Module):
         ]
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        h = self.embed_tokens(inputs)
 
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
         mask = create_attention_mask(h, cache[0], return_array=True)
 
-        # Receive from the previous process in the pipeline
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
+        h = self.pipeline_receive(h)
 
         for l, c in zip(self.pipeline_layers, cache):
-            h = l(h, mask, cache=c)
+            h = l(h, mask=mask, cache=c)
 
-        # Send to the next process in the pipeline
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1].keys = mx.depends(cache[-1].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
+        h = self.pipeline_send(h, cache=cache[-1])
 
         return self.norm(h)
 
@@ -124,7 +107,7 @@ def shard_layers(layers, group: mx.distributed.Group):
             shard_inplace(layer.mlp.switch_mlp.up_proj, "all-to-sharded", group=group)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config
@@ -133,11 +116,11 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         return self.lm_head(out)
 
     def sanitize(self, weights):

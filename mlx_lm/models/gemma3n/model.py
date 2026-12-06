@@ -1,13 +1,14 @@
 # Copyright © 2025 Apple Inc.
 
 from functools import partial
-from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma3n import checkpoint
 from mlx_lm.models.gemma3n.config import ModelArgs, TextConfig
 from mlx_lm.models.gemma3n.layers import Gemma3nDecoderLayer
@@ -108,10 +109,11 @@ class LanguageModel(nn.Module):
 
     def __call__(
         self,
-        inputs: mx.array = None,
-        cache=None,
-        input_embeddings: mx.array = None,
-    ):
+        inputs: mx.array | None = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is None:
             h = self.embed_tokens(inputs) * (self.hidden_size**0.5)
         else:
@@ -119,9 +121,6 @@ class LanguageModel(nn.Module):
 
         per_layer_inputs = self.get_per_layer_inputs(inputs)
         per_layer_inputs = self.project_per_layer_inputs(h, per_layer_inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         global_mask = create_attention_mask(
             h,
@@ -144,7 +143,11 @@ class LanguageModel(nn.Module):
         h[1:] = h[1:] * (target_magnitude / mx.maximum(mags, mx.finfo(h0.dtype).min))
         # One position offset for the whole forward pass, so KV-shared layers
         # do not read a cache their owner has already advanced.
-        offset = cache[0].offset if cache is not None and cache[0] is not None else 0
+        offset = cache[0].offset
+        # A KV-shared layer gets the keys and values of the layer whose cache it
+        # shares as an argument, which gradient checkpointing differentiates.
+        sources = set(self.layer_idx_to_cache_idx[self.first_kv_shared_layer_idx :])
+        shared_kvs = {}
         for i, layer in enumerate(self.layers):
             per_layer_input = per_layer_inputs[:, :, i, :]
 
@@ -155,13 +158,20 @@ class LanguageModel(nn.Module):
             else:
                 mask = sliding_window_mask
 
-            h = layer(
-                h,
-                mask,
-                cache[self.layer_idx_to_cache_idx[i]],
-                per_layer_input,
-                offset=offset,
+            owner = self.layer_idx_to_cache_idx[i]
+            shared_kv = (
+                shared_kvs[owner] if layer.self_attn.is_kv_shared_layer else None
             )
+            h, kv = layer(
+                h,
+                mask=mask,
+                cache=cache[owner],
+                per_layer_input=per_layer_input,
+                offset=offset,
+                shared_kv=shared_kv,
+            )
+            if i in sources:
+                shared_kvs[i] = kv
 
         # Per-layer inputs to single output
         target_magnitude = mx.mean(h[0] ** 2, axis=-1, keepdims=True) ** 0.5
@@ -210,10 +220,12 @@ class LanguageModel(nn.Module):
         caches = []
         for layer_type in self.config.layer_types[: self.first_kv_shared_layer_idx]:
             if layer_type == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             elif layer_type == "sliding_attention":
                 caches.append(
-                    RotatingKVCache(max_size=self.config.sliding_window, keep=0)
+                    legacy_cache.RotatingKVCache(
+                        max_size=self.config.sliding_window, keep=0
+                    )
                 )
             else:
                 raise NotImplementedError(f"Unknown layer type: {layer_type}")
@@ -228,9 +240,10 @@ class Gemma3n(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         return self.language_model(
             inputs, cache=cache, input_embeddings=input_embeddings
         )
@@ -239,7 +252,7 @@ class Gemma3n(nn.Module):
         return self.language_model.make_cache()
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -249,9 +262,12 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         return self.model(inputs, cache=cache, input_embeddings=input_embeddings)
 
     def sanitize(self, weights):
@@ -263,3 +279,13 @@ class Model(nn.Module):
 
     def make_cache(self):
         return self.model.make_cache()
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> list[LayerEntry]:
+        """Only the layers before the KV-shared ones keep keys and values."""
+        language_model = self.model.language_model
+        return [
+            layer.layer_cache(dtype=dtype, token_storage=token_storage)
+            for layer in self.layers[: language_model.first_kv_shared_layer_idx]
+        ]

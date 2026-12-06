@@ -1,16 +1,26 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import ssm_update
 from mlx_lm.layers.rope import initialize_rope
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.granitemoehybrid.config import ModelArgs
 
 __all__ = [
@@ -80,8 +90,9 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
     def __call__(
         self,
         hidden_states: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[ArraysCache] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: StateCacheHandle,
     ) -> mx.array:
 
         projected = self.in_proj(hidden_states)
@@ -109,33 +120,28 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
     def _conv(
         self,
         conv_input: mx.array,
-        cache: Optional[ArraysCache],
+        cache: Optional[legacy_cache.ArraysCache],
         mask: Optional[mx.array],
     ) -> mx.array:
         if mask is not None:
             conv_input = mx.where(mask[..., None], conv_input, 0)
 
-        if cache is not None:
-            if cache[0] is None:
-                conv_state = mx.zeros(
-                    (conv_input.shape[0], self.conv_kernel_size - 1, self.conv_dim),
-                    dtype=conv_input.dtype,
-                )
-            else:
-                conv_state = cache[0]
-            padded_input = mx.concatenate([conv_state, conv_input], axis=1)
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                t = padded_input.shape[1]
-                ends = mx.clip(cache.lengths, 0, t - n_keep)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
-            else:
-                cache[0] = padded_input[:, -n_keep:, :]
-        else:
-            padded_input = mx.pad(
-                conv_input, [(0, 0), (self.conv_kernel_size - 1, 0), (0, 0)]
+        if cache[0] is None:
+            conv_state = mx.zeros(
+                (conv_input.shape[0], self.conv_kernel_size - 1, self.conv_dim),
+                dtype=conv_input.dtype,
             )
+        else:
+            conv_state = cache[0]
+        padded_input = mx.concatenate([conv_state, conv_input], axis=1)
+        n_keep = self.conv_kernel_size - 1
+        if cache.lengths is not None:
+            t = padded_input.shape[1]
+            ends = mx.clip(cache.lengths, 0, t - n_keep)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(padded_input, positions, axis=1)
+        else:
+            cache[0] = padded_input[:, -n_keep:, :]
 
         conv_output = self.conv1d(padded_input)
         return nn.silu(conv_output)
@@ -146,7 +152,7 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
         B: mx.array,
         C: mx.array,
         dt: mx.array,
-        cache: Optional[ArraysCache],
+        cache: Optional[legacy_cache.ArraysCache],
         mask: Optional[mx.array],
     ) -> mx.array:
         batch_size, seq_len, _ = hidden_states.shape
@@ -213,10 +219,7 @@ class GraniteMoeHybridAttention(nn.Module):
             self.rope = None
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[KVCache] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -228,15 +231,10 @@ class GraniteMoeHybridAttention(nn.Module):
 
         # Apply RoPE only if enabled
         if self.rope is not None:
-            if cache is not None:
-                queries = self.rope(queries, offset=cache.offset)
-                keys = self.rope(keys, offset=cache.offset)
-            else:
-                queries = self.rope(queries)
-                keys = self.rope(keys)
+            queries = self.rope(queries, offset=cache.offset)
+            keys = self.rope(keys, offset=cache.offset)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -345,8 +343,9 @@ class GraniteMoeHybridLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         # First block: either Mamba or Attention
         residual = x
@@ -373,3 +372,23 @@ class GraniteMoeHybridLayer(nn.Module):
         hidden_states = residual + mlp_out * self.residual_multiplier
 
         return hidden_states
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        if self.layer_type == "mamba":
+            mamba = self.mamba
+            conv_window = (mamba.conv_kernel_size - 1, mamba.conv_dim)
+            ssm_state = (mamba.num_heads, mamba.head_dim, mamba.ssm_state_size)
+            return StateCache(
+                (
+                    ShapeDtype(conv_window, dtype=dtype),
+                    ShapeDtype(ssm_state, dtype=mx.float32),
+                )
+            )
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )

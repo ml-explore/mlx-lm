@@ -1,10 +1,10 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.lfm2.model import Lfm2Model, make_cache
 from mlx_lm.models.lfm2_vl import checkpoint
 from mlx_lm.models.lfm2_vl.config import ModelArgs
@@ -23,7 +23,7 @@ class Lfm2VlModel(nn.Module):
         self.language_model = Lfm2Model(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -33,11 +33,14 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         language_model = self.model.language_model
-        out = language_model(inputs, cache, input_embeddings)
+        out = language_model(inputs, cache=cache, input_embeddings=input_embeddings)
         return language_model.embed_tokens.as_linear(out)
 
     def sanitize(self, weights):

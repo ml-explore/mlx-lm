@@ -1,11 +1,17 @@
 # Copyright © 2026 Apple Inc.
 
 import math
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    Mask,
+    ModelCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -85,6 +91,10 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.qk_dim, eps=config.rms_norm_eps, offset=1.0)
 
         self.full_attn = is_full_attention(config, layer_idx)
+        self.window = None
+        if not self.full_attn:
+            self.window = config.attention_window_size
+
         rope_base = config.rope_theta if self.full_attn else config.rope_local_theta
         scaling_config = None
         if self.full_attn and config.rope_scaling_factor not in (None, 1):
@@ -108,15 +118,12 @@ class Attention(nn.Module):
         self._norm_eps = mx.array(config.rms_norm_eps)
 
     def __call__(
-        self,
-        hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, hidden_states: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = hidden_states.shape
 
         qkv = self.qkv_proj(hidden_states)
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         if (
             not self.training
             and B == L == 1
@@ -169,8 +176,7 @@ class Attention(nn.Module):
         values = values.reshape(B, L, self.v_num_heads, self.v_dim).transpose(
             0, 2, 1, 3
         )
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries,
@@ -224,10 +230,7 @@ class Plamo3DecoderLayer(nn.Module):
         )
 
     def __call__(
-        self,
-        hidden_states: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, hidden_states: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         residual = hidden_states
         hidden_states = self.pre_mixer_norm(hidden_states)
@@ -264,6 +267,17 @@ class Plamo3DecoderLayer(nn.Module):
         hidden_states_mlp = self.mlp(hidden_states)
         return residual + self.post_mlp_norm(hidden_states_mlp)
 
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.mixer.k_num_heads,
+            key_dim=self.mixer.qk_dim,
+            dtype=dtype,
+            window=self.mixer.window,
+            token_storage=token_storage,
+        )
+
 
 class Plamo3Decoder(nn.Module):
     def __init__(self, config: ModelArgs) -> None:
@@ -281,9 +295,7 @@ class Plamo3Decoder(nn.Module):
             (i for i, layer in enumerate(self.layers) if not layer.full_attn), None
         )
 
-    def __call__(self, x: mx.array, cache: Optional[Any] = None) -> mx.array:
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, x: mx.array, *, cache: ModelCacheHandle) -> mx.array:
 
         full_mask = create_attention_mask(x, cache[self.full_idx])
         sliding_window_mask = None
