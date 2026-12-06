@@ -1328,6 +1328,31 @@ class TestCache(unittest.TestCase):
         )
         self.assertTrue(mx.allclose(output, expected, atol=1e-4))
 
+    def test_quantized_prefill_chunks_attend_over_decoded_rows(self):
+        # 300 queries decode the rows for the fused kernel, 8 stay on the
+        # quantized one; both with sinks and a mask.
+        q8 = QuantizedEncoding(bits=8, group_size=32)
+        keys = q8.encode(mx.random.normal((1, 2, 300, 32)))
+        values = q8.encode(mx.random.normal((1, 2, 300, 64)))
+        sinks = mx.random.normal((4,))
+        for num_queries in (8, 300):
+            with self.subTest(num_queries=num_queries):
+                queries = mx.random.normal((1, 4, num_queries, 32))
+                mask = mx.random.uniform(shape=(1, 1, num_queries, 300)) > 0.3
+                output = q8.attention(
+                    queries, keys, values, scale=1.0, mask=mask, sinks=sinks
+                )
+
+                expected = mx.fast.scaled_dot_product_attention(
+                    queries,
+                    mx.repeat(q8.decode(keys), 2, axis=1),
+                    mx.repeat(q8.decode(values), 2, axis=1),
+                    scale=1.0,
+                    mask=mask,
+                    sinks=sinks,
+                )
+                self.assertTrue(mx.allclose(output, expected, atol=1e-4))
+
     def test_storage_arguments_are_checked(self):
         rows = {"keys": ShapeDtype((1, 4), dtype=mx.float32)}
         refused = (
