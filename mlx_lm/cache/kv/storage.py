@@ -516,6 +516,7 @@ class DenseTokenStorage(TokenStorage):
                 for slot, first, stop in runs:
                     # A slice costs a call per array: only a split write slices.
                     run = new if stop - first == num_tokens else new[:, :, first:stop]
+                    run = mx.contiguous(run) if run.shape == stored.shape else run
                     stored[sequences, :, slot : slot + stop - first] = run
 
     def _fit_ring(
@@ -836,11 +837,9 @@ def _map_rows(
 def _resized(stored: mx.array, *, num_slots: int) -> mx.array:
     """``stored`` with ``num_slots`` slots per sequence, in a new buffer: the
     first slots it has, then zeros."""
-    num_sequences, num_heads, num_stored, width = stored.shape
+    num_stored = stored.shape[_TOKEN_AXIS]
     if num_slots > num_stored:
         return append_zeros(stored, num_slots - num_stored, axis=_TOKEN_AXIS)
 
     # A copy, not a view, which would keep the whole buffer.
-    resized = mx.zeros((num_sequences, num_heads, num_slots, width), stored.dtype)
-    resized[:] = stored[:, :, :num_slots]
-    return resized
+    return mx.contiguous(stored[:, :, :num_slots])

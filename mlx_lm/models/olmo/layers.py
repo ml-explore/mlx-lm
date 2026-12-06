@@ -118,6 +118,6 @@ class Transformer(nn.Module):
         h = self.norm(h)
 
         if self.weight_tying:
-            return self.wte.as_linear(h), cache
+            return self.wte.as_linear(h)
 
         return self.ff_out(h)
