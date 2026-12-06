@@ -39,15 +39,23 @@ class ModelCache:
 
     def allocate_sequences(self, *, num_sequences: int) -> range:
         """Add ``num_sequences`` empty sequences after the others; returns their
-        indices."""
+        indices. If a storage refuses, none of them changes."""
         if num_sequences < 0:
             raise ValueError(f"Cannot allocate {num_sequences} sequences.")
         first = self.num_sequences
         if num_sequences == 0:
             return range(first, first)
 
-        for storage in self._storages:
-            storage.allocate_sequences(num_sequences)
+        allocated: list[Storage] = []
+        try:
+            for storage in self._storages:
+                storage.allocate_sequences(num_sequences)
+                allocated.append(storage)
+        except Exception:
+            # New sequences come last: keeping the old ones undoes the allocation.
+            for storage in allocated:
+                storage.keep_sequences(tuple(range(first)))
+            raise
 
         self._lengths = (*self._lengths, *(0 for _ in range(num_sequences)))
         self._longest = (*self._longest, *(0 for _ in range(num_sequences)))

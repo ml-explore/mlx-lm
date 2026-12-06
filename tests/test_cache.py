@@ -1428,6 +1428,26 @@ class TestCache(unittest.TestCase):
         self.assertEqual(layer.storage.encoding, IdentityEncoding())
         self.assertEqual(layer.state[0].shape, (2, 1, 0, 32))
 
+    def test_a_refused_allocation_changes_no_storage(self):
+        class OneAtATime(DenseTokenStorage):
+            def allocate_sequences(self, num_sequences: int) -> None:
+                if num_sequences > 1:
+                    raise ValueError("One sequence at a time.")
+                super().allocate_sequences(num_sequences)
+
+        layers = [
+            KVCache(num_heads=1, key_dim=4, dtype=mx.float32, token_storage=storage)
+            for storage in (DenseTokenStorage, OneAtATime)
+        ]
+        cache = ModelCache(layers)
+        cache.allocate_sequence()
+        with self.assertRaises(ValueError):
+            cache.allocate_sequences(num_sequences=2)
+
+        # The first storage gives its two new sequences back.
+        self.assertEqual(cache.num_sequences, 1)
+        self.assertEqual([layer.state[0].shape[0] for layer in layers], [1, 1])
+
     def test_slots_shrink_when_a_long_sequence_leaves(self):
         # Full attention and the rings shrink, and the others decode on as if
         # alone.

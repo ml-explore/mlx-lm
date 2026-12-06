@@ -19,14 +19,15 @@ __all__ = [
     "LengthEncodingPolicy",
 ]
 
-# Rows as stored: the arrays an encoding makes of them, with the tokens on the
-# same axis.
+# Rows as stored: the arrays an encoding makes of them, each [sequences, heads,
+# tokens, width]; a per-token scalar is width 1.
 Encoded = tuple[mx.array, ...]
 
 
 class Encoding(abc.ABC):
     """How rows are stored: encoded from what a layer writes, decoded back, and
-    read by the kernels as stored."""
+    read by the kernels as stored. Encodings compare by value: a storage encodes
+    its rows again whenever its policy picks an encoding not equal to its own."""
 
     def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
         """Raise unless this encoding can store ``rows``."""
@@ -34,7 +35,8 @@ class Encoding(abc.ABC):
 
     @abc.abstractmethod
     def encode(self, array: mx.array) -> Encoded:
-        """``array`` [sequences, heads, tokens, width] as stored."""
+        """``array`` [sequences, heads, tokens, width] as stored, keeping its
+        sequence and token axes even when they are empty."""
 
     @abc.abstractmethod
     def decode(self, encoded: Encoded) -> mx.array: ...

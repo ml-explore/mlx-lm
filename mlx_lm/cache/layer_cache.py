@@ -71,7 +71,8 @@ class Storage(abc.ABC):
     @abc.abstractmethod
     def read_sequence(self, sequence: int, *, length: int, longest: int) -> Any:
         """What the storage keeps of ``sequence``, which holds ``length`` tokens
-        and has held ``longest``."""
+        and has held ``longest``: copies, not views of the storage's buffers, so a
+        kept sequence doesn't hold the whole batch."""
 
     @abc.abstractmethod
     def check_sequence(self, contents: Any, *, length: int, longest: int) -> None:
