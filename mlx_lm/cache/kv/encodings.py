@@ -23,6 +23,9 @@ __all__ = [
 # tokens, width]; a per-token scalar is width 1.
 Encoded = tuple[mx.array, ...]
 
+# From this many queries on (prefill chunks), decoding for mx.fast is faster.
+_DECODED_ATTENTION_QUERIES = 256
+
 
 class Encoding(abc.ABC):
     """How rows are stored: encoded from what a layer writes, decoded back, and
@@ -139,6 +142,16 @@ class QuantizedEncoding(Encoding):
         mask: Mask | None,
         sinks: mx.array | None,
     ) -> mx.array:
+        # TODO: a fused quantized kernel, like mx.fast's, to replace both paths.
+        if queries.shape[-2] >= _DECODED_ATTENTION_QUERIES:
+            return mx.fast.scaled_dot_product_attention(
+                queries,
+                self.decode(keys),
+                self.decode(values),
+                scale=scale,
+                mask=mask,
+                sinks=sinks,
+            )
         return quantized_scaled_dot_product_attention(
             queries,
             keys,
