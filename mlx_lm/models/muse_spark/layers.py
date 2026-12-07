@@ -278,14 +278,15 @@ class TransformerBlock(nn.Module):
     def layer_cache(
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> KVCache:
-        # Attention reads bfloat16 inputs, which promote to float32 against any
-        # other dtype.
-        if dtype != mx.bfloat16:
-            dtype = mx.float32
+        # Attention reads bfloat16 inputs whatever the model computes in: the
+        # keys are in the dtype the projection gives those.
+        del dtype
+        (dim,) = self.input_layernorm.weight.shape
+        probe = mx.zeros((1, dim), dtype=mx.bfloat16)
         return KVCache(
             num_heads=self.self_attn.n_kv_heads,
             key_dim=self.self_attn.head_dim,
-            dtype=dtype,
+            dtype=self.self_attn.qkvg_proj(probe).dtype,
             window=self.self_attn.window,
             token_storage=token_storage,
         )

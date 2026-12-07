@@ -108,8 +108,12 @@ class QuantizedEncoding(Encoding):
     group_size: int = 64
 
     def __post_init__(self) -> None:
-        if self.group_size < 1:
-            raise ValueError(f"group_size must be positive, not {self.group_size}.")
+        if self.bits not in (2, 3, 4, 5, 6, 8):
+            raise ValueError(f"bits must be 2, 3, 4, 5, 6 or 8, not {self.bits}.")
+        if self.group_size not in (32, 64, 128):
+            raise ValueError(
+                f"group_size must be 32, 64 or 128, not {self.group_size}."
+            )
 
     def check_rows(self, rows: Mapping[str, ShapeDtype]) -> None:
         for name, row in rows.items():
@@ -143,7 +147,8 @@ class QuantizedEncoding(Encoding):
         sinks: mx.array | None,
     ) -> mx.array:
         # TODO: a fused quantized kernel, like mx.fast's, to replace both paths.
-        if queries.shape[-2] >= _DECODED_ATTENTION_QUERIES:
+        _, _, num_queries, _ = queries.shape
+        if num_queries >= _DECODED_ATTENTION_QUERIES:
             return mx.fast.scaled_dot_product_attention(
                 queries,
                 self.decode(keys),
@@ -177,11 +182,11 @@ class QuantizedEncoding(Encoding):
 class EncodingContext:
     """What a token storage tells an encoding policy before a write.
 
-    ``longest`` is the longest any sequence has been since the storage was last
-    empty, so rollbacks don't revert an encoding switch.
+    ``longest_since_empty`` is the longest any sequence has been since the
+    storage was last empty, so rollbacks don't revert an encoding switch.
     """
 
-    longest: int
+    longest_since_empty: int
 
 
 class EncodingPolicy(abc.ABC):
@@ -214,6 +219,6 @@ class LengthEncodingPolicy(EncodingPolicy):
         self.encoding.check_rows(rows)
 
     def choose(self, context: EncodingContext) -> Encoding:
-        if context.longest >= self.from_length:
+        if context.longest_since_empty >= self.from_length:
             return self.encoding
         return IdentityEncoding()

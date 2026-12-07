@@ -2,13 +2,18 @@
 
 import concurrent.futures
 import functools
+import importlib
+import os
 import random
+import tempfile
 import unittest
 from typing import List
+from unittest import mock
 
 import mlx.core as mx
 
-from mlx_lm.cache import DenseTokenStorage, ModelCache
+from mlx_lm import cache_prompt
+from mlx_lm.cache import DenseTokenStorage, ModelCache, QuantizedEncoding
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -1224,6 +1229,55 @@ class TestGenerate(unittest.TestCase):
             stats.wall_time,
             places=6,
         )
+
+    def test_prompt_cache_file_round_trip(self):
+        # The module, which the function mlx_lm.generate hides.
+        generate_module = importlib.import_module("mlx_lm.generate")
+        loaded = (self.model, self.tokenizer)
+        with tempfile.TemporaryDirectory() as directory:
+            file_name = os.path.join(directory, "prompt")
+            argv = [
+                "cache_prompt",
+                "--prompt",
+                "hello",
+                "--prompt-cache-file",
+                file_name,
+            ]
+            with (
+                mock.patch.object(cache_prompt, "load", return_value=loaded),
+                mock.patch("sys.argv", argv),
+                mock.patch("builtins.print"),
+            ):
+                cache_prompt.main()
+
+            # Rows cache_prompt kept as written load quantized.
+            argv = [
+                "generate",
+                "--prompt-cache-file",
+                file_name,
+                "--prompt",
+                " world",
+                "--kv-bits",
+                "8",
+                "--quantized-kv-start",
+                "0",
+            ]
+            with (
+                mock.patch.object(generate_module, "load", return_value=(*loaded, {})),
+                mock.patch.object(generate_module, "generate") as generate_text,
+                mock.patch("sys.argv", argv),
+            ):
+                generate_module.main()
+            prompt_cache = generate_text.call_args.kwargs["prompt_cache"]
+            for part in prompt_cache.read_sequence(0):
+                self.assertEqual(
+                    part.encoding, QuantizedEncoding(bits=8, group_size=64)
+                )
+
+            # A cap keeps other positions than the file holds.
+            argv = ["generate", "--prompt-cache-file", file_name, "--max-kv-size", "16"]
+            with mock.patch("sys.argv", argv), self.assertRaises(ValueError):
+                generate_module.main()
 
 
 if __name__ == "__main__":

@@ -312,20 +312,13 @@ class DeepseekV32Attention(nn.Module):
         self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
     ) -> RawKVCache:
         """The latent as keys and the rope keys as values."""
-        cache = RawKVCache(
+        return RawKVCache(
             num_heads=1,
             key_dim=self.kv_lora_rank,
             value_dim=self.qk_rope_head_dim,
             dtype=dtype,
             token_storage=token_storage,
         )
-        # Keys without a window get one only from a max_kv_size cap.
-        if cache.storage.window is not None:
-            raise ValueError(
-                "Sparse MLA attention breaks ties between keys by their slots; it "
-                "can't keep a max_kv_size cap."
-            )
-        return cache
 
 
 @mx.compile

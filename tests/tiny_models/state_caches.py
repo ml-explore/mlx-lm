@@ -224,7 +224,7 @@ def tiny_falcon_h1() -> nn.Module:
     return falcon_h1.Model(args)
 
 
-def tiny_gear() -> nn.Module:
+def tiny_gear(attn_logit_softcapping: float | None = None) -> nn.Module:
     # A short convolution in layers 0 and 3, a window of 4 in layer 1.
     args = gear.ModelArgs(
         model_type="gear",
@@ -246,6 +246,7 @@ def tiny_gear() -> nn.Module:
         conv_L_cache=3,
         rope_theta=10000.0,
         rope_local_base_freq=1000.0,
+        attn_logit_softcapping=attn_logit_softcapping,
     )
     return gear.Model(args)
 
@@ -616,7 +617,3 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "recurrent_gemma": tiny_recurrent_gemma,
     "rwkv7": tiny_rwkv7,
 }
-
-# This group's packages that no tiny model checks yet. A package leaves the set
-# when it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED: frozenset[str] = frozenset()

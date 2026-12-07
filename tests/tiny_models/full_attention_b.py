@@ -559,7 +559,3 @@ TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "telechat3": tiny_telechat3,
     "youtu_llm": tiny_youtu_llm,
 }
-
-# This group's packages that no tiny model checks yet. A package leaves the set
-# when it gets a tiny model above, so the set only shrinks.
-NOT_YET_CHECKED: frozenset[str] = frozenset()

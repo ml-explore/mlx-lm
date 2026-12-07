@@ -92,7 +92,7 @@ class Attention(nn.Module):
         mask: Mask | None = None,
         cache: KVCacheHandle,
         kv_states: tuple[mx.array, mx.array] | None = None,
-    ) -> mx.array:
+    ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
         B, L, D = x.shape
 
         queries = self.q_proj(x)

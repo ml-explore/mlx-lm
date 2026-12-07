@@ -2,8 +2,9 @@
 
 """Every model's layer_caches give the logits of the model run over the whole
 sequence without a cache: for one sequence, a token at a time after the prompt,
-and for requests that join and leave a decoding batch. Every model reads its
-cached keys and values through the handles, or refuses an encoding."""
+also after rollbacks and under an encoding, and for requests that join and leave
+a decoding batch. Every model reads its cached keys and values through the
+handles, or refuses an encoding."""
 
 import dataclasses
 import functools
@@ -34,8 +35,7 @@ from tests.tiny_models import (
 PACKAGES = sorted(
     info.name for info in pkgutil.iter_modules(mlx_lm.models.__path__) if info.ispkg
 )
-# Each package has a tiny model in one group, or one group lists it as not yet
-# checked.
+# Each package has a tiny model in one group.
 GROUPS = (full_attention_a, full_attention_b, sliding_windows, state_caches, special)
 
 PROMPT_LENGTH = 7
@@ -43,8 +43,12 @@ NUM_DECODE_STEPS = 3
 # The prompt in one forward, then in two that end on the same position.
 PROMPT_CHUNKS = ((PROMPT_LENGTH,), (4, 3))
 # No room to roll back, and the room of a speculative round, which makes window
-# layers keep more positions.
+# layers keep more positions. With room, each decode step first writes that many
+# other tokens and rolls them back, as far as the cache allows.
 MAX_ROLLBACKS = (0, 2)
+# Encoded from this length on: the encoding switches between the prompt's two
+# chunks.
+ENCODED_FROM = 5
 # Requests decoding together, as prompt length, number of tokens and join step:
 # the second has nothing to prefill, and the first two leave together.
 SCHEDULE = ((5, 9, 0), (1, 4, 1), (3, 6, 2))
@@ -105,11 +109,14 @@ def layer_cache_logits(
     *,
     prompt_chunks: tuple[int, ...],
     token_storage: TokenStorageFactory,
+    num_rolled_back: int = 0,
 ) -> list[mx.array]:
     """The same logits through a ModelCache: the prompt in chunks, then one token
-    per forward."""
+    per forward, each after ``num_rolled_back`` others written and rolled back."""
     cache = model.create_cache(token_storage=token_storage)
     cache.allocate_sequence()
+    if cache.max_rollback is not None:
+        num_rolled_back = min(num_rolled_back, cache.max_rollback)
 
     start = 0
     for chunk in prompt_chunks:
@@ -121,6 +128,10 @@ def layer_cache_logits(
 
     logits = [last_logits]
     for position in range(start, tokens.shape[1]):
+        if num_rolled_back:
+            others = mx.random.randint(0, NUM_TOKEN_IDS, (1, num_rolled_back))
+            model(others, cache=cache.allocate_tokens(num_tokens=num_rolled_back))
+            cache.rollback((num_rolled_back,))
         step = tokens[:, position : position + 1]
         logits.append(model(step, cache=cache.allocate_tokens(num_tokens=1))[:, -1])
     return logits
@@ -146,10 +157,18 @@ class TestModelCaches(unittest.TestCase):
     def check_group(self, group: types.ModuleType) -> None:
         for package, build in group.TINY_MODELS.items():
             with self.subTest(package=package):
-                self.check_model(build, batched=package not in OWN_CACHE)
+                self.check_model(
+                    build,
+                    batched=package not in OWN_CACHE,
+                    encodable=package not in RAW_KV_CACHE | OWN_CACHE,
+                )
 
     def check_model(
-        self, build: Callable[[], nn.Module], *, batched: bool = True
+        self,
+        build: Callable[[], nn.Module],
+        *,
+        batched: bool = True,
+        encodable: bool = True,
     ) -> None:
         mx.random.seed(0)
         model = build()
@@ -179,12 +198,28 @@ class TestModelCaches(unittest.TestCase):
                         tokens,
                         prompt_chunks=prompt_chunks,
                         token_storage=token_storage,
+                        num_rolled_back=max_rollback,
                     )
-                    for step, (want, got) in enumerate(
-                        zip(expected, given, strict=True)
-                    ):
-                        close = mx.allclose(want, got, atol=ATOL).item()
-                        self.assertTrue(close, f"step {step} differs")
+                    self.check_steps(expected, given)
+
+        if encodable:
+            with self.subTest("encoded"):
+                policy = LengthEncodingPolicy(
+                    RenamedIdentity(), from_length=ENCODED_FROM
+                )
+                token_storage = functools.partial(
+                    DenseTokenStorage,
+                    max_rollback=MAX_ROLLBACKS[-1],
+                    encoding_policy=policy,
+                )
+                given = layer_cache_logits(
+                    model,
+                    tokens,
+                    prompt_chunks=PROMPT_CHUNKS[-1],
+                    token_storage=token_storage,
+                    num_rolled_back=MAX_ROLLBACKS[-1],
+                )
+                self.check_steps(expected, given)
 
         if not batched:
             return
@@ -202,6 +237,11 @@ class TestModelCaches(unittest.TestCase):
                 want = reference_log_probabilities(model, request)
                 close = mx.allclose(want, given, atol=ATOL).item()
                 self.assertTrue(close, f"request {index} differs")
+
+    def check_steps(self, expected: list[mx.array], given: list[mx.array]) -> None:
+        for step, (want, got) in enumerate(zip(expected, given, strict=True)):
+            close = mx.allclose(want, got, atol=ATOL).item()
+            self.assertTrue(close, f"step {step} differs")
 
     def test_full_attention_a(self) -> None:
         self.check_group(full_attention_a)
@@ -225,7 +265,17 @@ class TestModelCaches(unittest.TestCase):
                 build = functools.partial(
                     sliding_windows.tiny_mistral3_with, text_config
                 )
-                self.check_model(build)
+                self.check_model(build, encodable=package not in RAW_KV_CACHE)
+
+    def test_softcapped_gear(self) -> None:
+        # Softcapped attention reads its rows itself, from a RawKVCache.
+        build = functools.partial(state_caches.tiny_gear, attn_logit_softcapping=5.0)
+        self.check_model(build, encodable=False)
+        token_storage = functools.partial(
+            DenseTokenStorage, encoding_policy=LengthEncodingPolicy(RenamedIdentity())
+        )
+        with self.assertRaises(ValueError):
+            build().create_cache(token_storage=token_storage)
 
     def test_packages_that_read_their_rows_refuse_encodings(self) -> None:
         # Every other package reads its rows through the handles, which follow
@@ -252,11 +302,7 @@ class TestModelCaches(unittest.TestCase):
                         build().create_cache(token_storage=token_storage)
 
     def test_every_package_is_listed_once(self) -> None:
-        listed = sorted(
-            package
-            for group in GROUPS
-            for package in (*group.TINY_MODELS, *group.NOT_YET_CHECKED)
-        )
+        listed = sorted(package for group in GROUPS for package in group.TINY_MODELS)
         self.assertEqual(listed, PACKAGES)
 
 

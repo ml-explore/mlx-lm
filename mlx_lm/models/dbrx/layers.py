@@ -157,7 +157,7 @@ class NormAttnNorm(nn.Module):
 
     def __call__(
         self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
-    ) -> mx.array:
+    ) -> tuple[mx.array, mx.array]:
         h = self.attn(self.norm_1(x), mask=mask, cache=cache)
         x = h + x
         return x, self.norm_2(x)

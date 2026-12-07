@@ -24,6 +24,7 @@ _ENCODINGS = {
 
 def read_metadata(file_name: str) -> dict[str, str]:
     """The caller's metadata of a saved sequence, without reading its arrays."""
+    file_name = _safetensors_name(file_name)
     _, metadata = mx.load(file_name, return_metadata=True)
     _layout(metadata, file_name=file_name)
     return {key: value for key, value in metadata.items() if key != _LAYOUT_KEY}
@@ -68,9 +69,7 @@ def save_sequence(
         "longest": cache.longest[sequence],
         "storages": storages,
     }
-    # The name mx.save_safetensors would give the file.
-    if not file_name.endswith(".safetensors"):
-        file_name += ".safetensors"
+    file_name = _safetensors_name(file_name)
     # Written aside and moved in place: a reader sees the old file or the new
     # one, whole.
     parent = os.path.dirname(os.path.abspath(file_name))
@@ -84,6 +83,7 @@ def save_sequence(
 
 def load_sequence(cache: ModelCache, file_name: str) -> int:
     """Add the sequence saved in ``file_name`` to ``cache``; returns its index."""
+    file_name = _safetensors_name(file_name)
     arrays, metadata = mx.load(file_name, return_metadata=True)
     layout = _layout(metadata, file_name=file_name)
     try:
@@ -107,6 +107,13 @@ def load_sequence(cache: ModelCache, file_name: str) -> int:
     # Loading is lazy: read the file before it can change.
     mx.eval(arrays)
     return sequence
+
+
+def _safetensors_name(file_name: str) -> str:
+    """``file_name``, with the suffix mx.save_safetensors would give it."""
+    if file_name.endswith(".safetensors"):
+        return file_name
+    return file_name + ".safetensors"
 
 
 def _layout(metadata: Mapping[str, str], *, file_name: str) -> dict[str, Any]:

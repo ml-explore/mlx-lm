@@ -2259,14 +2259,19 @@ def main():
                 f"{args.prompt_cache_file} wasn't saved by mlx_lm.cache_prompt."
             )
         storage_options = json.loads(metadata["token_storage"])
-        for flag, given, stored in (
-            ("--max-kv-size", args.max_kv_size, storage_options["max_kv_size"]),
-            ("--kv-bits", args.kv_bits, storage_options["bits"]),
-        ):
-            if given is not None and given != stored:
-                raise ValueError(
-                    f"The prompt cache was made with {flag} {stored}, not {given}."
-                )
+        stored_size = storage_options["max_kv_size"]
+        if args.max_kv_size is not None and args.max_kv_size != stored_size:
+            raise ValueError(
+                f"The prompt cache was made with --max-kv-size {stored_size}, "
+                f"not {args.max_kv_size}."
+            )
+        # Loading encodes the stored rows again, so the quantization may change.
+        if args.kv_bits is not None:
+            storage_options.update(
+                bits=args.kv_bits,
+                group_size=args.kv_group_size,
+                quantize_from=args.quantized_kv_start,
+            )
 
     # Building tokenizer_config
     tokenizer_config = (
@@ -2369,7 +2374,7 @@ def main():
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
     )
-    # A loaded cache is stored as cache_prompt stored it.
+    # A loaded cache is stored as cache_prompt stored it, unless --kv-bits is given.
     prompt_cache = None
     if using_cache:
         token_storage = make_token_storage(**storage_options)

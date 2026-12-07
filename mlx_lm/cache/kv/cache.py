@@ -310,6 +310,12 @@ class KeyCache(TokenCache):
         storage = token_storage(
             rows={"keys": ShapeDtype((num_heads, key_dim), dtype=dtype)}, window=None
         )
+        # Keys without a window get one only from a max_kv_size cap.
+        if storage.window is not None:
+            raise ValueError(
+                "A KeyCache's readers take its key columns as positions; it can't "
+                "keep a max_kv_size cap."
+            )
         super().__init__(window=None, storage=storage)
 
 

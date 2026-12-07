@@ -792,10 +792,4 @@ class DecoderLayer(nn.Module):
             )
             for _ in range(2)
         ]
-        # Keys without a window get one only from a max_kv_size cap.
-        if index_keys.storage.window is not None:
-            raise ValueError(
-                "Qwen4-exp's sparse attention reads key columns as positions; "
-                "it can't keep a max_kv_size cap."
-            )
         return keys_and_values, index_keys, block_keys

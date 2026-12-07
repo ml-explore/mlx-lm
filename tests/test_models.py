@@ -314,6 +314,35 @@ class TestModels(unittest.TestCase):
         mx.eval(x)
         self.assertTrue((x == 1).all())
 
+    def test_dynamic_ntk_rope(self):
+        rope = rope_layers.DynamicNTKScalingRoPE(
+            dims=8,
+            max_position_embeddings=4,
+            traditional=False,
+            base=10000.0,
+            factor=2.0,
+        )
+        x = mx.random.normal((2, 1, 3, 8))
+        # Past the trained positions, the base grows with the longest sequence:
+        # here 3 tokens after 5.
+        base = 10000.0 * (2.0 * 8 / 4 - 1.0) ** (8 / 6)
+
+        want = mx.fast.rope(x, 8, traditional=False, base=base, scale=1.0, offset=5)
+        self.assertTrue(mx.allclose(rope(x, offset=5), want, atol=1e-4))
+
+        # Each sequence at its own offset, under the base of the batch's longest.
+        got = rope(x, offset=mx.array([2, 5]))
+        for sequence, offset in enumerate((2, 5)):
+            want = mx.fast.rope(
+                x[sequence : sequence + 1],
+                8,
+                traditional=False,
+                base=base,
+                scale=1.0,
+                offset=offset,
+            )
+            self.assertTrue(mx.allclose(got[sequence : sequence + 1], want, atol=1e-4))
+
     def test_quantized_sdpa(self):
         cache = KVCache()
 
@@ -2066,6 +2095,45 @@ class TestModels(unittest.TestCase):
                 ((1, args.num_key_value_heads, 1, args.head_dim), 3),
             ],
         )
+
+    def test_plamo3_fused_decode(self):
+        from mlx_lm.models import plamo3
+
+        if plamo3.layers.qk_norm_rope_kernel is None:
+            self.skipTest("The fused qk-norm and RoPE kernel needs Metal.")
+
+        # The kernel takes evaluation decode steps of 128-dim heads.
+        args = plamo3.ModelArgs(
+            model_type="plamo3",
+            hidden_size=128,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            vocab_size=100,
+            window_size=8,
+            sliding_window_pattern=2,
+        )
+        model = plamo3.Model(args)
+        model.eval()
+
+        def decode_logits():
+            cache = model.create_cache()
+            cache.allocate_sequence()
+            prompt = mx.array([[1, 2, 3, 4, 5]])
+            model(prompt, cache=cache.allocate_tokens(num_tokens=5))
+            return model(mx.array([[6]]), cache=cache.allocate_tokens(num_tokens=1))
+
+        kernel = plamo3.layers.qk_norm_rope_kernel
+        with mock.patch.object(
+            plamo3.layers, "qk_norm_rope_kernel", wraps=kernel
+        ) as fused_kernel:
+            fused = decode_logits()
+        self.assertTrue(fused_kernel.called)
+        with mock.patch.object(plamo3.layers, "qk_norm_rope_kernel", None):
+            unfused = decode_logits()
+        self.assertTrue(mx.allclose(fused, unfused, atol=1e-3, rtol=1e-3))
 
     def test_plamo3_yarn(self):
         from mlx_lm.models import plamo3

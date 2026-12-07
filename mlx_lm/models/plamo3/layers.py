@@ -128,7 +128,6 @@ class Attention(nn.Module):
             not self.training
             and B == L == 1
             and self.qk_dim == 128
-            and isinstance(offset, int)
             and qk_norm_rope_kernel is not None
             and mx.default_device() == mx.gpu
             and qkv.dtype == self.q_norm.weight.dtype == self.k_norm.weight.dtype
@@ -139,7 +138,8 @@ class Attention(nn.Module):
                     self.q_norm.scale,
                     self.k_norm.scale,
                     self._rope_freqs,
-                    mx.array(offset),
+                    # The legacy caches' offset is an int.
+                    mx.array(offset).reshape(1),
                     self._norm_eps,
                     self._rope_mscale,
                     self._rope_base,
