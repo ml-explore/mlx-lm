@@ -356,9 +356,9 @@ class DenseTokenStorage(TokenStorage):
             )
 
     def reserve(self, length: int) -> None:
-        # Applied the next time the slots grow; the largest holds until the
-        # storage empties.
-        self._reserved = max(self._reserved, length)
+        # Applied the next time the slots grow; holds until the next reserve or
+        # until the storage empties.
+        self._reserved = length
 
     def key_positions(
         self, *, starts: tuple[int, ...], num_tokens: int, positions: mx.array
@@ -412,7 +412,7 @@ class DenseTokenStorage(TokenStorage):
         if self._ring is not None:
             self._ring.reset()
         self._reserved = 0
-        self._longest = 0
+        self._longest_since_empty = 0
 
     def _read_rows(self, sequence: int, *, start: int, stop: int) -> dict[str, Encoded]:
         """Positions ``[start, stop)`` of ``sequence``, in order, as stored."""
@@ -492,8 +492,9 @@ class DenseTokenStorage(TokenStorage):
         if self._encoding_policy is None:
             return
 
-        self._longest = max(self._longest, length)
-        encoding = self._encoding_policy.choose(EncodingContext(longest=self._longest))
+        self._longest_since_empty = max(self._longest_since_empty, length)
+        context = EncodingContext(longest_since_empty=self._longest_since_empty)
+        encoding = self._encoding_policy.choose(context)
         if encoding == self._encoding:
             return
 
@@ -841,7 +842,7 @@ def _map_rows(
 def _resized(stored: mx.array, *, num_slots: int) -> mx.array:
     """``stored`` with ``num_slots`` slots per sequence, in a new buffer: the
     first slots it has, then zeros."""
-    num_stored = stored.shape[_TOKEN_AXIS]
+    _, _, num_stored, _ = stored.shape
     if num_slots > num_stored:
         return append_zeros(stored, num_slots - num_stored, axis=_TOKEN_AXIS)
 

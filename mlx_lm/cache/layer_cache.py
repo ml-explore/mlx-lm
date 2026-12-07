@@ -9,8 +9,6 @@ import mlx.core as mx
 __all__ = [
     "Mask",
     "ShapeDtype",
-    "check_array",
-    "append_zeros",
     "LayerCacheHandle",
     "Storage",
     "LayerCache",
@@ -26,26 +24,6 @@ class ShapeDtype:
 
     shape: tuple[int, ...]
     dtype: mx.Dtype = dataclasses.field(kw_only=True)
-
-
-def check_array(
-    array: mx.array, *, name: str, shape: tuple[int, ...], dtype: mx.Dtype
-) -> None:
-    if (array.shape, array.dtype) != (shape, dtype):
-        raise ValueError(
-            f"Expected {name} of shape {shape} and {dtype}, "
-            f"not {tuple(array.shape)} and {array.dtype}."
-        )
-
-
-def append_zeros(array: mx.array, count: int, *, axis: int) -> mx.array:
-    """``array`` with ``count`` zeros after it along ``axis``, in a new buffer."""
-    shape = list(array.shape)
-    shape[axis] = count
-    zeros = mx.zeros(shape, array.dtype)
-    if array.shape[axis] == 0:
-        return zeros
-    return mx.concatenate([array, zeros], axis=axis)
 
 
 class LayerCacheHandle(abc.ABC):
@@ -91,7 +69,7 @@ class Storage(abc.ABC):
 
     def reserve(self, length: int) -> None:
         """Make room for sequences of ``length`` tokens, if the storage grows with
-        them, so that the writes up to there don't."""
+        them, so that the writes up to there don't. A later call replaces it."""
         del length
 
     @property
@@ -136,3 +114,23 @@ class LayerCache(abc.ABC):
     @property
     def nbytes(self) -> int:
         return self.storage.nbytes
+
+
+def check_array(
+    array: mx.array, *, name: str, shape: tuple[int, ...], dtype: mx.Dtype
+) -> None:
+    if (array.shape, array.dtype) != (shape, dtype):
+        raise ValueError(
+            f"Expected {name} of shape {shape} and {dtype}, "
+            f"not {tuple(array.shape)} and {array.dtype}."
+        )
+
+
+def append_zeros(array: mx.array, count: int, *, axis: int) -> mx.array:
+    """``array`` with ``count`` zeros after it along ``axis``, in a new buffer."""
+    shape = list(array.shape)
+    shape[axis] = count
+    zeros = mx.zeros(shape, array.dtype)
+    if array.shape[axis] == 0:
+        return zeros
+    return mx.concatenate([array, zeros], axis=axis)

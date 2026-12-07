@@ -36,7 +36,7 @@ def _make_qk_norm_rope_kernel():
                 x2 = T(x2 * T(mscale));
                 float freq = YARN ? 1.0f / freqs[d]
                                   : metal::exp2(-float(d) / 64 * base);
-                float angle = float(offset) * freq;
+                float angle = float(offset[0]) * freq;
                 float co = metal::fast::cos(angle);
                 float si = metal::fast::sin(angle);
                 T y1 = T(float(x1) * co - float(x2) * si);

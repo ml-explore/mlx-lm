@@ -326,10 +326,4 @@ class DecoderLayer(nn.Module):
             dtype=dtype,
             token_storage=token_storage,
         )
-        # Keys without a window get one only from a max_kv_size cap.
-        if index_keys.storage.window is not None:
-            raise ValueError(
-                "MiniMax-M3's sparse attention reads key columns as positions; "
-                "it can't keep a max_kv_size cap."
-            )
         return keys_and_values, index_keys

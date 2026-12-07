@@ -844,7 +844,8 @@ class TestCache(unittest.TestCase):
         }
         for name, (model, saved_layers, loaded_layers, atol) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
-                file_name = os.path.join(directory, "sequence.safetensors")
+                # Saving adds the suffix, and loading finds the file without it.
+                file_name = os.path.join(directory, "sequence")
                 saved = ModelCache(saved_layers())
                 saved.allocate_sequence()
                 prompt = mx.array(tokens(1, 9))
@@ -1139,9 +1140,9 @@ class TestCache(unittest.TestCase):
                 q4.check_rows(rows)
 
             def choose(self, context: EncodingContext) -> Encoding:
-                if context.longest >= 8:
+                if context.longest_since_empty >= 8:
                     return q4
-                if context.longest >= 4:
+                if context.longest_since_empty >= 4:
                     return q8
                 return IdentityEncoding()
 
@@ -1365,9 +1366,15 @@ class TestCache(unittest.TestCase):
                 DenseTokenStorage(rows=rows, window=None, **arguments)
         with self.assertRaises(ValueError):
             LengthEncodingPolicy(QuantizedEncoding(), from_length=-1)
-        for group_size in (0, -64):
-            with self.subTest(group_size=group_size), self.assertRaises(ValueError):
-                QuantizedEncoding(group_size=group_size)
+        # Refused when made, not at the first write that quantizes.
+        for arguments in (
+            {"bits": 1},
+            {"bits": 7},
+            {"group_size": 0},
+            {"group_size": 16},
+        ):
+            with self.subTest(**arguments), self.assertRaises(ValueError):
+                QuantizedEncoding(**arguments)
 
         # A cap leaves smaller windows alone.
         token_storage = functools.partial(DenseTokenStorage, max_kv_size=8)
@@ -1431,6 +1438,21 @@ class TestCache(unittest.TestCase):
         self.assertEqual(layer.state[0].shape, (1, 1, 1024, 4))
         # A window holds its ring at decode, whatever the reservation.
         self.assertEqual(ring.state[0].shape, (1, 1, 8, 4))
+
+    def test_a_lower_reservation_lets_the_slots_shrink(self):
+        layer = KVCache(
+            num_heads=1, key_dim=4, dtype=mx.float32, token_storage=DenseTokenStorage
+        )
+        cache = ModelCache([layer])
+        cache.allocate_sequence()
+        cache.reserve(1000)
+        write_zeros(cache, 1)
+        self.assertEqual(layer.state[0].shape, (1, 1, 1024, 4))
+
+        # The latest reservation holds, not the largest.
+        cache.reserve(2)
+        write_zeros(cache, 1)
+        self.assertEqual(layer.state[0].shape, (1, 1, 256, 4))
 
     def test_freeing_all_sequences_frees_slots(self):
         # Rows quantized past 6 tokens are as written again, too.

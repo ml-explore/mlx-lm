@@ -5,7 +5,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
+from mlx_lm.cache import Encoded, KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.rope import initialize_rope
@@ -102,10 +102,10 @@ class Attention(nn.Module):
         x: mx.array,
         *,
         mask: Mask | None = None,
-        cache: KVCacheHandle | None = None,
-        shared_kv: tuple[mx.array, mx.array] | None = None,
+        cache: KVCacheHandle,
+        shared_kv: tuple[Encoded, Encoded] | None = None,
         offset: mx.array | None = None,
-    ) -> mx.array:
+    ) -> tuple[mx.array, tuple[Encoded, Encoded], mx.array]:
         B, L, _ = x.shape
 
         queries = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim)
@@ -284,11 +284,11 @@ class DecoderLayer(nn.Module):
         x: mx.array,
         *,
         mask: Mask | None = None,
-        cache: KVCacheHandle | None = None,
+        cache: KVCacheHandle,
         per_layer_input: mx.array | None = None,
-        shared_kv: tuple[mx.array, mx.array] | None = None,
+        shared_kv: tuple[Encoded, Encoded] | None = None,
         offset: mx.array | None = None,
-    ) -> mx.array:
+    ) -> tuple[mx.array, tuple[Encoded, Encoded], mx.array]:
         residual = x
 
         h = self.input_layernorm(x)

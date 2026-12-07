@@ -10,6 +10,7 @@ from mlx_lm.cache.kv.cache import (
     RawKVCacheHandle,
 )
 from mlx_lm.cache.kv.encodings import (
+    Encoded,
     Encoding,
     EncodingContext,
     EncodingPolicy,
@@ -19,6 +20,8 @@ from mlx_lm.cache.kv.encodings import (
 )
 from mlx_lm.cache.kv.storage import (
     DenseTokenStorage,
+    StoredTokens,
+    TokenStorage,
     TokenStorageFactory,
     TransientTokenStorage,
     make_token_storage,
@@ -44,12 +47,15 @@ __all__ = [
     "LayerCacheHandle",
     "Storage",
     "LayerCache",
+    "Encoded",
     "Encoding",
     "IdentityEncoding",
     "QuantizedEncoding",
     "EncodingContext",
     "EncodingPolicy",
     "LengthEncodingPolicy",
+    "StoredTokens",
+    "TokenStorage",
     "TokenStorageFactory",
     "DenseTokenStorage",
     "TransientTokenStorage",

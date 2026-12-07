@@ -3,7 +3,7 @@
 import math
 from functools import partial
 from itertools import accumulate
-from typing import Optional, Union
+from typing import Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -282,7 +282,7 @@ class KVReuseAttention(nn.Module):
         keys: mx.array,
         values: mx.array,
         offset: Union[int, mx.array],
-        mask: Optional[mx.array] = None,
+        mask: Mask | None = None,
         *,
         cache: KVCacheHandle,
     ) -> mx.array:
@@ -317,7 +317,7 @@ class KVReuseTransformerBlock(nn.Module):
         keys: mx.array,
         values: mx.array,
         offset: Union[int, mx.array],
-        mask: Optional[mx.array] = None,
+        mask: Mask | None = None,
         *,
         cache: KVCacheHandle,
     ) -> mx.array:

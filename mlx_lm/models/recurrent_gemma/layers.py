@@ -10,6 +10,7 @@ from mlx_lm.cache import (
     KVCache,
     KVCacheHandle,
     LayerEntry,
+    Mask,
     ModelCacheHandle,
     ShapeDtype,
     StateCache,
@@ -185,7 +186,7 @@ class RecurrentBlock(nn.Module):
         x: mx.array,
         *,
         cache: StateCacheHandle,
-        mask: mx.array | None = None,
+        mask: Mask | None = None,
         offset: int | mx.array = 0,
     ) -> mx.array:
         # y branch.
@@ -244,7 +245,7 @@ class LocalAttentionBlock(nn.Module):
         x: mx.array,
         *,
         cache: KVCacheHandle,
-        mask: mx.array | None = None,
+        mask: Mask | None = None,
         offset: int | mx.array = 0,
     ) -> mx.array:
         B, L, D = x.shape
@@ -351,7 +352,7 @@ class ResidualBlock(nn.Module):
         x: mx.array,
         *,
         cache: KVCacheHandle | StateCacheHandle,
-        mask: mx.array | None = None,
+        mask: Mask | None = None,
         offset: int | mx.array = 0,
     ) -> mx.array:
         raw_x = x

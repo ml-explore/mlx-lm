@@ -72,7 +72,7 @@ class TransformerBlock(nn.Module):
     def attend(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
+        mask: Mask | None = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
         B, L, D = x.shape
