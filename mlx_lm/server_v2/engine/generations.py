@@ -32,6 +32,7 @@ class Generation:
 
     # Set when the prefill starts, and cleared when the decode batch takes it.
     prompt_cache: list[Any] | None = None
+    anchors: list[tuple[int, list[Any], int]] = dataclasses.field(default_factory=list)
     num_prefilled: int = 0
     num_cached: int = 0
 
@@ -138,7 +139,7 @@ class Decoding:
         # The requests by row id, and the rows of dropped requests.
         self._generations: dict[int, Generation] = {}
         self._uids: dict[Generation, int] = {}
-        self._dropped: list[int] = []
+        self._dropped: list[tuple[int, list[tuple[int, list[Any], int]]]] = []
 
     def __contains__(self, generation: Generation) -> bool:
         return generation in self._uids
@@ -181,21 +182,29 @@ class Decoding:
         """Take a request out of the rows; ``remove_dropped`` removes its row."""
         uid = self._uids.pop(generation)
         del self._generations[uid]
-        self._dropped.append(uid)
+        anchors, generation.anchors = generation.anchors, []
+        self._dropped.append((uid, anchors))
 
-    def remove_dropped(self) -> list[tuple[list[Any], list[int]]]:
-        """Remove the rows of the dropped requests; return their caches and tokens."""
+    def remove_dropped(
+        self,
+    ) -> list[tuple[list[Any], list[int], list[tuple[int, list[Any], int]]]]:
+        """Remove the rows of the dropped requests; return caches, tokens, anchors."""
         if not self._dropped:
             return []
 
-        # In one call: each removal gathers the whole batch.
-        caches = self._generator.remove(self._dropped, return_prompt_caches=True)
+        uids = [uid for uid, _ in self._dropped]
+        anchors_by_uid = dict(self._dropped)
         self._dropped = []
+        # In one call: each removal gathers the whole batch.
+        caches = self._generator.remove(uids, return_prompt_caches=True)
         for prompt_cache, _ in caches.values():
             # A lazy row holds the whole batch cache in memory.
             mx.eval([c.state for c in prompt_cache])
 
-        return list(caches.values())
+        return [
+            (prompt_cache, all_tokens, anchors_by_uid[uid])
+            for uid, (prompt_cache, all_tokens) in caches.items()
+        ]
 
     def decode(
         self,

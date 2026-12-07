@@ -17,7 +17,14 @@ import requests
 from huggingface_hub.errors import CacheNotFound
 
 from mlx_lm.generate import TextStateMachine
-from mlx_lm.models.cache import KVCache, QuantizedKVCache
+from mlx_lm.models.cache import (
+    ArraysCache,
+    CacheList,
+    KVCache,
+    QuantizedKVCache,
+    RotatingKVCache,
+    extract_state_snapshot,
+)
 from mlx_lm.server import (
     APIHandler,
     GenerationContext,
@@ -1003,6 +1010,264 @@ class TestLRUPromptCache(unittest.TestCase):
 
         cache.insert_cache(model, [8], [MockCache("e")], nbytes=4)
         self.assertEqual(cache.nbytes, 10)
+
+    def test_trimmable_branch_compact_kv_allocation(self):
+        cache = LRUPromptCache(max_size=10)
+        model = ("test", None, None)
+
+        full = [KVCache()]
+        kv_16k = mx.ones((1, 4, 4096, 32), dtype=mx.float16)
+        full[0].update_and_fetch(kv_16k, kv_16k)
+        mx.eval(full[0].state)
+        cache.insert_cache(model, list(range(4096)), full)
+
+        branched, rest = cache.fetch_nearest_cache(
+            model, list(range(300)) + [9999] * 10
+        )
+        self.assertEqual(len(rest), 10)
+        self.assertEqual(branched[0].offset, 300)
+        # Compact step-aligned allocation (512 slots), not the 4096-slot parent buffer.
+        self.assertEqual(branched[0].keys.shape[2], 512)
+        kv_10 = mx.ones((1, 4, 10, 32), dtype=mx.float16)
+        branched[0].update_and_fetch(kv_10, kv_10)
+        self.assertEqual(branched[0].offset, 310)
+        self.assertEqual(branched[0].keys.shape[2], 512)
+
+    def test_hybrid_shared_kv_anchors_and_eviction(self):
+        store = LRUPromptCache(max_size=10)
+        model = ("hybrid", None, None)
+
+        def make_hybrid_at(n: int, tag: float):
+            arr = ArraysCache(size=2)
+            arr[0] = mx.full((1, 3, 16), tag, dtype=mx.float16)
+            arr[1] = mx.full((1, 4, 8, 8), tag, dtype=mx.float32)
+            kv = KVCache()
+            vals = mx.arange(n, dtype=mx.float32).reshape(1, 1, n, 1)
+            kv.update_and_fetch(vals, vals + 1000.0)
+            sub_kv = KVCache()
+            sub_kv.update_and_fetch(vals * 2.0, vals * 3.0)
+            sub_arr = ArraysCache(size=1)
+            sub_arr[0] = mx.full((1, 8), tag * 2.0, dtype=mx.float32)
+            clist = CacheList(sub_kv, sub_arr)
+            out = [arr, kv, clist]
+            mx.eval([c.state for c in out])
+            return out
+
+        tokens_a = list(range(1, 601))
+        sys_cache = make_hybrid_at(20, tag=1.0)
+        state_bytes = sys_cache[0].nbytes + sys_cache[2].caches[1].nbytes
+        store.insert_cache(model, tokens_a[:20], sys_cache, cache_type="system")
+
+        anchor_256 = extract_state_snapshot(make_hybrid_at(256, tag=2.56))
+        user_cache = make_hybrid_at(580, tag=5.8)
+        store.insert_cache(model, tokens_a[:580], user_cache, cache_type="user")
+        store.insert_anchor(model, tokens_a[:256], anchor_256)
+
+        asst_cache = make_hybrid_at(600, tag=6.0)
+        leaf_kv_bytes = asst_cache[1].nbytes + asst_cache[2].caches[0].nbytes
+        store.insert_cache(model, tokens_a, asst_cache, cache_type="assistant")
+
+        # Strict ancestors release unbounded KV buffers while preserving offsets.
+        self.assertIsNone(sys_cache[1].keys)
+        self.assertEqual(sys_cache[1].offset, 20)
+        self.assertIsNone(user_cache[1].keys)
+        self.assertEqual(user_cache[1].offset, 580)
+        self.assertIsNotNone(asst_cache[1].keys)
+        # Only 1 leaf KV copy + 3 top-level states + 1 anchor state.
+        self.assertEqual(len(store), 3)
+        self.assertEqual(store.nbytes, leaf_kv_bytes + 4 * state_bytes)
+
+        # Divergent query sharing 400 tokens hits the 256-token block anchor.
+        divergent = tokens_a[:400] + [9000 + i for i in range(25)]
+        fetched, rest = store.fetch_nearest_cache(model, divergent)
+        self.assertEqual(rest, divergent[256:])
+        self.assertEqual(fetched[1].offset, 256)
+        self.assertTrue(mx.array_equal(fetched[0][1], anchor_256[0][1]).item())
+        expected_kv = mx.arange(256, dtype=mx.float32).reshape(1, 1, 256, 1)
+        k, v = fetched[1].keys_and_values()
+        self.assertTrue(mx.array_equal(k, expected_kv).item())
+        self.assertTrue(mx.array_equal(v, expected_kv + 1000.0).item())
+        sk, sv = fetched[2].caches[0].keys_and_values()
+        self.assertTrue(mx.array_equal(sk, expected_kv * 2.0).item())
+        self.assertTrue(
+            mx.array_equal(fetched[2].caches[1][0], anchor_256[2].caches[1][0]).item()
+        )
+
+        # Inserting a shorter prefix above an existing descendant immediately delegates KV.
+        mid_cache = make_hybrid_at(100, tag=1.5)
+        store.insert_cache(model, tokens_a[:100], mid_cache, cache_type="user")
+        self.assertIsNone(mid_cache[1].keys)
+        self.assertEqual(store.nbytes, leaf_kv_bytes + 5 * state_bytes)
+
+        # Fork a second branch past anchor 256; evicting branch A keeps anchor 256 alive.
+        tokens_b = tokens_a[:300] + [8000 + i for i in range(50)]
+        branch_b = make_hybrid_at(350, tag=3.5)
+        b_kv_bytes = branch_b[1].nbytes + branch_b[2].caches[0].nbytes
+        store.insert_cache(model, tokens_b, branch_b, cache_type="assistant")
+        self.assertEqual(store.nbytes, leaf_kv_bytes + b_kv_bytes + 6 * state_bytes)
+
+        # Evict oldest assistant (asst_cache at 600): user_cache (580) rehydrates KV!
+        user_kv_bytes = (
+            ((580 + KVCache.step - 1) // KVCache.step) * KVCache.step * 4 * 2 * 2
+        )
+        store._evict_one()
+        self.assertIsNotNone(user_cache[1].keys)
+        self.assertEqual(user_cache[1].offset, 580)
+        self.assertEqual(store.nbytes, user_kv_bytes + b_kv_bytes + 5 * state_bytes)
+
+        # Draining the entire store leaves zero bytes and zero orphan anchors.
+        store.trim_to(n_sequences=0)
+        self.assertEqual(len(store), 0)
+        self.assertEqual(store.nbytes, 0)
+        for stats in store.stats_by_type().values():
+            self.assertEqual(stats["n_sequences"], 0)
+            self.assertEqual(stats["n_bytes"], 0)
+
+        # Sliding-window hybrid (RotatingKVCache + KVCache) across wrap boundary:
+        # entries shorter than max_size still delegate KV and reconstruct cleanly on trim.
+        def make_sliding_hybrid(n):
+            rot = RotatingKVCache(max_size=64, keep=4)
+            kv = KVCache()
+            vals = mx.arange(n, dtype=mx.float32).reshape(1, 1, n, 1)
+            rot.update_and_fetch(vals, vals + 10.0)
+            kv.update_and_fetch(vals, vals + 20.0)
+            mx.eval(rot.state, kv.state)
+            return [rot, kv]
+
+        rot_model = ("sliding_hybrid", None, None)
+        seq_rot = list(range(1, 97))
+        c_sys_r = make_sliding_hybrid(8)
+        c_usr_r = make_sliding_hybrid(32)
+        c_ast_r = make_sliding_hybrid(96)
+        store.insert_cache(rot_model, seq_rot[:8], c_sys_r, cache_type="system")
+        store.insert_cache(rot_model, seq_rot[:32], c_usr_r, cache_type="user")
+        store.insert_cache(rot_model, seq_rot, c_ast_r, cache_type="assistant")
+        self.assertIsNone(c_sys_r[1].keys)
+        self.assertIsNone(c_usr_r[1].keys)
+
+        # Branching at token 20 trims dehydrated c_usr_r (32 < max_size=64) and slices KV from c_ast_r!
+        fetched_r, rest_r = store.fetch_nearest_cache(
+            rot_model, seq_rot[:20] + [777, 888]
+        )
+        self.assertEqual(rest_r, [777, 888])
+        self.assertEqual(fetched_r[0].offset, 20)
+        self.assertEqual(fetched_r[1].offset, 20)
+        self.assertIsNotNone(fetched_r[1].keys)
+        kr, _ = fetched_r[1].keys_and_values()
+        self.assertTrue(
+            mx.array_equal(
+                kr, mx.arange(20, dtype=mx.float32).reshape(1, 1, 20, 1)
+            ).item()
+        )
+        store.trim_to(n_sequences=0)
+        self.assertEqual(store.nbytes, 0)
+
+    def test_hybrid_randomized_invariants(self):
+        import random
+
+        from mlx_lm.models.cache import (
+            _TRIE_ANCHOR,
+            _TRIE_META_KEYS,
+            _TRIE_VALUE,
+            _has_strict_value_descendant,
+        )
+
+        rng = random.Random(42)
+        store = LRUPromptCache(max_size=7, max_bytes=35_000)
+        model = ("fuzz_hybrid", None, None)
+
+        def build_cache(seq):
+            n = len(seq)
+            arr = ArraysCache(size=1)
+            # Encode exact sequence signature into recurrent state for verification.
+            sig = float(sum((i + 1) * tok for i, tok in enumerate(seq)) % 10007)
+            arr[0] = mx.full((1, 16), sig, dtype=mx.float32)
+            kv = KVCache()
+            if n > 0:
+                vals = mx.array(seq, dtype=mx.float32).reshape(1, 1, n, 1)
+                kv.update_and_fetch(vals, vals + 500.0)
+            mx.eval(arr.state, kv.state)
+            return [arr, kv], sig
+
+        def verify_trie_invariants():
+            root = store._trie._trie.get(model, {})
+            physical_bytes = 0
+            by_type = {k: 0 for k in store.stats_by_type()}
+            stack = [(root, [])]
+            while stack:
+                node, prefix = stack.pop()
+                has_desc = _has_strict_value_descendant(node)
+                if _TRIE_VALUE in node:
+                    entry = node[_TRIE_VALUE]
+                    self.assertNotIn(_TRIE_ANCHOR, node)
+                    if prefix:
+                        self.assertEqual(entry.has_kv, not has_desc)
+                    entry_phys = sum(c.nbytes for c in entry.prompt_cache)
+                    self.assertEqual(entry.nbytes, entry_phys)
+                    physical_bytes += entry_phys
+                    by_type[entry.cache_type] += entry_phys
+                if _TRIE_ANCHOR in node:
+                    anc = node[_TRIE_ANCHOR]
+                    self.assertTrue(has_desc)
+                    anc_phys = sum(c.nbytes for c in anc.state_cache if c is not None)
+                    self.assertEqual(anc.nbytes, anc_phys)
+                    physical_bytes += anc_phys
+                for k, child in node.items():
+                    if k not in _TRIE_META_KEYS:
+                        stack.append((child, prefix + [k]))
+
+            self.assertEqual(store.nbytes, physical_bytes)
+            for ctype, st in store.stats_by_type().items():
+                self.assertEqual(st["n_bytes"], by_type[ctype])
+
+        trunks = [
+            [1] * 30 + [2] * 30 + [3] * 30,
+            [1] * 30 + [4] * 30 + [5] * 30,
+            [7] * 40 + [8] * 40,
+        ]
+        cache_types = ["system", "user", "assistant"]
+
+        for _ in range(150):
+            trunk = rng.choice(trunks)
+            length = rng.randint(4, len(trunk))
+            seq = trunk[:length] + [
+                rng.randint(10, 13) for _ in range(rng.randint(0, 6))
+            ]
+            c, _ = build_cache(seq)
+            store.insert_cache(model, seq, c, cache_type=rng.choice(cache_types))
+            if len(seq) > 16:
+                for anc_pos in range(16, len(seq), 16):
+                    anc_c, _ = build_cache(seq[:anc_pos])
+                    store.insert_anchor(
+                        model, seq[:anc_pos], extract_state_snapshot(anc_c)
+                    )
+            verify_trie_invariants()
+
+            # Query a random prefix + divergent tail and verify exact reconstruction.
+            q_shared = rng.randint(2, len(seq))
+            query = seq[:q_shared] + [99, 100, 101]
+            fetched, rest = store.fetch_nearest_cache(model, query)
+            if fetched is not None:
+                cached_len = len(query) - len(rest)
+                cached_seq = query[:cached_len]
+                _, expected_sig = build_cache(cached_seq)
+                self.assertEqual(fetched[0][0][0, 0].item(), expected_sig)
+                self.assertEqual(fetched[1].offset, cached_len)
+                if cached_len > 0:
+                    k, v = fetched[1].keys_and_values()
+                    exp = mx.array(cached_seq, dtype=mx.float32).reshape(
+                        1, 1, cached_len, 1
+                    )
+                    self.assertTrue(mx.array_equal(k, exp).item())
+                    self.assertTrue(mx.array_equal(v, exp + 500.0).item())
+
+            if rng.random() < 0.15:
+                store.trim_to(n_bytes=rng.randint(0, 20_000))
+                verify_trie_invariants()
+
+        store.trim_to(n_sequences=0)
+        verify_trie_invariants()
+        self.assertEqual(store.nbytes, 0)
 
 
 class TestMakeSampler(unittest.TestCase):
