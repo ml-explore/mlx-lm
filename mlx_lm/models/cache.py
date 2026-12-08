@@ -1496,6 +1496,210 @@ class TokenBuffer:
         return self._buffer[: self._size]
 
 
+_TRIE_VALUE = "__value__"
+_TRIE_ANCHOR = "__anchor__"
+_TRIE_META_KEYS = (_TRIE_VALUE, _TRIE_ANCHOR)
+
+
+def _is_unbounded_kv(c: Any) -> bool:
+    return type(c) in (KVCache, QuantizedKVCache, ConcatenateKVCache)
+
+
+def _cache_leaves(prompt_cache: List[Any]) -> List[Any]:
+    leaves = []
+    for c in prompt_cache:
+        if isinstance(c, CacheList):
+            leaves.extend(_cache_leaves(list(c.caches)))
+        else:
+            leaves.append(c)
+    return leaves
+
+
+def _all_unbounded_kv(prompt_cache: List[Any]) -> bool:
+    leaves = _cache_leaves(prompt_cache)
+    return bool(leaves) and all(_is_unbounded_kv(c) for c in leaves)
+
+
+def _has_shared_kv_and_state(prompt_cache: List[Any]) -> bool:
+    leaves = _cache_leaves(prompt_cache)
+    return any(_is_unbounded_kv(c) for c in leaves) and not all(
+        _is_unbounded_kv(c) for c in leaves
+    )
+
+
+def split_prompt_cache_nbytes(prompt_cache: List[Any]) -> tuple[int, int]:
+    """Return ``(unbounded_kv_nbytes, other_state_nbytes)`` for ``prompt_cache``."""
+    kv_bytes = 0
+    state_bytes = 0
+    for c in _cache_leaves(prompt_cache):
+        if _is_unbounded_kv(c):
+            kv_bytes += c.nbytes
+        else:
+            state_bytes += c.nbytes
+    return kv_bytes, state_bytes
+
+
+def extract_state_snapshot(prompt_cache: List[Any]) -> List[Any]:
+    """Copy non-unbounded state caches while leaving unbounded KV slots as ``None``."""
+    out = []
+    for c in prompt_cache:
+        if isinstance(c, CacheList):
+            out.append(CacheList(*extract_state_snapshot(list(c.caches))))
+        elif _is_unbounded_kv(c):
+            out.append(None)
+        else:
+            out.append(copy.deepcopy(c))
+    return out
+
+
+def _slice_unbounded_kv_leaf(c: Any, target_offset: int) -> Any:
+    target = max(0, min(target_offset, c.offset))
+    if type(c) is KVCache:
+        out = KVCache()
+        if target > 0 and c.keys is not None:
+            n_steps = (c.step + target - 1) // c.step
+            alloc = min(n_steps * c.step, c.keys.shape[2])
+            if alloc > target:
+                out.keys = mx.zeros(
+                    (*c.keys.shape[:2], alloc, c.keys.shape[3]), dtype=c.keys.dtype
+                )
+                out.values = mx.zeros(
+                    (*c.values.shape[:2], alloc, c.values.shape[3]),
+                    dtype=c.values.dtype,
+                )
+                out.keys[..., :target, :] = c.keys[..., :target, :]
+                out.values[..., :target, :] = c.values[..., :target, :]
+            else:
+                out.keys = mx.contiguous(c.keys[..., :target, :])
+                out.values = mx.contiguous(c.values[..., :target, :])
+            out.offset = target
+        return out
+
+    if type(c) is QuantizedKVCache:
+        out = QuantizedKVCache(group_size=c.group_size, bits=c.bits)
+        if target > 0 and c.keys is not None:
+            n_steps = (c.step + target - 1) // c.step
+            alloc = min(n_steps * c.step, c.keys[0].shape[-2])
+
+            def _slice_quant(tup):
+                if alloc > target:
+                    res = []
+                    for arr in tup:
+                        buf = mx.zeros(
+                            (*arr.shape[:-2], alloc, arr.shape[-1]), dtype=arr.dtype
+                        )
+                        buf[..., :target, :] = arr[..., :target, :]
+                        res.append(buf)
+                    return tuple(res)
+                return tuple(mx.contiguous(arr[..., :target, :]) for arr in tup)
+
+            out.keys = _slice_quant(c.keys)
+            out.values = _slice_quant(c.values)
+            out.offset = target
+        return out
+
+    if type(c) is ConcatenateKVCache:
+        out = ConcatenateKVCache()
+        if target > 0 and c.keys is not None:
+            out.keys = mx.contiguous(c.keys[..., :target, :])
+            out.values = mx.contiguous(c.values[..., :target, :])
+            out.offset = target
+        return out
+
+    raise TypeError(f"Expected unbounded KV cache, got {type(c).__name__}.")
+
+
+def _slice_unbounded_tree(
+    prompt_cache: List[Any], source_len: int, target_len: int
+) -> List[Any]:
+    trim_amount = max(0, source_len - target_len)
+    out = []
+    for c in prompt_cache:
+        if isinstance(c, CacheList):
+            out.append(
+                CacheList(
+                    *_slice_unbounded_tree(list(c.caches), source_len, target_len)
+                )
+            )
+        else:
+            out.append(_slice_unbounded_kv_leaf(c, c.offset - trim_amount))
+    return out
+
+
+def _reconstruct_hybrid_tree(
+    state_cache: List[Any],
+    target_len: int,
+    kv_cache: List[Any],
+    kv_len: int,
+    *,
+    state_trim: int = 0,
+) -> List[Any]:
+    trim_amount = max(0, kv_len - target_len)
+    out = []
+    for s_c, k_c in zip(state_cache, kv_cache):
+        if isinstance(k_c, CacheList):
+            s_sub = (
+                list(s_c.caches)
+                if isinstance(s_c, CacheList)
+                else [None] * len(k_c.caches)
+            )
+            out.append(
+                CacheList(
+                    *_reconstruct_hybrid_tree(
+                        s_sub,
+                        target_len,
+                        list(k_c.caches),
+                        kv_len,
+                        state_trim=state_trim,
+                    )
+                )
+            )
+        elif _is_unbounded_kv(k_c):
+            out.append(_slice_unbounded_kv_leaf(k_c, k_c.offset - trim_amount))
+        else:
+            s_copy = copy.deepcopy(s_c)
+            if state_trim > 0 and s_copy is not None:
+                s_copy.trim(state_trim)
+            out.append(s_copy)
+    return out
+
+
+def _dehydrate_unbounded_kv_in_place(prompt_cache: List[Any]) -> None:
+    """Release unbounded KV buffers while preserving layer ``offset`` metadata."""
+    for c in _cache_leaves(prompt_cache):
+        if _is_unbounded_kv(c):
+            c.keys = None
+            c.values = None
+
+
+def _rehydrate_unbounded_kv_in_place(
+    target_cache: List[Any],
+    target_len: int,
+    source_cache: List[Any],
+    source_len: int,
+) -> None:
+    """Materialize sliced unbounded KV buffers back onto a dehydrated ancestor."""
+    trim_amount = max(0, source_len - target_len)
+    for t_c, s_c in zip(_cache_leaves(target_cache), _cache_leaves(source_cache)):
+        if _is_unbounded_kv(t_c):
+            sliced = _slice_unbounded_kv_leaf(s_c, s_c.offset - trim_amount)
+            t_c.keys = sliced.keys
+            t_c.values = sliced.values
+            t_c.offset = sliced.offset
+
+
+def _has_strict_value_descendant(node: Dict[Any, Any]) -> bool:
+    stack = [v for k, v in node.items() if k not in _TRIE_META_KEYS]
+    while stack:
+        curr = stack.pop()
+        if _TRIE_VALUE in curr:
+            return True
+        for k, v in curr.items():
+            if k not in _TRIE_META_KEYS:
+                stack.append(v)
+    return False
+
+
 @dataclass
 class PromptTrieResult:
     model: Any
@@ -1518,38 +1722,100 @@ class PromptTrie:
             if tok not in current:
                 current[tok] = {}
             current = current[tok]
-        prev = current.get("__value__", None)
-        current["__value__"] = value
+        prev = current.get(_TRIE_VALUE, None)
+        current[_TRIE_VALUE] = value
         return prev
+
+    def get_node(self, model: Any, tokens: List[int]) -> Optional[Dict[Any, Any]]:
+        if model not in self._trie:
+            return None
+        current = self._trie[model]
+        for tok in tokens:
+            if tok not in current:
+                return None
+            current = current[tok]
+        return current
+
+    def path_nodes(self, model: Any, tokens: List[int]) -> List[Dict[Any, Any]]:
+        path = [self._trie[model]]
+        for tok in tokens:
+            path.append(path[-1][tok])
+        return path
 
     def get(self, model: Any, tokens: List[int]):
         current = self._trie[model]
         for tok in tokens:
             current = current[tok]
-        return current["__value__"]
+        return current[_TRIE_VALUE]
 
     def pop(self, model: Any, tokens: List[int]):
+        value, _ = self.pop_with_anchors(model, tokens)
+        return value
+
+    def pop_with_anchors(self, model: Any, tokens: List[int]):
         path = [self._trie[model]]
         for tok in tokens:
             path.append(path[-1][tok])
-        value = path[-1].pop("__value__")
+        value = path[-1].pop(_TRIE_VALUE)
+        removed_anchors = []
+        if _TRIE_ANCHOR in path[-1] and not _has_strict_value_descendant(path[-1]):
+            removed_anchors.append(path[-1].pop(_TRIE_ANCHOR))
         for i in range(len(tokens), 0, -1):
             node = path[i]
             parent = path[i - 1]
             tok = tokens[i - 1]
-            if len(node) > 0:
+            if _TRIE_VALUE in node or any(k not in _TRIE_META_KEYS for k in node):
                 break
+            if _TRIE_ANCHOR in node:
+                removed_anchors.append(node.pop(_TRIE_ANCHOR))
             del parent[tok]
-        return value
+        return value, removed_anchors
 
     def pop_prefixes(self, model: Any, tokens: List[int]):
         values = []
         current = self._trie[model]
         for i, tok in enumerate(tokens):
-            if "__value__" in current:
-                values.append((i, current.pop("__value__")))
+            if _TRIE_VALUE in current:
+                values.append((i, current.pop(_TRIE_VALUE)))
             current = current[tok]
         return values
+
+    def search_anchor(
+        self, model: Any, tokens: List[int], max_prefix: int
+    ) -> tuple[int, Any]:
+        if model not in self._trie or max_prefix <= 0:
+            return 0, None
+        current = self._trie[model]
+        best_len = 0
+        best_anchor = None
+        limit = min(len(tokens), max_prefix)
+        for i in range(limit):
+            tok = tokens[i]
+            if tok not in current:
+                break
+            current = current[tok]
+            if _TRIE_ANCHOR in current:
+                best_len = i + 1
+                best_anchor = current[_TRIE_ANCHOR]
+        return best_len, best_anchor
+
+    def find_kv_descendant(
+        self, model: Any, prefix_tokens: List[int]
+    ) -> Optional[tuple[int, Any]]:
+        node = self.get_node(model, prefix_tokens)
+        if node is None:
+            return None
+        stack = [(node, len(prefix_tokens))]
+        while stack:
+            curr, depth = stack.pop()
+            if _TRIE_VALUE in curr:
+                entry = curr[_TRIE_VALUE]
+                if entry.has_kv:
+                    return depth, entry
+            for k, v in curr.items():
+                if k not in _TRIE_META_KEYS:
+                    stack.append((v, depth + 1))
+        return None
 
     def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
         if model not in self._trie:
@@ -1557,7 +1823,7 @@ class PromptTrie:
 
         current = self._trie[model]
 
-        if not tokens and "__value__" in current:
+        if not tokens and _TRIE_VALUE in current:
             return PromptTrieResult(model, [], None, None, 0)
 
         # Walk the tokens as far as we can
@@ -1565,7 +1831,7 @@ class PromptTrie:
         index = 0
         while index < len(tokens) and tokens[index] in current:
             current = current[tokens[index]]
-            if "__value__" in current:
+            if _TRIE_VALUE in current:
                 last_index = index
             index += 1
 
@@ -1585,14 +1851,16 @@ class PromptTrie:
             best = None
             stack = [(current, [])]
             while stack:
-                current, extra = stack.pop()
-                if "__value__" in current:
+                curr, extra = stack.pop()
+                if _TRIE_VALUE in curr:
                     if best is None or len(extra) < len(best):
                         best = extra
                 elif best is None or len(extra) < len(best):
-                    for tok in current:
-                        stack.append((current[tok], extra + [tok]))
-            longer = tokens[:index] + best
+                    for tok in curr:
+                        if tok not in _TRIE_META_KEYS:
+                            stack.append((curr[tok], extra + [tok]))
+            if best is not None:
+                longer = tokens[:index] + best
         return PromptTrieResult(model, None, shorter, longer, common_prefix)
 
 
@@ -1602,6 +1870,14 @@ class LRUPromptCache:
         prompt_cache: List[Any]
         nbytes: int
         cache_type: str
+        can_share_kv: bool = False
+        has_kv: bool = True
+        orig_kv_nbytes: int = 0
+
+    @dataclass
+    class AnchorEntry:
+        state_cache: List[Any]
+        nbytes: int
 
     class CacheOrder:
         def __init__(self, ordering: Optional[List[str]] = None):
@@ -1649,27 +1925,156 @@ class LRUPromptCache:
     def nbytes(self):
         return self._n_bytes
 
+    def _materialize_entry(
+        self,
+        model: Any,
+        entry_tokens: List[int],
+        cache_entry: "LRUPromptCache.CacheEntry",
+        *,
+        target_len: Optional[int] = None,
+    ) -> List[Any]:
+        entry_len = len(entry_tokens)
+        target = entry_len if target_len is None else target_len
+        state_trim = max(0, entry_len - target)
+        if cache_entry.can_share_kv:
+            if cache_entry.has_kv:
+                kv_source, kv_len = cache_entry.prompt_cache, entry_len
+            else:
+                desc = self._trie.find_kv_descendant(model, entry_tokens)
+                if desc is None:
+                    raise RuntimeError(
+                        "Dehydrated hybrid cache entry has no KV descendant."
+                    )
+                kv_len, kv_entry = desc
+                kv_source = kv_entry.prompt_cache
+            return _reconstruct_hybrid_tree(
+                cache_entry.prompt_cache,
+                target,
+                kv_source,
+                kv_len,
+                state_trim=state_trim,
+            )
+        if _all_unbounded_kv(cache_entry.prompt_cache):
+            return _slice_unbounded_tree(cache_entry.prompt_cache, entry_len, target)
+        cache = copy.deepcopy(cache_entry.prompt_cache)
+        if state_trim > 0:
+            trim_prompt_cache(cache, state_trim)
+        return cache
+
     def fetch_nearest_cache(self, model: Any, tokens: List[int]):
         result = self._trie.search(model, tokens)
         if result.exact is not None:
             cache_entry = self._trie.get(result.model, result.exact)
-            return copy.deepcopy(cache_entry.prompt_cache), []
+            return self._materialize_entry(result.model, result.exact, cache_entry), []
 
         short_length = len(result.shorter) if result.shorter is not None else 0
+        max_prefix = min(len(tokens) - 1, result.common_prefix) if tokens else 0
+
         if result.longer is not None and result.common_prefix > short_length:
             cache_entry = self._trie.get(result.model, result.longer)
             if can_trim_prompt_cache(cache_entry.prompt_cache):
-                cache = copy.deepcopy(cache_entry.prompt_cache)
-                prefix = min(len(tokens) - 1, result.common_prefix)
-                num_to_trim = len(result.longer) - prefix
-                trim_prompt_cache(cache, num_to_trim)
+                prefix = max_prefix
+                cache = self._materialize_entry(
+                    result.model, result.longer, cache_entry, target_len=prefix
+                )
                 return cache, tokens[prefix:]
+
+            anchor_len, anchor = self._trie.search_anchor(
+                result.model, tokens, max_prefix
+            )
+            if anchor is not None and anchor_len > short_length:
+                desc = self._trie.find_kv_descendant(result.model, tokens[:anchor_len])
+                if desc is not None:
+                    kv_len, kv_entry = desc
+                    cache = _reconstruct_hybrid_tree(
+                        anchor.state_cache,
+                        anchor_len,
+                        kv_entry.prompt_cache,
+                        kv_len,
+                    )
+                    return cache, tokens[anchor_len:]
 
         if short_length > 0:
             cache_entry = self._trie.get(result.model, result.shorter)
-            return copy.deepcopy(cache_entry.prompt_cache), tokens[short_length:]
+            return (
+                self._materialize_entry(result.model, result.shorter, cache_entry),
+                tokens[short_length:],
+            )
 
         return None, tokens
+
+    def _dehydrate_entry(self, entry: "LRUPromptCache.CacheEntry") -> None:
+        if entry.can_share_kv and entry.has_kv:
+            _dehydrate_unbounded_kv_in_place(entry.prompt_cache)
+            entry.has_kv = False
+            entry.nbytes -= entry.orig_kv_nbytes
+            self._n_bytes -= entry.orig_kv_nbytes
+            self._n_bytes_by_type[entry.cache_type] -= entry.orig_kv_nbytes
+
+    def _evict_one(self) -> None:
+        ev_model, ev_tokens = self._lru.pop()
+        path = self._trie.path_nodes(ev_model, ev_tokens)
+        evicted = path[-1][_TRIE_VALUE]
+
+        # Rehydrate the deepest surviving ancestor if it loses its last KV descendant.
+        rehydrate_idx = None
+        if evicted.can_share_kv and evicted.has_kv:
+            for i in range(len(ev_tokens) - 1, -1, -1):
+                if _TRIE_VALUE in path[i]:
+                    rehydrate_idx = i
+                    break
+
+        entry, removed_anchors = self._trie.pop_with_anchors(ev_model, ev_tokens)
+        self._n_bytes -= entry.nbytes
+        self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+        for anc in removed_anchors:
+            self._n_bytes -= anc.nbytes
+
+        if rehydrate_idx is not None:
+            anc_node = path[rehydrate_idx]
+            anc_entry = anc_node[_TRIE_VALUE]
+            if (
+                anc_entry.can_share_kv
+                and not anc_entry.has_kv
+                and not _has_strict_value_descendant(anc_node)
+            ):
+                _rehydrate_unbounded_kv_in_place(
+                    anc_entry.prompt_cache,
+                    rehydrate_idx,
+                    evicted.prompt_cache,
+                    len(ev_tokens),
+                )
+                anc_entry.has_kv = True
+                anc_entry.nbytes += anc_entry.orig_kv_nbytes
+                self._n_bytes += anc_entry.orig_kv_nbytes
+                self._n_bytes_by_type[anc_entry.cache_type] += anc_entry.orig_kv_nbytes
+
+    def insert_anchor(
+        self,
+        model: Any,
+        tokens: List[int],
+        state_cache: List[Any],
+        *,
+        nbytes: Optional[int] = None,
+    ) -> None:
+        if not tokens:
+            return
+        node = self._trie.get_node(model, tokens)
+        if (
+            node is None
+            or _TRIE_VALUE in node
+            or not _has_strict_value_descendant(node)
+        ):
+            return
+        if nbytes is None:
+            nbytes = sum(c.nbytes for c in _cache_leaves(state_cache) if c is not None)
+        prev = node.pop(_TRIE_ANCHOR, None)
+        if prev is not None:
+            self._n_bytes -= prev.nbytes
+        node[_TRIE_ANCHOR] = LRUPromptCache.AnchorEntry(state_cache, nbytes)
+        self._n_bytes += nbytes
+        while self._n_bytes > self.max_bytes and len(self._lru) > 0:
+            self._evict_one()
 
     def insert_cache(
         self,
@@ -1679,13 +2084,30 @@ class LRUPromptCache:
         *,
         cache_type: str = "assistant",
         nbytes: Optional[int] = None,
+        kv_nbytes: Optional[int] = None,
+        can_share_kv: Optional[bool] = None,
     ):
         # The caller can give the size, e.g. the same one on all ranks.
+        local_kv, _ = split_prompt_cache_nbytes(prompt_cache)
         if nbytes is None:
             nbytes = sum(c.nbytes for c in prompt_cache)
+        if can_share_kv is None:
+            can_share_kv = _has_shared_kv_and_state(prompt_cache)
+        if can_share_kv:
+            orig_kv_nbytes = (
+                min(nbytes, local_kv) if kv_nbytes is None else min(nbytes, kv_nbytes)
+            )
+        else:
+            orig_kv_nbytes = 0
 
-        # Make the cache entry
-        entry = LRUPromptCache.CacheEntry(prompt_cache, nbytes, cache_type)
+        entry = LRUPromptCache.CacheEntry(
+            prompt_cache=prompt_cache,
+            nbytes=nbytes,
+            cache_type=cache_type,
+            can_share_kv=can_share_kv,
+            has_kv=True,
+            orig_kv_nbytes=orig_kv_nbytes,
+        )
 
         # Insert into the trie and update the byte counter and lru position
         self._n_bytes += entry.nbytes
@@ -1697,25 +2119,34 @@ class LRUPromptCache:
             self._lru.remove(model, tokens)
         self._lru.push(model, tokens, cache_type)
 
+        path = self._trie.path_nodes(model, tokens)
+        target_node = path[-1]
+        # A full entry at this node supersedes an intermediate state anchor here.
+        if _TRIE_ANCHOR in target_node:
+            old_anchor = target_node.pop(_TRIE_ANCHOR)
+            self._n_bytes -= old_anchor.nbytes
+
         # If it is a trimmable cache remove all prefixes cause they just take
         # space
-        if can_trim_prompt_cache(prompt_cache):
-            for prefix_len, entry in self._trie.pop_prefixes(model, tokens):
-                self._n_bytes -= entry.nbytes
-                self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+        if can_trim_prompt_cache(prompt_cache) and not can_share_kv:
+            for prefix_len, anc_entry in self._trie.pop_prefixes(model, tokens):
+                self._n_bytes -= anc_entry.nbytes
+                self._n_bytes_by_type[anc_entry.cache_type] -= anc_entry.nbytes
                 self._lru.remove(model, tokens[:prefix_len])
+        elif can_share_kv:
+            # Strict ancestors delegate their unbounded KV buffers to this descendant.
+            for i in range(len(tokens)):
+                if _TRIE_VALUE in path[i]:
+                    self._dehydrate_entry(path[i][_TRIE_VALUE])
+            # If inserted above an existing deeper descendant, delegate KV to it too.
+            if _has_strict_value_descendant(target_node):
+                self._dehydrate_entry(entry)
 
         # Ensure we match the constraints
-        if len(self._lru) > self.max_size:
-            model, tokens = self._lru.pop()
-            entry = self._trie.pop(model, tokens)
-            self._n_bytes -= entry.nbytes
-            self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
-        while self._n_bytes > self.max_bytes:
-            model, tokens = self._lru.pop()
-            entry = self._trie.pop(model, tokens)
-            self._n_bytes -= entry.nbytes
-            self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+        while len(self._lru) > self.max_size and len(self._lru) > 0:
+            self._evict_one()
+        while self._n_bytes > self.max_bytes and len(self._lru) > 0:
+            self._evict_one()
 
     def trim_to(
         self, *, n_sequences: Optional[int] = None, n_bytes: Optional[int] = None
@@ -1723,16 +2154,10 @@ class LRUPromptCache:
         n_sequences = max(0, n_sequences) if n_sequences is not None else 1 << 63
         n_bytes = max(0, n_bytes) if n_bytes is not None else 1 << 63
 
-        while len(self._lru) > n_sequences:
-            model, tokens = self._lru.pop()
-            entry = self._trie.pop(model, tokens)
-            self._n_bytes -= entry.nbytes
-            self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
-        while self._n_bytes > n_bytes:
-            model, tokens = self._lru.pop()
-            entry = self._trie.pop(model, tokens)
-            self._n_bytes -= entry.nbytes
-            self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+        while len(self._lru) > n_sequences and len(self._lru) > 0:
+            self._evict_one()
+        while self._n_bytes > n_bytes and len(self._lru) > 0:
+            self._evict_one()
 
     def stats_by_type(self):
         result = {}

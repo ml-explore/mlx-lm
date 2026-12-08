@@ -385,6 +385,86 @@ class TestEngine(unittest.IsolatedAsyncioTestCase):
             offsets = [c.kwargs["prompt_cache"][0].offset for c in calls]
             self.assertEqual(offsets, [n for n, _ in stored])
 
+    async def test_hybrid_anchor_reuse_matches_cold_prefill(self):
+        class BatchStatefulCache(core.cache.BatchKVCache):
+            def extract(self, idx):
+                extracted = super().extract(idx)
+                stateful = StatefulLayerCache()
+                stateful.state = extracted.state
+                return stateful
+
+        class StatefulLayerCache(core.cache.KVCache):
+            def is_trimmable(self):
+                return False
+
+            @classmethod
+            def merge(cls, caches):
+                return BatchStatefulCache.merge(caches)
+
+        orig_make = core.cache.make_prompt_cache
+
+        def make_hybrid_cache(model, max_kv_size=None):
+            c = orig_make(model, max_kv_size=max_kv_size)
+            c[0] = StatefulLayerCache()
+            return c
+
+        self.enterContext(mock.patch.object(core, "_ANCHOR_STRIDE", 8))
+        shared = (self.prompt * 3)[:22]
+        prompt_a = shared + self.prompt[-5:]
+        prompt_b = shared + self.prompt[:5]
+        checkpoints = ((3, protocol.CheckpointKind.SYSTEM),)
+
+        cold_engine = await self.engine(prefill_step_size=4, prompt_cache_size=0)
+        expected_ids = await self.token_ids(
+            self.submit(cold_engine, tokens=prompt_b, max_tokens=6)
+        )
+
+        self.enterContext(
+            mock.patch.object(core.cache, "make_prompt_cache", make_hybrid_cache)
+        )
+        engine = await self.engine(prefill_step_size=4)
+        self.assertFalse(engine._worker._trimmable)
+        await self.token_ids(
+            self.submit(engine, tokens=prompt_a, checkpoints=checkpoints, max_tokens=4)
+        )
+
+        stream_b = self.submit(
+            engine, tokens=prompt_b, checkpoints=checkpoints, max_tokens=6
+        )
+        got_ids = []
+        end_b = None
+        async for update in stream_b:
+            for ev in update.events:
+                got_ids.extend(ev.token_ids)
+            if update.end is not None:
+                end_b = update.end
+        # Hits the block anchor at 16 (past SYSTEM=3, before divergence at 22).
+        self.assertEqual(end_b.usage.cached_tokens, 16)
+        self.assertEqual(got_ids, expected_ids)
+
+        # Draining the cache store frees all anchor bytes cleanly.
+        engine._worker._cache_store.trim_to(n_sequences=0)
+        self.assertEqual(engine._worker._cache_store.nbytes, 0)
+
+        # Also verify anchors staged AFTER the last USER checkpoint commit when decode finishes.
+        early_user_cps = (
+            (3, protocol.CheckpointKind.SYSTEM),
+            (5, protocol.CheckpointKind.USER),
+        )
+        await self.token_ids(
+            self.submit(
+                engine, tokens=prompt_a, checkpoints=early_user_cps, max_tokens=4
+            )
+        )
+        _, end_b2 = await self.collect(
+            self.submit(
+                engine, tokens=prompt_b, checkpoints=early_user_cps, max_tokens=6
+            )
+        )
+        self.assertEqual(end_b2.usage.cached_tokens, 16)
+        engine._worker._cache_store.trim_to(n_sequences=0)
+        self.assertEqual(engine._worker._cache_store.nbytes, 0)
+
     async def test_close_ends_the_requests(self):
         engine = await self.engine()
         running = self.submit(engine, max_tokens=1000)
