@@ -3,15 +3,18 @@
 import http
 import io
 import json
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from unittest import mock
 
 import mlx.core as mx
 import requests
+from huggingface_hub.errors import CacheNotFound
 
 from mlx_lm.generate import TextStateMachine
 from mlx_lm.models.cache import KVCache, QuantizedKVCache
@@ -181,6 +184,13 @@ class TestTextStateMachine(unittest.TestCase):
             reader.feed("a<tool_call>b</tool_call>c</think>d"),
             TextStateMachine.Delta(content="d", reasoning="ac", tool_calls=("b",)),
         )
+        # Without tool calls, the markers stay text.
+        sm = TextStateMachine.from_tokenizer(tokenizer, tool_calls=False)
+        call = "<tool_call>b</tool_call>"
+        self.assertEqual(
+            sm.reader(state="reasoning").feed(f"a{call}</think>c{call}"),
+            TextStateMachine.Delta(content="c" + call, reasoning="a" + call),
+        )
 
     def test_tool_call_without_end_marker(self):
         tokenizer = SimpleNamespace(
@@ -211,6 +221,24 @@ class TestTextStateMachine(unittest.TestCase):
             TextStateMachine({"normal": [("<x>", "other")]})
         with self.assertRaises(ValueError):
             TextStateMachine({}).reader(state="other")
+
+    def test_stop_word(self):
+        reader = TextStateMachine.from_stop_words(["end", "##"]).reader()
+        self.assertEqual(reader.feed("a #"), TextStateMachine.Delta(content="a "))
+        self.assertIsNone(reader.stop_word)
+        self.assertEqual(reader.feed("# end"), TextStateMachine.Delta())
+        self.assertEqual((reader.stopped, reader.stop_word), (True, "##"))
+
+    def test_newlines_after_a_block(self):
+        transitions = {**TOOL_CALLS, "reasoning": [("</think>", "normal")]}
+        sm = TextStateMachine({**transitions, "header": [("|", "normal")]})
+        text = "a</think>\n\nb\n<tool_call>c</tool_call>\nd"
+        self.assertEqual(
+            sm.reader(state="reasoning").feed(text),
+            TextStateMachine.Delta(content="b\nd", reasoning="a", tool_calls=("c",)),
+        )
+        # A header is not a block.
+        self.assertEqual(sm.reader(state="header").feed("h|\nb").content, "\nb")
 
 
 class TestApplyStopWords(unittest.TestCase):
@@ -360,6 +388,32 @@ class TestServer(unittest.TestCase):
             json.loads(requests.post(url, json=post_data).text)["choices"][0]["text"],
         )
 
+    def test_handle_completions_logprob_only_when_requested(self):
+        url = f"http://localhost:{self.port}/v1/completions"
+        post_data = {
+            "model": "default_model",
+            "prompt": "Once upon a time",
+            "max_tokens": 4,
+        }
+
+        # Without a seed the request is batched, with a seed it is not.
+        for extra in ({}, {"seed": 0}):
+            with mock.patch("mlx_lm.server.Response", wraps=Response) as response:
+                r = requests.post(url, json={**post_data, **extra})
+            self.assertEqual(r.status_code, 200)
+            logprobs = [c.args[2] for c in response.call_args_list]
+            self.assertTrue(logprobs)
+            self.assertTrue(all(lp is None for lp in logprobs))
+
+            with mock.patch("mlx_lm.server.Response", wraps=Response) as response:
+                r = requests.post(url, json={**post_data, **extra, "logprobs": True})
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            logprobs = [c.args[2] for c in response.call_args_list]
+            self.assertTrue(logprobs)
+            self.assertTrue(all(isinstance(lp, float) for lp in logprobs))
+            self.assertIn("logprobs", body["choices"][0])
+
     def test_handle_chat_completions(self):
         url = f"http://localhost:{self.port}/v1/chat/completions"
         chat_post_data = {
@@ -486,6 +540,32 @@ class TestServer(unittest.TestCase):
         self.assertIn("id", model)
         self.assertEqual(model["object"], "model")
         self.assertIn("created", model)
+
+    def test_handle_models_without_hf_cache(self):
+        # A machine with no Hugging Face cache used to get a 200 with an empty
+        # body: the status was sent before scan_cache_dir() raised.
+        url = f"http://localhost:{self.port}/v1/models"
+        missing = CacheNotFound("no cache", cache_dir="/nonexistent/hub")
+        with mock.patch("mlx_lm.server.scan_cache_dir", side_effect=missing):
+            response = requests.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"object": "list", "data": []})
+
+    def test_handle_models_without_hf_cache_lists_local_model(self):
+        # The model given as a local path is still listed when there is no cache.
+        url = f"http://localhost:{self.port}/v1/models"
+        missing = CacheNotFound("no cache", cache_dir="/nonexistent/hub")
+        cli_args = self.response_generator.model_provider.cli_args
+        with tempfile.TemporaryDirectory() as model_dir:
+            cli_args.model = model_dir
+            try:
+                with mock.patch("mlx_lm.server.scan_cache_dir", side_effect=missing):
+                    response = requests.get(url)
+            finally:
+                cli_args.model = None
+            self.assertEqual(response.status_code, 200)
+            ids = [m["id"] for m in response.json()["data"]]
+            self.assertEqual(ids, [str(Path(model_dir).resolve())])
 
     def test_health_endpoint(self):
         url = f"http://localhost:{self.port}/health"
@@ -920,6 +1000,9 @@ class TestLRUPromptCache(unittest.TestCase):
         c, t = cache.fetch_nearest_cache(model, [3, 4])
         self.assertEqual(c, None)
         self.assertEqual(t, [3, 4])
+
+        cache.insert_cache(model, [8], [MockCache("e")], nbytes=4)
+        self.assertEqual(cache.nbytes, 10)
 
 
 class TestMakeSampler(unittest.TestCase):
