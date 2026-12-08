@@ -51,6 +51,8 @@ def main():
     ap.add_argument("--rows", default="2,4,7,8")
     ap.add_argument("--reps", type=int, default=30)
     ap.add_argument("--variants", default="v7,v8,v10,v9")
+    ap.add_argument("--min-rows", type=int, default=2,
+                    help="fused.MIN_ROWS during the run (2 = always use the fused kernel, to measure the raw crossover)")
     args = ap.parse_args()
 
     from mlx_lm import load
@@ -68,7 +70,8 @@ def main():
                 fused.uninstall()
             else:
                 fused.install()
-                fused.HOT_VARIANT = variant
+                fused.set_variant(variant)            # "v11" or "v11@8" (simdgroups per threadgroup)
+                fused.MIN_ROWS = args.min_rows
         return setup
 
     modes = [("stock", use("stock"))] + [(v, use(v)) for v in args.variants.split(",")]

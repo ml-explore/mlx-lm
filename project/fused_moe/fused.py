@@ -905,6 +905,136 @@ _GATE_UP_V6, _GATE_UP_V7 = _GATE_UP_V4, _GATE_UP_V5
 _DOWN_V6 = _out_typed(_DOWN_V4, "y[(size_t)pr[i] * (size_t)OUT + (size_t)(o0 + nn)] = Cs[sg][j];")
 _DOWN_V7 = _out_typed(_DOWN_V5, "y[(size_t)pr[i] * (size_t)OUT + (size_t)(o0 + ((int)tid & 7))] = v;")
 
+# ---------------------------------------------------------------------------
+# v11 / v11h: v7 in half precision
+#
+# v7 converts activations to float32 and multiplies float32 8x8 tiles; every
+# weight is dequantized (s*q + b) in float32. v11 keeps v7's structure (prep +
+# split-K gate_up + split-K down, 3 operations) but stores the activations
+# (xa) and the gate/up output (hg) as half, dequantizes in half, and feeds
+# half tiles to the matrix unit: half the bytes for xa/hg, half-width
+# dequant arithmetic, and half-precision MMA. Accumulators stay float32 in
+# v11 (mixed precision); v11h accumulates in half too (fallback if the
+# Metal compiler refuses mixed-type simdgroup_multiply_accumulate).
+# Accuracy: ~1e-3 relative, the same order as casting the result to bf16.
+# ---------------------------------------------------------------------------
+
+def _to_half(src):
+    reps = [
+        ("simdgroup_float8x8 Cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);",
+         "simdgroup_matrix<CT, 8, 8> Cg = make_filled_simdgroup_matrix<CT, 8, 8>((CT)0);"),
+        ("simdgroup_float8x8 Cu = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);",
+         "simdgroup_matrix<CT, 8, 8> Cu = make_filled_simdgroup_matrix<CT, 8, 8>((CT)0);"),
+        ("simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);",
+         "simdgroup_matrix<CT, 8, 8> C = make_filled_simdgroup_matrix<CT, 8, 8>((CT)0);"),
+        ("simdgroup_float8x8 A;", "simdgroup_matrix<MT, 8, 8> A;"),
+        ("simdgroup_float8x8 Bg;", "simdgroup_matrix<MT, 8, 8> Bg;"),
+        ("simdgroup_float8x8 Bu;", "simdgroup_matrix<MT, 8, 8> Bu;"),
+        ("simdgroup_float8x8 B;", "simdgroup_matrix<MT, 8, 8> B;"),
+        ("float nsg0 = 0,", "MT nsg0 = 0,"),
+        ("float nsd0 = 0,", "MT nsd0 = 0,"),
+        ("const float sg0 = nsg0,", "const MT sg0 = nsg0,"),
+        ("const float su0 = nsu0,", "const MT su0 = nsu0,"),
+        ("const float sd0 = nsd0,", "const MT sd0 = nsd0,"),
+        ("static_cast<float>(s_", "static_cast<MT>(s_"),
+        ("static_cast<float>(b_", "static_cast<MT>(b_"),
+        ("static_cast<float>((q", "static_cast<MT>((q"),
+        ("threadgroup float Cs[", "threadgroup CT Cs["),
+        ("const device float* ha", "const device MT* ha"),
+        ("= (g / (1.0f + metal::exp(-g))) * u;", "= static_cast<MT>((g / (1.0f + metal::exp(-g))) * u);"),
+    ]
+    n = 0
+    for a, b in reps:
+        if a in src:
+            src = src.replace(a, b)
+            n += 1
+    assert "simdgroup_float8x8 A;" not in src and "static_cast<float>((q" not in src
+    return src
+
+
+_GATE_UP_V11 = _to_half(_GATE_UP_V7)
+_DOWN_V11 = _to_half(_DOWN_V7)
+_PREP_KERNEL_HALF = _PREP_KERNEL.replace(
+    "xa[r * H + dst] = (r < R) ? static_cast<float>(x[r * H + c]) : 0.0f;",
+    "xa[r * H + dst] = (r < R) ? static_cast<half>(x[r * H + c]) : (half)0;",
+)
+assert _PREP_KERNEL_HALF != _PREP_KERNEL
+_HEADER_V11 = _HEADER_V1 + "#define MT half\n#define CT float\n"
+_HEADER_V11H = _HEADER_V1 + "#define MT half\n#define CT half\n"
+_HALF_VARIANTS = ("v11", "v11h", "v12")
+
+# ---------------------------------------------------------------------------
+# v12: v11 + scale/bias applied once per 64-column block (gate/up only)
+#
+# v7/v11 dequantize every weight (s*q + b) before it enters the 8x8 tile.
+# Within one quantization group the scale s and bias b are constant for an
+# output row, so for a block of 64 columns (one group when group_size = 64):
+#     sum_c x_c * (s*q_c + b) = s * (sum_c x_c * q_c) + b * (sum_c x_c)
+# v12 multiplies RAW q values (exact small integers in half) into a per-block
+# accumulator Q, then folds Cg += s*Q + b*xsum once per block. xsum (per row,
+# per block) is computed once by the prep kernel. Per weight: one int->half
+# convert instead of convert + multiply + add. Scales stay float32.
+# Needs group_size % 64 == 0 (scale constant across a 64-column block).
+# The down projection keeps v11's per-weight dequantization: its input (h) is
+# produced across many threadgroups, so its block sums are not free.
+# ---------------------------------------------------------------------------
+
+def _fold_gate_up(src):
+    """v7 gate_up source -> v12: half A/B tiles, raw-q B, per-block fold."""
+    reps = [
+        ("simdgroup_float8x8 Cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);",
+         "simdgroup_float8x8 Cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+         "    simdgroup_float8x8 Qg;\n    simdgroup_float8x8 Qu;"),
+        ("simdgroup_float8x8 A;", "simdgroup_matrix<half, 8, 8> A;"),
+        ("simdgroup_float8x8 Bg;", "simdgroup_matrix<half, 8, 8> Bg;"),
+        ("simdgroup_float8x8 Bu;", "simdgroup_matrix<half, 8, 8> Bu;"),
+        ("        const int kc = b * 64;\n",
+         "        const int kc = b * 64;\n"
+         "        Qg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+         "        Qu = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"),
+        ("static_cast<float>((qg0[wi] >> sh) & MASK) * sg0 + bg0;", "static_cast<half>((qg0[wi] >> sh) & MASK);"),
+        ("static_cast<float>((qg1[wi] >> sh) & MASK) * sg1 + bg1;", "static_cast<half>((qg1[wi] >> sh) & MASK);"),
+        ("static_cast<float>((qu0[wi] >> sh) & MASK) * su0 + bu0;", "static_cast<half>((qu0[wi] >> sh) & MASK);"),
+        ("static_cast<float>((qu1[wi] >> sh) & MASK) * su1 + bu1;", "static_cast<half>((qu1[wi] >> sh) & MASK);"),
+        ("simdgroup_multiply_accumulate(Cg, A, Bg, Cg);", "simdgroup_multiply_accumulate(Qg, A, Bg, Qg);"),
+        ("simdgroup_multiply_accumulate(Cu, A, Bu, Cu);\n        }\n    }\n",
+         "simdgroup_multiply_accumulate(Qu, A, Bu, Qu);\n        }\n"
+         "        // fold: accumulator element [j] sits at (row r = kj, output n = nj),\n"
+         "        // and row0/row1's scales are exactly those outputs' scales\n"
+         "        const float xs0 = xs[k0 * NB + b];\n"
+         "        const float xs1 = xs[k1 * NB + b];\n"
+         "        Cg.thread_elements()[0] += sg0 * Qg.thread_elements()[0] + bg0 * xs0;\n"
+         "        Cg.thread_elements()[1] += sg1 * Qg.thread_elements()[1] + bg1 * xs1;\n"
+         "        Cu.thread_elements()[0] += su0 * Qu.thread_elements()[0] + bu0 * xs0;\n"
+         "        Cu.thread_elements()[1] += su1 * Qu.thread_elements()[1] + bu1 * xs1;\n"
+         "    }\n"),
+        ("= (g / (1.0f + metal::exp(-g))) * u;", "= static_cast<half>((g / (1.0f + metal::exp(-g))) * u);"),
+    ]
+    for a, b in reps:
+        assert src.count(a) == 1, a
+        src = src.replace(a, b)
+    return src
+
+
+_GATE_UP_V12 = _fold_gate_up(_GATE_UP_V7)
+_DOWN_V12 = _DOWN_V11
+_PREP_KERNEL_FOLD = _PREP_KERNEL_HALF.replace(
+    "    if (tg == 0) {",
+    """    // per-row, per-64-column-block sums of the half-rounded activations (for v12's fold)
+    if ((int)gid < 8 * (H / 64)) {
+        const int NBk = H / 64;
+        const int r = (int)gid / NBk;
+        const int blk = (int)gid % NBk;
+        float acc = 0.0f;
+        if (r < R) {
+            for (int j = 0; j < 64; j++) acc += (float)static_cast<half>(x[r * H + blk * 64 + j]);
+        }
+        xs[gid] = acc;
+    }
+
+    if (tg == 0) {""", 1)
+assert _PREP_KERNEL_FOLD != _PREP_KERNEL_HALF
+
 NSG_V1 = 4          # simdgroups per threadgroup in v1 (each owns 8 outputs)
 TG_V1 = 32 * NSG_V1
 KC_V1 = 64          # input columns staged per step
@@ -1013,6 +1143,100 @@ def _get_kernels():
     return _kernels
 
 
+def _get_half_kernels(v):
+    """v11 / v11h kernels, compiled on first use (a compile error here does not break v0-v10)."""
+    k = _get_kernels()
+    if f"down_{v}" not in k:
+        if "prep_half" not in k:
+            k["prep_half"] = mx.fast.metal_kernel(
+                name="moe_distinct_prep_half",
+                input_names=["x", "idx", "dims"],
+                output_names=["tbl", "xa"],
+                source=_PREP_KERNEL_HALF,
+            )
+        hdr = _HEADER_V11 if v == "v11" else _HEADER_V11H
+        k[f"gate_up_{v}"] = mx.fast.metal_kernel(
+            name=f"moe_distinct_gate_up_{v}",
+            input_names=["xa", "tbl", "wq_g", "s_g", "b_g", "wq_u", "s_u", "b_u", "dims"],
+            output_names=["hg"],
+            source=_GATE_UP_V11,
+            header=hdr,
+        )
+        k[f"down_{v}"] = mx.fast.metal_kernel(
+            name=f"moe_distinct_down_{v}",
+            input_names=["hg", "tbl", "wq_d", "s_d", "b_d", "dims"],
+            output_names=["y"],
+            source=_DOWN_V11,
+            header=hdr,
+        )
+    return k
+
+
+def _get_v12_kernels():
+    k = _get_kernels()
+    if "down_v12" not in k:
+        k["prep_fold"] = mx.fast.metal_kernel(
+            name="moe_distinct_prep_fold",
+            input_names=["x", "idx", "dims"],
+            output_names=["tbl", "xa", "xs"],
+            source=_PREP_KERNEL_FOLD,
+        )
+        k["gate_up_v12"] = mx.fast.metal_kernel(
+            name="moe_distinct_gate_up_v12",
+            input_names=["xa", "xs", "tbl", "wq_g", "s_g", "b_g", "wq_u", "s_u", "b_u", "dims"],
+            output_names=["hg"],
+            source=_GATE_UP_V12,
+            header=_HEADER_V1,
+        )
+        k["down_v12"] = mx.fast.metal_kernel(
+            name="moe_distinct_down_v12",
+            input_names=["hg", "tbl", "wq_d", "s_d", "b_d", "dims"],
+            output_names=["y"],
+            source=_DOWN_V12,
+            header=_HEADER_V11,
+        )
+    return k
+
+
+def _distinct_v12(mod, x, indices, out_dtype):
+    """v11 with the gate/up scale+bias folded once per 64-column block."""
+    k = _get_v12_kernels()
+    g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
+    H = x.shape[-1]
+    K = indices.shape[-1]
+    xr = x.reshape(-1, H)
+    R = xr.shape[0]
+    P = R * K
+    I = g.output_dims
+    slots = min(P, g.num_experts)
+    tbl, xa, xs = k["prep_fold"](
+        inputs=[xr, indices.reshape(-1), _dims(R, H, P)],
+        grid=(max(256, math.ceil(8 * H / 256) * 256), 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1 + 64 + 64 + 64 * 8,), (8, H), (8, H // 64)],
+        output_dtypes=[mx.int32, mx.float16, mx.float32],
+    )
+    nt1 = math.ceil(I / 8)
+    (hg,) = k["gate_up_v12"](
+        inputs=[xa, xs, tbl, g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, _dims(H, I, K, P, nt1)],
+        template=[("BITS", g.bits), ("GS", g.group_size), ("NSG", NSG_V1)],
+        grid=(slots * nt1 * TG_V1, 1, 1),
+        threadgroup=(TG_V1, 1, 1),
+        output_shapes=[(slots * 8, I)],
+        output_dtypes=[mx.float16],
+    )
+    nt2 = math.ceil(H / 8)
+    (y,) = k["down_v12"](
+        inputs=[hg, tbl, d.weight, d.scales, d.biases, _dims(I, H, K, P, nt2)],
+        template=[("BITS", d.bits), ("GS", d.group_size), ("NSG", NSG_V1), ("OT", out_dtype)],
+        grid=(slots * nt2 * TG_V1, 1, 1),
+        threadgroup=(TG_V1, 1, 1),
+        output_shapes=[(P, H)],
+        output_dtypes=[out_dtype],
+    )
+    return y
+
+
 _dims_cache = {}
 _zeros_cache = {}
 
@@ -1085,9 +1309,15 @@ def _distinct_v45(mod, x, indices, v):
     return y
 
 
-def _distinct_v67(mod, x, indices, v, out_dtype):
+def _distinct_v67(mod, x, indices, v, out_dtype, nsg=None):
     """3 GPU operations: prep (table + activations), gate_up, down (writes out_dtype)."""
-    k = _get_kernels()
+    nsg = nsg or HOT_NSG
+    if v == "v6":
+        nsg = NSG_V1                     # v6 tiles depend on NSG; only the split-K versions are swept
+    tg = 32 * nsg
+    half = v in _HALF_VARIANTS
+    k = _get_half_kernels(v) if half else _get_kernels()
+    mid = mx.float16 if half else mx.float32
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     H = x.shape[-1]
     K = indices.shape[-1]
@@ -1098,29 +1328,29 @@ def _distinct_v67(mod, x, indices, v, out_dtype):
     E = g.num_experts
     slots = min(P, E)
 
-    tbl, xa = k["prep"](
+    tbl, xa = k["prep_half" if half else "prep"](
         inputs=[xr, indices.reshape(-1), _dims(R, H, P)],
         grid=(max(256, math.ceil(8 * H / 256) * 256), 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(1 + 64 + 64 + 64 * 8,), (8, H)],
-        output_dtypes=[mx.int32, mx.float32],
+        output_dtypes=[mx.int32, mid],
     )
     per_tg = 8 * NSG_V1 if v == "v6" else 8
     nt1 = math.ceil(I / per_tg)
     (hg,) = k[f"gate_up_{v}"](
         inputs=[xa, tbl, g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, _dims(H, I, K, P, nt1)],
-        template=[("BITS", g.bits), ("GS", g.group_size), ("NSG", NSG_V1)],
-        grid=(slots * nt1 * TG_V1, 1, 1),
-        threadgroup=(TG_V1, 1, 1),
+        template=[("BITS", g.bits), ("GS", g.group_size), ("NSG", nsg)],
+        grid=(slots * nt1 * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(slots * 8, I)],
-        output_dtypes=[mx.float32],
+        output_dtypes=[mid],
     )
     nt2 = math.ceil(H / per_tg)
     (y,) = k[f"down_{v}"](
         inputs=[hg, tbl, d.weight, d.scales, d.biases, _dims(I, H, K, P, nt2)],
-        template=[("BITS", d.bits), ("GS", d.group_size), ("NSG", NSG_V1), ("OT", out_dtype)],
-        grid=(slots * nt2 * TG_V1, 1, 1),
-        threadgroup=(TG_V1, 1, 1),
+        template=[("BITS", d.bits), ("GS", d.group_size), ("NSG", nsg), ("OT", out_dtype)],
+        grid=(slots * nt2 * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(P, H)],
         output_dtypes=[out_dtype],
     )
@@ -1153,6 +1383,19 @@ def v6_ok(mod, rows):
 
 def v7_ok(mod, rows):
     return v2_ok(mod, rows)
+
+
+def v11_ok(mod, rows):
+    return v2_ok(mod, rows)
+
+
+def v11h_ok(mod, rows):
+    return v2_ok(mod, rows)
+
+
+def v12_ok(mod, rows):
+    """v12 also needs the gate/up group size to be a multiple of 64 (scale constant per block)."""
+    return v2_ok(mod, rows) and mod.gate_proj.group_size % 64 == 0 and mod.up_proj.group_size % 64 == 0
 
 
 def v4_ok(mod, rows):
@@ -1364,7 +1607,11 @@ def distinct_switch_glu(mod, x, indices, out_dtype=None, variant="auto"):
         if not sd.ok(mod, rows):
             raise ValueError(f"{variant} needs <= 8 rows, 4/8-bit weights, dims divisible by 64, one scale dtype")
         return sd.switch_glu(mod, x, indices, variant, out_dtype or x.dtype)
-    if variant in ("v6", "v7"):
+    if variant == "v12":
+        if not v12_ok(mod, rows):
+            raise ValueError("v12 needs <= 8 rows, 4/8-bit weights, dims divisible by 64 and gate/up group size % 64 == 0")
+        return _distinct_v12(mod, x, indices, out_dtype or x.dtype).reshape(*indices.shape, H)
+    if variant in ("v6", "v7", "v11", "v11h"):
         if not v2_ok(mod, rows):
             raise ValueError(f"{variant} needs <= 8 rows, 4/8-bit weights and dims divisible by 64")
         y = _distinct_v67(mod, x, indices, variant, out_dtype or x.dtype)
@@ -1441,6 +1688,15 @@ _UNSET = object()
 # which <= 8-row kernel install() uses; override with FUSED_VARIANT=v7 etc.
 import os as _os
 HOT_VARIANT = _os.environ.get("FUSED_VARIANT", "v7")
+# Simdgroups per threadgroup for the split-K kernels (v7 / v11): each threadgroup
+# computes one 8-output x 8-row tile and splits the input columns NSG ways.
+# Threadgroup size = 32 * NSG. Valid: 2, 4, 8 (the final reduction needs >= 64 threads).
+HOT_NSG = int(_os.environ.get("FUSED_NSG", "4"))
+# Fewest rows routed to the fused kernel; smaller calls use stock MLX. On a full
+# Granite verify pass (Dec 4) v7 was slower than stock at 2-6 rows (fixed cost of
+# 3 dispatches) and tied/won at 7-8. Re-measure the crossover with
+# diag_verify.py --min-rows 2 and set FUSED_MIN_ROWS to the first winning row count.
+MIN_ROWS = int(_os.environ.get("FUSED_MIN_ROWS", "7"))
 
 
 def _fused_call(self, x, indices):
@@ -1451,13 +1707,23 @@ def _fused_call(self, x, indices):
         static = _static_reason(self)
         self.__dict__["_fused_static"] = static
     rows = x.size // x.shape[-1]
-    if static is None and 2 <= rows <= 8 and _v2_static_ok(self):
+    if static is None and max(2, MIN_ROWS) <= rows <= 8 and _v2_static_ok(self):
         STATS["fused"] += 1
-        if HOT_VARIANT in ("v6", "v7"):
-            y = _distinct_v67(self, x, indices, HOT_VARIANT, x.dtype)
+        if HOT_VARIANT == "v12" and self.__dict__.get("_fused_v12ok", None) is not False:
+            ok12 = self.__dict__.get("_fused_v12ok")
+            if ok12 is None:
+                ok12 = v12_ok(self, 1)
+                self.__dict__["_fused_v12ok"] = ok12
+            if ok12:
+                return _distinct_v12(self, x, indices, x.dtype).reshape(*indices.shape, x.shape[-1])
+        if HOT_VARIANT in ("v6", "v7", "v11", "v11h") or HOT_VARIANT == "v12":
+            y = _distinct_v67(self, x, indices, "v11" if HOT_VARIANT == "v12" else HOT_VARIANT, x.dtype)
             return y.reshape(*indices.shape, x.shape[-1])
         return distinct_switch_glu(self, x, indices, variant=HOT_VARIANT)
-    reason = static or ("1 row (stock is faster)" if rows == 1 else _rows_reason(x, indices))
+    if static is None and rows <= 8 and _v2_static_ok(self):
+        reason = f"{rows} rows < MIN_ROWS={MIN_ROWS} (stock is faster)"
+    else:
+        reason = static or ("1 row (stock is faster)" if rows == 1 else _rows_reason(x, indices))
     if reason is None:                                     # 9-32 rows: simple kernel
         STATS["fused"] += 1
         return distinct_switch_glu(self, x, indices)
@@ -1472,6 +1738,16 @@ def _v2_static_ok(mod):
         ok = v2_ok(mod, 1)
         mod.__dict__["_fused_v2ok"] = ok
     return ok
+
+
+def set_variant(spec):
+    """'v11' or 'v11@8' (variant @ simdgroups per threadgroup) -> sets HOT_VARIANT / HOT_NSG."""
+    global HOT_VARIANT, HOT_NSG
+    v, _, n = spec.partition("@")
+    HOT_VARIANT = v
+    HOT_NSG = int(n) if n else int(_os.environ.get("FUSED_NSG", "4"))
+    if HOT_NSG not in (2, 4, 8):
+        raise ValueError("NSG must be 2, 4 or 8")
 
 
 def install():
