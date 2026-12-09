@@ -35,6 +35,7 @@ from urllib.request import urlopen
 import mlx.core as mx
 import numpy as np
 from huggingface_hub import scan_cache_dir
+from huggingface_hub.errors import CacheNotFound
 
 from ._version import __version__
 from .generate import (
@@ -376,7 +377,7 @@ class GenerationContext:
 class Response:
     text: str
     token: int
-    logprob: float
+    logprob: Optional[float]
     finish_reason: Optional[str]
     top_tokens: Tuple[Dict[str, Any]]
 
@@ -926,6 +927,7 @@ class ResponseGenerator:
                         "detokenizer": current_tokenizer.detokenizer,
                         "stop_reader": stop_sm.reader(),
                         "segment_types": segment_types[::-1],
+                        "logprobs": args.logprobs,
                         "top_logprobs": args.top_logprobs,
                     }
                     # just making sure we don't leave a reference around
@@ -1037,11 +1039,16 @@ class ResponseGenerator:
                             result["stop_reader"], text, finish_reason=r.finish_reason
                         )
 
+                        # .item() waits for the next step, so only read it if requested.
                         result["rqueue"].put(
                             Response(
                                 text,
                                 r.token,
-                                r.logprobs[r.token].item(),
+                                (
+                                    r.logprobs[r.token].item()
+                                    if result["logprobs"]
+                                    else None
+                                ),
                                 finish_reason,
                                 _format_top_logprobs(
                                     r.logprobs,
@@ -1182,11 +1189,12 @@ class ResponseGenerator:
                     stop_reader, gen.text, finish_reason=gen.finish_reason
                 )
 
+                # .item() waits for the next step, so only read it if requested.
                 rqueue.put(
                     Response(
                         text,
                         gen.token,
-                        gen.logprobs[gen.token].item(),
+                        gen.logprobs[gen.token].item() if args.logprobs else None,
                         finish_reason,
                         _format_top_logprobs(
                             gen.logprobs, args.top_logprobs, tokenizer
@@ -1862,9 +1870,6 @@ class APIHandler(BaseHTTPRequestHandler):
         """
         Handle a GET request for the /v1/models endpoint.
         """
-        self._set_completion_headers(200)
-        self.end_headers()
-
         files = ["config.json", "model.safetensors.index.json", "tokenizer_config.json"]
 
         parts = self.path.split("/")
@@ -1882,11 +1887,17 @@ class APIHandler(BaseHTTPRequestHandler):
             file_names = {f.file_path.name for f in repo.refs["main"].files}
             return all(f in file_names for f in files)
 
-        # Scan the cache directory for downloaded mlx models
-        hf_cache_info = scan_cache_dir()
-        downloaded_models = [
-            repo for repo in hf_cache_info.repos if probably_mlx_lm(repo)
-        ]
+        # Scan the cache directory for downloaded mlx models. A machine that only
+        # serves local paths may have no Hugging Face cache at all; that means no
+        # cached models, not a failed request.
+        try:
+            hf_cache_info = scan_cache_dir()
+        except CacheNotFound:
+            downloaded_models = []
+        else:
+            downloaded_models = [
+                repo for repo in hf_cache_info.repos if probably_mlx_lm(repo)
+            ]
 
         # Create a list of available models
         models = [
@@ -1911,8 +1922,12 @@ class APIHandler(BaseHTTPRequestHandler):
                 )
 
         response = {"object": "list", "data": models}
-
         response_json = json.dumps(response).encode()
+
+        # The status goes out only once the body is known. It used to be sent
+        # first, so a scan failure left the client with a 200 and no body.
+        self._set_completion_headers(200)
+        self.end_headers()
         self.wfile.write(response_json)
         self.wfile.flush()
 
