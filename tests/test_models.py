@@ -2907,6 +2907,27 @@ class TestModels(unittest.TestCase):
             self.assertEqual(w.shape, shape)
             self.assertEqual(w.reshape(-1)[0].item(), value)
 
+    def test_glm_rotates_half_the_head_dim_by_default(self):
+        from mlx_lm.models import glm
+
+        args = glm.ModelArgs(
+            model_type="glm",
+            hidden_size=128,
+            num_hidden_layers=1,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=1000,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        rope = glm.Model(args).model.layers[0].self_attn.rope
+
+        x = mx.random.normal((1, 4, 3, 32))
+        y = rope(x, offset=5)
+        self.assertTrue(mx.array_equal(y[..., 16:], x[..., 16:]))
+        self.assertFalse(mx.allclose(y[..., :16], x[..., :16]))
+
     def test_glm_moe_dsa(self):
         from mlx_lm.models import glm_moe_dsa
 
