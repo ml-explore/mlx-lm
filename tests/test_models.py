@@ -972,6 +972,230 @@ class TestModels(unittest.TestCase):
             alone = model(mx.concatenate([x, step[:1]], axis=1))[:, -1:]
             self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-4))
 
+    def test_qwen4_exp_quant_predicate(self):
+        import tempfile
+        from pathlib import Path
+
+        from mlx_lm.layers.moe import QuantizedSwitchLinear
+        from mlx_lm.models import qwen4_exp
+        from mlx_lm.utils import load_model, quantize_model, save_config, save_model
+
+        text_config = dict(
+            hidden_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=256,
+            rms_norm_eps=1e-6,
+            full_attention_interval=4,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_conv_kernel_dim=4,
+            hc_count=4,
+            hc_lowrank=64,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=16,
+            indexer_budget=8,
+            indexer_compress_ratio=4,
+            ngram_size=3,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=101,
+            ple_embed_dim=256,
+            ple_layer_ids=[2],
+            eos_token_id=1,
+            rope_parameters={
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+            },
+        )
+        raw_config = {"model_type": "qwen4_exp", "text_config": text_config}
+        args = qwen4_exp.ModelArgs.from_dict(raw_config)
+        model = qwen4_exp.Model(args)
+        mx.eval(model.parameters())
+
+        qmodel, qconfig = quantize_model(
+            copy.deepcopy(model),
+            copy.deepcopy(raw_config),
+            group_size=64,
+            bits=4,
+        )
+
+        # Control gates, routers, and sparse-attention indexers stay unquantized.
+        for i, layer in enumerate(qmodel.layers):
+            self.assertIsInstance(layer.mlp.gate, nn.Linear)
+            self.assertIsInstance(layer.mlp.shared_expert_gate, nn.Linear)
+            if layer.layer_type == "linear_attention":
+                self.assertIsInstance(layer.linear_attn.in_proj_a, nn.Linear)
+                self.assertIsInstance(layer.linear_attn.in_proj_b, nn.Linear)
+                for proj in (
+                    layer.linear_attn.in_proj_qkv,
+                    layer.linear_attn.in_proj_z,
+                    layer.linear_attn.out_proj,
+                ):
+                    self.assertIsInstance(proj, nn.QuantizedLinear)
+                    self.assertEqual(proj.bits, 4)
+            else:
+                self.assertIsInstance(layer.self_attn.indexer.index_qk_proj, nn.Linear)
+                for proj in (
+                    layer.self_attn.q_proj,
+                    layer.self_attn.k_proj,
+                    layer.self_attn.v_proj,
+                    layer.self_attn.o_proj,
+                ):
+                    self.assertIsInstance(proj, nn.QuantizedLinear)
+                    self.assertEqual(proj.bits, 4)
+
+            # Routed experts and shared expert FFN quantize to the target bits.
+            for proj in (
+                layer.mlp.switch_mlp.gate_proj,
+                layer.mlp.switch_mlp.up_proj,
+                layer.mlp.switch_mlp.down_proj,
+            ):
+                self.assertIsInstance(proj, QuantizedSwitchLinear)
+                self.assertEqual(proj.bits, 4)
+            for proj in (
+                layer.mlp.shared_expert.gate_proj,
+                layer.mlp.shared_expert.up_proj,
+                layer.mlp.shared_expert.down_proj,
+            ):
+                self.assertIsInstance(proj, nn.QuantizedLinear)
+                self.assertEqual(proj.bits, 4)
+
+            if layer.ple is not None:
+                for proj in (layer.ple.key_proj, layer.ple.value_proj):
+                    self.assertIsInstance(proj, nn.QuantizedLinear)
+                    self.assertEqual(proj.bits, 4)
+                for table in layer.ple.ple_embedding.ngram_embedding:
+                    self.assertIsInstance(table, nn.QuantizedEmbedding)
+                    self.assertEqual(table.bits, 4)
+
+            # Hyper-Connection mixers stay at 8-bit affine.
+            for hc_name in ("attn_hyper_connection", "mlp_hyper_connection"):
+                hc = getattr(layer, hc_name)
+                for w_name in ("input_mix_weight_down", "input_mix_weight_up"):
+                    mod = getattr(hc, w_name)
+                    self.assertIsInstance(mod, nn.QuantizedLinear)
+                    self.assertEqual(mod.bits, 8)
+                    self.assertEqual(mod.group_size, 64)
+                    self.assertEqual(mod.mode, "affine")
+                    key = f"model.layers.{i}.{hc_name}.{w_name}"
+                    self.assertEqual(
+                        qconfig["quantization"][key],
+                        {"group_size": 64, "bits": 8, "mode": "affine"},
+                    )
+
+        # Final hyper_connection_mixer stays at 8-bit; embeddings and lm_head use target bits.
+        for w_name in ("input_mix_weight_down", "input_mix_weight_up"):
+            mod = getattr(qmodel.model.hyper_connection_mixer, w_name)
+            self.assertIsInstance(mod, nn.QuantizedLinear)
+            self.assertEqual(mod.bits, 8)
+            self.assertEqual(mod.group_size, 64)
+            self.assertEqual(mod.mode, "affine")
+            key = f"model.hyper_connection_mixer.{w_name}"
+            self.assertEqual(
+                qconfig["quantization"][key],
+                {"group_size": 64, "bits": 8, "mode": "affine"},
+            )
+        self.assertIsInstance(qmodel.model.embed_tokens, nn.QuantizedEmbedding)
+        self.assertEqual(qmodel.model.embed_tokens.bits, 4)
+        self.assertIsInstance(qmodel.lm_head, nn.QuantizedLinear)
+        self.assertEqual(qmodel.lm_head.bits, 4)
+        self.assertEqual(qconfig["quantization"]["bits"], 4)
+
+        # Forward pass past indexer_budget produces finite logits and survives save/load.
+        tokens = mx.array([list(range(2, 18))])
+        logits = qmodel(tokens)
+        self.assertEqual(logits.shape, (1, 16, 256))
+        self.assertTrue(mx.all(mx.isfinite(logits)).item())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            save_path = Path(tmpdir)
+            save_model(save_path, qmodel)
+            save_config(qconfig, save_path / "config.json")
+            reloaded, _ = load_model(save_path)
+            self.assertIsInstance(reloaded.layers[0].linear_attn.in_proj_a, nn.Linear)
+            self.assertIsInstance(
+                reloaded.layers[3].self_attn.indexer.index_qk_proj, nn.Linear
+            )
+            self.assertEqual(
+                reloaded.layers[0].attn_hyper_connection.input_mix_weight_down.bits, 8
+            )
+            self.assertEqual(reloaded.layers[0].mlp.switch_mlp.gate_proj.bits, 4)
+            self.assertTrue(mx.array_equal(reloaded(tokens), logits))
+
+        # Non-64-divisible hc_lowrank under nvfp4 (group_size=16) falls back cleanly.
+        small_cfg = {
+            "model_type": "qwen4_exp",
+            "text_config": {**text_config, "hc_lowrank": 16},
+        }
+        small_model = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(small_cfg))
+        nv_model, nv_config = quantize_model(
+            small_model,
+            copy.deepcopy(small_cfg),
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+        )
+        hc0 = nv_model.layers[0].attn_hyper_connection
+        self.assertIsInstance(hc0.input_mix_weight_down, nn.QuantizedLinear)
+        self.assertEqual(hc0.input_mix_weight_down.bits, 8)
+        self.assertEqual(hc0.input_mix_weight_down.mode, "affine")
+        self.assertIsInstance(hc0.input_mix_weight_up, nn.Linear)
+        self.assertIsInstance(nv_model.layers[0].linear_attn.in_proj_a, nn.Linear)
+        self.assertEqual(nv_model.layers[0].mlp.switch_mlp.gate_proj.mode, "nvfp4")
+        self.assertEqual(
+            nv_config["quantization"][
+                "model.layers.0.attn_hyper_connection.input_mix_weight_down"
+            ],
+            {"group_size": 64, "bits": 8, "mode": "affine"},
+        )
+        nv_logits = nv_model(tokens)
+        self.assertTrue(mx.all(mx.isfinite(nv_logits)).item())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            save_path = Path(tmpdir)
+            save_model(save_path, nv_model)
+            save_config(nv_config, save_path / "config.json")
+            nv_reloaded, _ = load_model(save_path)
+            reloaded_hc0 = nv_reloaded.layers[0].attn_hyper_connection
+            self.assertIsInstance(
+                reloaded_hc0.input_mix_weight_down, nn.QuantizedLinear
+            )
+            self.assertEqual(reloaded_hc0.input_mix_weight_down.bits, 8)
+            self.assertEqual(reloaded_hc0.input_mix_weight_down.mode, "affine")
+            self.assertIsInstance(reloaded_hc0.input_mix_weight_up, nn.Linear)
+            self.assertIsInstance(
+                nv_reloaded.layers[0].linear_attn.in_proj_a, nn.Linear
+            )
+            self.assertIsInstance(
+                nv_reloaded.layers[0].mlp.switch_mlp.gate_proj, QuantizedSwitchLinear
+            )
+            self.assertEqual(
+                nv_reloaded.layers[0].mlp.switch_mlp.gate_proj.mode, "nvfp4"
+            )
+            self.assertTrue(mx.array_equal(nv_reloaded(tokens), nv_logits))
+
+        # An explicit caller quant_predicate overrides the model default.
+        override_model, _ = quantize_model(
+            copy.deepcopy(model),
+            copy.deepcopy(raw_config),
+            group_size=64,
+            bits=4,
+            quant_predicate=lambda _, __: True,
+        )
+        self.assertIsInstance(
+            override_model.layers[0].mlp.shared_expert_gate, nn.QuantizedLinear
+        )
+        self.assertEqual(override_model.layers[0].mlp.shared_expert_gate.bits, 4)
+
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
 

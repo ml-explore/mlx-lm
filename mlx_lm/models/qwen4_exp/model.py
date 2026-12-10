@@ -18,6 +18,19 @@ __all__ = [
     "Qwen4ExpModel",
 ]
 
+_UNQUANTIZED_SUFFIXES = (
+    "mlp.gate",
+    "mlp.shared_expert_gate",
+    "linear_attn.in_proj_a",
+    "linear_attn.in_proj_b",
+    "self_attn.indexer.index_qk_proj",
+)
+
+_EIGHT_BIT_SUFFIXES = (
+    ".input_mix_weight_down",
+    ".input_mix_weight_up",
+)
+
 
 class Qwen4ExpModel(nn.Module):
     def __init__(self, args: TextArgs):
@@ -82,10 +95,19 @@ class Model(nn.Module):
         return checkpoint.sanitize(self, weights)
 
     @property
-    def quant_predicate(self) -> Callable[[str, nn.Module], bool]:
-        def predicate(path: str, _: nn.Module) -> bool:
-            # The MoE router is not quantized.
-            return not path.endswith("mlp.gate")
+    def quant_predicate(self) -> Callable[[str, nn.Module], bool | dict[str, Any]]:
+        def predicate(path: str, module: nn.Module) -> bool | dict[str, Any]:
+            # Keep discrete routers, tiny recurrent/shared gates, and the QSA
+            # block indexer at source precision.
+            if path.endswith(_UNQUANTIZED_SUFFIXES):
+                return False
+            # Keep Hyper-Connection stream mixers at 8-bit to preserve residual
+            # routing quality without BF16 decode bandwidth overhead.
+            if path.endswith(_EIGHT_BIT_SUFFIXES):
+                if hasattr(module, "weight") and module.weight.shape[-1] % 64 == 0:
+                    return {"group_size": 64, "bits": 8, "mode": "affine"}
+                return False
+            return True
 
         return predicate
 
