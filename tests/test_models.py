@@ -4225,6 +4225,108 @@ class TestModels(unittest.TestCase):
         inputs = mx.array([[0, 1, 2, 3, 4, 5]])
         self.assertTrue(mx.allclose(model(inputs), scaled(inputs)))
 
+    def test_apertus1p5(self):
+        from mlx_lm.models import apertus, apertus1p5
+
+        rope_parameters = {
+            "rope_type": "llama3",
+            "rope_theta": 4000000,
+            "factor": 32.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 64,
+        }
+        text_config = {
+            "model_type": "apertus1p5_text",
+            "hidden_size": 128,
+            "num_hidden_layers": 4,
+            "intermediate_size": 256,
+            "mlp_bias": False,
+            "num_attention_heads": 8,
+            "attention_bias": False,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 1000,
+            "output_vocab_size": 600,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 2048,
+            "rope_parameters": rope_parameters,
+            "post_norm": False,
+            "qk_norm": True,
+            "tie_word_embeddings": False,
+        }
+        args = apertus1p5.ModelArgs.from_dict(
+            {"model_type": "apertus1p5", "text_config": text_config}
+        )
+        self.assertEqual(args.text.rope_theta, 4000000)
+        self.assertEqual(args.text.rope_scaling, rope_parameters)
+
+        model = apertus1p5.Model(args)
+        # Image and audio codes can be read but only text tokens are generated.
+        self.assertEqual(model.model.language_model.embed_tokens.weight.shape[0], 1000)
+        self.model_test_runner(model, "apertus1p5", 600, 4)
+        logits = model(mx.array([[0, 999]]))
+        self.assertEqual(logits.shape, (1, 2, 600))
+
+        # The checkpoint's image and audio tokenizers are dropped, and the
+        # rest loads into the model as it is.
+        weights = dict(tree_flatten(model.parameters()))
+        checkpoint = {
+            **weights,
+            "model.vision_tokenizer.quant_conv.weight": mx.zeros((4, 4)),
+            "model.audio_tokenizer.head.linear.weight": mx.zeros((4, 4)),
+        }
+        for k in weights:
+            if k.endswith(("alpha_p", "alpha_n")):
+                checkpoint[k] = weights[k].reshape(1)
+        sanitized = model.sanitize(checkpoint)
+        self.assertEqual(set(sanitized), set(weights))
+        model.load_weights(list(sanitized.items()))
+
+        # The same text model, with Apertus 1.0's flat rope settings.
+        flat = dict(text_config, model_type="apertus")
+        flat.pop("rope_parameters")
+        flat["rope_theta"] = 4000000
+        flat["rope_scaling"] = rope_parameters
+        text = apertus.Model(apertus.ModelArgs.from_dict(flat))
+        text.load_weights(
+            [
+                (k.replace("model.language_model.", "model."), v)
+                for k, v in tree_flatten(model.parameters())
+            ]
+        )
+        inputs = mx.array([[0, 1, 2, 999]])
+        self.assertTrue(mx.allclose(text(inputs), model(inputs)))
+
+    def test_apertus_tied_output_vocab(self):
+        from mlx_lm.models import apertus
+
+        args = apertus.ModelArgs.from_dict(
+            {
+                "model_type": "apertus",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "intermediate_size": 128,
+                "mlp_bias": False,
+                "num_attention_heads": 4,
+                "attention_bias": False,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": 100,
+                "output_vocab_size": 60,
+                "num_key_value_heads": 2,
+                "max_position_embeddings": 128,
+                "rope_theta": 10000,
+                "post_norm": False,
+                "qk_norm": True,
+                "tie_word_embeddings": True,
+            }
+        )
+        model = apertus.Model(args)
+        inputs = mx.array([[0, 99]])
+        logits = model(inputs)
+        self.assertEqual(logits.shape, (1, 2, 60))
+        full = model.model.embed_tokens.as_linear(model.model(inputs))
+        self.assertTrue(mx.allclose(logits, full[..., :60]))
+
     def test_all_models(self):
         test_configs = [
             {
