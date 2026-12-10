@@ -57,7 +57,8 @@ class SuScaledRoPE(nn.Module):
         self.dim = dims
 
         freqs = base ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims)
-        self._freqs = mx.array(long_factor, dtype=mx.float32) * freqs
+        self._short_freqs = mx.array(short_factor, dtype=mx.float32) * freqs
+        self._long_freqs = mx.array(long_factor, dtype=mx.float32) * freqs
 
         def default_scale(factor):
             return math.sqrt(
@@ -65,17 +66,28 @@ class SuScaledRoPE(nn.Module):
             )
 
         factor = max_position_embeddings / original_max_position_embeddings
-        self._scale = long_mscale or (1.0 if factor <= 1.0 else default_scale(factor))
+        default = 1.0 if factor <= 1.0 else default_scale(factor)
+        self._short_scale = short_mscale or default
+        self._long_scale = long_mscale or default
 
     def __call__(self, x, offset: Union[int, mx.array] = 0):
+        if isinstance(offset, int):
+            long = offset + x.shape[-2] > self.original_max_position_embeddings
+            freqs = self._long_freqs if long else self._short_freqs
+            scale = self._long_scale if long else self._short_scale
+        else:
+            # Batched offsets: pick by the longest sequence, without a host sync.
+            long = mx.max(offset) + x.shape[-2] > self.original_max_position_embeddings
+            freqs = mx.where(long, self._long_freqs, self._short_freqs)
+            scale = mx.where(long, self._long_scale, self._short_scale)
         return mx.fast.rope(
-            x.at[..., : self.dim].multiply(self._scale),
+            x.at[..., : self.dim].multiply(scale),
             self.dim,
             traditional=False,
             base=None,
             scale=1.0,
             offset=offset,
-            freqs=self._freqs,
+            freqs=freqs,
         )
 
 

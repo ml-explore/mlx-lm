@@ -302,6 +302,26 @@ class TestModels(unittest.TestCase):
         mx.eval(x)
         self.assertTrue((x == 1).all())
 
+    def test_su_scaled_rope_uses_short_factor_within_original_window(self):
+        def rope(short, long):
+            return rope_layers.SuScaledRoPE(
+                dims=8,
+                max_position_embeddings=131072,
+                original_max_position_embeddings=4096,
+                short_factor=[short] * 4,
+                long_factor=[long] * 4,
+            )
+
+        su, short, long = rope(1.0, 3.0), rope(1.0, 1.0), rope(3.0, 3.0)
+        x = mx.random.normal((2, 2, 4, 8))
+        self.assertTrue(mx.allclose(su(x), short(x)))
+        self.assertTrue(mx.allclose(su(x, offset=4094), long(x, offset=4094)))
+
+        within = mx.array([0, 10])
+        beyond = mx.array([0, 4094])
+        self.assertTrue(mx.allclose(su(x, offset=within), short(x, offset=within)))
+        self.assertTrue(mx.allclose(su(x, offset=beyond), long(x, offset=beyond)))
+
     def test_yarn_rope_no_mutation(self):
         rope = rope_layers.YarnRoPE(
             dims=8,
