@@ -617,6 +617,114 @@ def load_model(
     return model, config
 
 
+# Steps of this many tokens (B x L) or fewer send each layer early: decode,
+# speculative verify steps and small batches.
+EAGER_DISPATCH_MAX_TOKENS = 32
+# Eager dispatch when load() or a command line does not choose (eager_dispatch=None).
+EAGER_DISPATCH_ON_START = False
+EAGER_DISPATCH_HELP = (
+    "Send each layer's output to the GPU early in steps of "
+    f"{EAGER_DISPATCH_MAX_TOKENS} tokens or fewer (decode). Each layer first "
+    "waits for the output of the layer two places after it in the step before. "
+    f"Default: {'on' if EAGER_DISPATCH_ON_START else 'off'}."
+)
+_EAGER_CLASSES = {}
+
+
+def _eager_class(cls: type, max_tokens: int) -> type:
+    if (cls, max_tokens) not in _EAGER_CLASSES:
+
+        def __call__(self, *args, **kwargs):
+            x = args[0] if args else None
+            # Eager dispatch only for small steps: B x L of the input <= max_tokens.
+            small = (
+                isinstance(x, mx.array)
+                and x.ndim > 1
+                and x.shape[0] * x.shape[1] <= max_tokens
+            )
+            # Each layer keeps its last output and the link to the layer it waits for
+            # in its own __dict__: an array attribute would become a parameter.
+            prev = self.__dict__.pop("_eager_prev", None)
+            nxt = self.__dict__.get("_eager_next")
+            if nxt is not None:
+                prev = nxt.__dict__.get("_eager_prev")
+
+            # We check if we wait.
+            if small and prev is not None:
+                try:
+                    # Wait for layer i+2 of the step before, so the update of
+                    # this layer's KV cache writes in place instead of copying.
+                    mx.eval(prev)
+                except ValueError:
+                    pass
+            out = cls.__call__(self, *args, **kwargs)
+
+            # We check if we send, and save the hidden state for the next step's wait.
+            if small:
+                try:
+                    mx.async_eval(out)
+                    hidden = out
+                    if not isinstance(out, mx.array):
+                        hidden = next(
+                            (
+                                v
+                                for _, v in tree_flatten(out)
+                                if isinstance(v, mx.array)
+                            ),
+                            None,
+                        )
+                    if hidden is not None:
+                        self.__dict__["_eager_prev"] = hidden
+                except ValueError:
+                    # mx.compile, grad and vmap do not allow async_eval: skip the send.
+                    pass
+            return out
+
+        _EAGER_CLASSES[cls, max_tokens] = type(
+            cls.__name__, (cls,), {"__call__": __call__, "_eager_base": cls}
+        )
+    return _EAGER_CLASSES[cls, max_tokens]
+
+
+def set_eager_dispatch(
+    model: nn.Module, enabled: bool, max_tokens: int = EAGER_DISPATCH_MAX_TOKENS
+) -> None:
+    """Turn eager dispatch on or off for ``model``.
+
+    On: each layer's output is sent to the GPU as soon as the layer is built,
+    in steps of ``max_tokens`` tokens or fewer (B x L): decode, speculative
+    verify steps and small batches; prefill runs as before. Before a layer
+    sends again, it waits for the output of the layer two places after it in
+    the step before (the last layer, for the last two layers), so the update
+    of its KV cache writes in place. Off: the layers get their original classes
+    back. Calling it again with the same value changes nothing.
+    """
+    # Models without a list of layers run as stock.
+    layers = getattr(model, "layers", None) or []
+    last = len(layers) - 1
+    for i, layer in enumerate(layers):
+        base = getattr(type(layer), "_eager_base", type(layer))
+        layer.__class__ = _eager_class(base, max_tokens) if enabled else base
+        # Saved outputs and links of an earlier setting are not used again.
+        layer.__dict__.pop("_eager_prev", None)
+        layer.__dict__.pop("_eager_next", None)
+        if enabled and i < last:
+            layer.__dict__["_eager_next"] = layers[min(i + 2, last)]
+
+
+def get_eager_dispatch(model: nn.Module) -> bool:
+    """Return ``True`` if eager dispatch is on for ``model``."""
+    layers = getattr(model, "layers", None) or []
+    return any(hasattr(type(layer), "_eager_base") for layer in layers)
+
+
+def enable_eager_dispatch(
+    model: nn.Module, max_tokens: int = EAGER_DISPATCH_MAX_TOKENS
+) -> None:
+    """Turn eager dispatch on: ``set_eager_dispatch(model, True, max_tokens)``."""
+    set_eager_dispatch(model, True, max_tokens)
+
+
 def load_adapters(model: nn.Module, adapter_path: str) -> nn.Module:
     from .tuner.utils import load_adapters as _load_adapters
 
@@ -667,6 +775,7 @@ def load(
     return_config: bool = False,
     revision: Optional[str] = None,
     trust_remote_code: bool = False,
+    eager_dispatch: Optional[bool] = None,
 ) -> Union[
     Tuple[nn.Module, TokenizerWrapper],
     Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]],
@@ -690,6 +799,11 @@ def load(
         trust_remote_code (bool): If ``True``, allow loading models that require
             executing a custom Python file specified in their config.
             Default: ``False``.
+        eager_dispatch (bool, optional): If ``True``, steps of
+            ``EAGER_DISPATCH_MAX_TOKENS`` tokens or fewer (decode) send layer outputs
+            to the GPU while the next layers are built; each layer first waits for
+            the output of the layer two places after it in the step before.
+            Default: ``None``, which uses ``EAGER_DISPATCH_ON_START``.
     Returns:
         Union[Tuple[nn.Module, TokenizerWrapper], Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]]]:
             A tuple containing the loaded model, tokenizer and, if requested, the model config.
@@ -709,6 +823,10 @@ def load(
     if adapter_path is not None:
         model = load_adapters(model, adapter_path)
         model.eval()
+    if eager_dispatch is None:
+        eager_dispatch = EAGER_DISPATCH_ON_START
+    if eager_dispatch:
+        set_eager_dispatch(model, True)
     tokenizer = load_tokenizer(
         model_path, tokenizer_config, eos_token_ids=config.get("eos_token_id", None)
     )
@@ -727,6 +845,7 @@ def sharded_load(
     *,
     tokenizer_config: Optional[Dict[str, Any]] = None,
     trust_remote_code: bool = False,
+    eager_dispatch: Optional[bool] = None,
 ):
     # Get model path with everything but weight safetensors
     model_path = _download(
@@ -823,6 +942,10 @@ def sharded_load(
 
     # Synchronize processes to avoid timeout
     mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
+    if eager_dispatch is None:
+        eager_dispatch = EAGER_DISPATCH_ON_START
+    if eager_dispatch:
+        set_eager_dispatch(model, True)
     if return_config:
         return model, tokenizer, config
     else:
