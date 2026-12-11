@@ -22,8 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import fused  # noqa: E402
-import single_dispatch as sd  # noqa: E402
+import fused
+import single_dispatch as sd
 
 
 def main():

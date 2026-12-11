@@ -32,7 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import fused  # noqa: E402
+import fused
 
 
 def timeit(fn, reps, inner=20):
@@ -125,7 +125,6 @@ def main():
             rows_out.append(rec)
             print(f"{r:>4} {kind:8s} {u:>8} " + " ".join(f"{t[n] * 1e3:>9.3f}" for n, _ in variants)
                   + f" {t['stock'] / t[best]:>10.2f}x {rec['stock_GBps']:>10.1f} {rec['best_GBps']:>8.1f}")
-    # host-side cost per call: if a variant's GPU time is below this, it is CPU-bound
     x = mx.random.normal((1, 8, H)).astype(dtype)
     xi = mx.array(np.stack([rng.choice(E, K, replace=False) for _ in range(8)]).astype(np.uint32)).reshape(1, 8, K)
     print("\nhost (CPU) time to dispatch one call at 8 rows, per layer:")

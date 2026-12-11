@@ -55,7 +55,7 @@ TG = 32 * NSG
 N_CTR = 68
 SPIN_LIMIT = 1 << 24
 PERSIST = int(os.environ.get("FUSED_PERSIST", "80"))
-LAST_CTR = {}          # last counter buffer per variant, for checking the error flag
+LAST_CTR = {}
 
 _HEADER = r"""
 #include <metal_simdgroup_matrix>
@@ -81,15 +81,12 @@ inline void sd_lane_coords(threadgroup float* probe, uint lane,
     k1 = pe1 >> 3; n1 = pe1 & 7;
 }
 
-// ---- handoff primitives -------------------------------------------------
-// publish: every thread's prior device writes become visible, then one atomic add
 inline void sd_publish(device atomic_int* c, uint tid) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) atomic_fetch_add_explicit(c, 1, memory_order_relaxed);
 }
 
-// wait until *c >= target (bounded), then every thread fences before reading
 inline void sd_wait(device atomic_int* c, int target, device atomic_int* err, uint tid) {
     if (tid == 0) {
         uint spins = 0;
@@ -101,7 +98,6 @@ inline void sd_wait(device atomic_int* c, int target, device atomic_int* err, ui
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 }
 
-// ---- phase 1: prep ------------------------------------------------------
 template <typename XT, typename IT>
 inline void sd_prep(int item, const device XT* x, const device IT* idx, int R, int H, int P,
                     device float* xa, device int* tbl,
@@ -145,9 +141,6 @@ inline void sd_prep(int item, const device XT* x, const device IT* idx, int R, i
     }
 }
 
-// ---- phases 2 and 3: one 8-output tile, split-K over the NSG simdgroups ----
-// MODE 0: gate_up (A = xa rows, writes silu(g)*u into hg in permuted order)
-// MODE 1: down    (A = this slot's hg rows, writes y)
 template <int MODE, int BITS, int GS, int NSG, typename ST, typename OT>
 inline void sd_tile(int slot, int o0, const device int* tbl, int K, int IN, int OUT,
                     const device float* A_base,
@@ -173,7 +166,7 @@ inline void sd_tile(int slot, int o0, const device int* tbl, int K, int IN, int 
     const size_t row1 = (size_t)e * (size_t)OUT + (size_t)(o0 + n1);
     const device uint32_t* w00 = wq0 + row0 * WPR;
     const device uint32_t* w01 = wq0 + row1 * WPR;
-    const device uint32_t* w10 = wq1 + row0 * WPR;   // MODE 0 only (up_proj)
+    const device uint32_t* w10 = wq1 + row0 * WPR;
     const device uint32_t* w11 = wq1 + row1 * WPR;
     const device float* Ap = (MODE == 0) ? A_base : A_base + (size_t)slot * 8 * (size_t)IN;
 
@@ -221,7 +214,7 @@ inline void sd_tile(int slot, int o0, const device int* tbl, int K, int IN, int 
     if (tid < 64) {
         float v0 = 0.0f, v1 = 0.0f;
         for (int s = 0; s < NSG; s++) { v0 += Cs[(s * 2 + 0) * 64 + tid]; v1 += Cs[(s * 2 + 1) * 64 + tid]; }
-        const int r  = (int)tid >> 3;       // MODE 0: activation row; MODE 1: i-th pair of the slot
+        const int r  = (int)tid >> 3;
         const int nn = (int)tid & 7;
         if (MODE == 0) {
             const int o  = o0 + nn;
@@ -235,7 +228,7 @@ inline void sd_tile(int slot, int o0, const device int* tbl, int K, int IN, int 
             y[(size_t)pr[r] * (size_t)OUT + (size_t)(o0 + nn)] = static_cast<OT>(v0);
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);   // Cs is reused by the next item
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 """
 
@@ -271,7 +264,6 @@ _BODY = r"""
     device atomic_int* err = ctr + CTR_ERROR;
 
     if (VARIANT == 0) {
-        // ---- v8: ordered work queue, per-expert ready flags ----
         if (tid == 0) item_sh = atomic_fetch_add_explicit(ctr + CTR_QUEUE, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int item = item_sh;
@@ -298,10 +290,6 @@ _BODY = r"""
             }
         }
     } else if (VARIANT == 2) {
-        // ---- v10: v8 with a lagged slot-major claim order ----
-        // claim order after prep: gu(0) | gu(1) down(0) | gu(2) down(1) | ... | down(SLOTS-1)
-        // so down(s) is claimed only after gu(s+1), giving gu(s) time to finish
-        // (fewer threadgroups spinning). Down still waits only on lower-numbered items.
         if (tid == 0) item_sh = atomic_fetch_add_explicit(ctr + CTR_QUEUE, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int item = item_sh;
@@ -336,7 +324,6 @@ _BODY = r"""
             }
         }
     } else {
-        // ---- v9: NP persistent threadgroups, global barrier between phases ----
         for (int item = (int)tg; item < N1; item += NP) {
             sd_prep(item, x, idx, R, H, P, xa, tbl, t_e, t_first, slot_e, tid, TGS);
         }

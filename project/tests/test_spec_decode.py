@@ -46,7 +46,6 @@ def check_routing_and_tags(target, draft, prompts):
         rows = r["k"] + 1
         for _, idx, _, _ in r["calls"]:
             assert idx.shape[-2] == rows
-    # independent check: router top-k for layer 0 on a fresh prefill must match the log
     common.REC.enabled = True
     cache = common.new_cache(target)
     target(mx.array(prompts[0][:8], mx.uint32)[None], cache=cache)
@@ -79,7 +78,6 @@ def check_run_and_dump(target, draft, prompts):
         assert all(p["matches_greedy"] for p in summary["per_prompt"])
         files = os.listdir(os.path.join(d, "trace", "rounds"))
         L = summary["facts"]["num_moe_layers"]
-        # x, idx, y, y32 per layer per round
         assert len(files) == 2 * L * 4, f"expected {2 * L * 4} round files, got {len(files)}"
         meta = open(os.path.join(d, "trace", "meta.txt")).read()
         assert "rounds 0:" in meta, meta
@@ -88,8 +86,8 @@ def check_run_and_dump(target, draft, prompts):
 
 if __name__ == "__main__":
     target = tiny_qwen3_moe()
-    draft_dense = perturbed_copy(tiny_qwen3_moe, scale=0.01)  # same arch, noisy
-    draft_moe = tiny_granite_moe()  # a MoE draft must not be logged
+    draft_dense = perturbed_copy(tiny_qwen3_moe, scale=0.01)
+    draft_moe = tiny_granite_moe()
     prompts = random_prompts(3)
 
     check_matches_greedy(target, draft_dense, prompts)

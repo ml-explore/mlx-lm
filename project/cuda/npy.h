@@ -1,4 +1,3 @@
-// Minimal .npy reader (format versions 1-3, little-endian, C order only).
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -8,7 +7,7 @@
 #include <vector>
 
 struct Npy {
-  std::string descr;           // e.g. "<f4", "<i4", "<u4"
+  std::string descr;
   std::vector<int64_t> shape;
   std::vector<char> data;
   size_t count() const {

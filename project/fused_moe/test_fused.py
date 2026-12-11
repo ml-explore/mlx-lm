@@ -22,9 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import fused  # noqa: E402
-from test_logic import make_module, routing  # noqa: E402
-from trace_format import fp32_expert_output  # noqa: E402
+import fused
+from test_logic import make_module, routing
+from trace_format import fp32_expert_output
 
 
 def compare(got, ref):
@@ -35,8 +35,6 @@ def compare(got, ref):
     return rel, cos
 
 
-# half-precision variants (v11: half inputs, float accumulate; v11h: all half).
-# Tolerance: casting the result to bf16 alone costs ~2e-3, so 5e-3 is "as accurate as the model's own output".
 HALF = [v for v in ("v11", "v11h", "v12") if v in __import__("os").environ.get("HALF_VARIANTS", "v11").split(",")]
 HALF_TOL = 5e-3
 ONLY_HALF = False
@@ -73,7 +71,6 @@ def main():
                 if ONLY_HALF:
                     variants = [v for v in variants if v in fused._HALF_VARIANTS]
                 for v in variants:
-                    # compare the float32 result: casting to bf16 alone costs ~2e-3
                     got = fused.distinct_switch_glu(mod, x, xi, out_dtype=mx.float32, variant=v)
                     mx.eval(got, ref32, stock)
                     assert got.shape == stock.shape, (got.shape, stock.shape)

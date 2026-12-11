@@ -114,7 +114,7 @@ def distinct_switch_glu_v1(x, idx, gate, up, down, KC=64, NSG=4):
             acc = np.zeros((8, 8), np.float32)
             for kc in range(0, IN, KC):
                 Bs = stage(proj, e, o0, kc, IN)
-                acc += A[:, kc:kc + KC] @ Bs.T      # 8 rows x 8 outputs
+                acc += A[:, kc:kc + KC] @ Bs.T
             C[:, o0:o0 + 8] = acc
         return C
 
@@ -125,10 +125,10 @@ def distinct_switch_glu_v1(x, idx, gate, up, down, KC=64, NSG=4):
     for slot, (e, pairs) in enumerate(table):
         Cg = tiles(gate, e, xa, H, I)
         Cu = tiles(up, e, xa, H, I)
-        for i, p in enumerate(pairs):        # keep only rows routed to e
+        for i, p in enumerate(pairs):
             r = p // K
             hg[slot * 8 + i] = (Cg[r] / (1.0 + np.exp(-Cg[r]))) * Cu[r]
-        ha = np.nan_to_num(hg[slot * 8: slot * 8 + 8])   # unrouted rows are don't-care
+        ha = np.nan_to_num(hg[slot * 8: slot * 8 + 8])
         Cd = tiles(down, e, ha, I, H)
         for i, p in enumerate(pairs):
             y[p] = Cd[i]

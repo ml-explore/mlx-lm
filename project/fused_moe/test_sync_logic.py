@@ -39,13 +39,13 @@ def sim_v8(work, nprep, nt1, resident, rng):
     launched, running, finished = 0, [], 0
     order_ok = True
     for _ in range(50 * n + 1000):
-        while launched < n and len(running) < resident:   # in-order launch
+        while launched < n and len(running) < resident:
             running.append({"item": None})
             launched += 1
         if finished == n:
             return True, order_ok
         tg = rng.choice(running)
-        if tg["item"] is None:                              # claim from the queue
+        if tg["item"] is None:
             tg["item"] = queue
             queue += 1
             continue
@@ -54,12 +54,12 @@ def sim_v8(work, nprep, nt1, resident, rng):
             prep_done += 1
         elif kind == "gate_up":
             if prep_done < nprep:
-                continue                                    # spin
+                continue
             ready[s] = ready.get(s, 0) + 1
             done_gu.add(tg["item"])
         else:
             if prep_done < nprep or ready.get(s, 0) < nt1:
-                continue                                    # spin
+                continue
             order_ok &= ready[s] == nt1
         running.remove(tg)
         finished += 1
@@ -78,14 +78,13 @@ def sim_v9(work, nprep, n_gu, np_, resident, rng):
         if not running and launched == np_:
             return True
         tg = rng.choice(running)
-        if tg["waiting"]:                                   # spin at the barrier
+        if tg["waiting"]:
             if arrivals >= np_ * tg["phase"]:
                 tg["waiting"] = False
             continue
         if tg["phase"] == 3:
             running.remove(tg)
             continue
-        # do this threadgroup's share of the phase, then arrive at the barrier
         tg["phase"] += 1
         if tg["phase"] < 3:
             arrivals += 1
@@ -96,7 +95,6 @@ def sim_v9(work, nprep, n_gu, np_, resident, rng):
 
 def main():
     rng = random.Random(0)
-    # Granite at 8 rows: 96 prep chunks, 40 slots, 64 gate_up and 192 down tiles per slot
     shapes = [(96, 40, 64, 192), (128, 64, 96, 256), (8, 3, 4, 6)]
     for nprep, slots, nt1, nt2 in shapes:
         work = items(nprep, slots, nt1, nt2)

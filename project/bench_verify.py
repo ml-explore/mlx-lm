@@ -58,7 +58,6 @@ def verify_latency(target, contexts, max_rows, reps, L, top_k):
                 return out
             return f
 
-        # warm up shapes, then interleave row counts so drift hits all equally
         for r in range(1, max_rows + 1):
             common.sync_time(fwd(r))
             common.trim(cache, r)
@@ -70,7 +69,6 @@ def verify_latency(target, contexts, max_rows, reps, L, top_k):
             common.trim(cache, r)
             times[r].append(t)
 
-        # one recorded, untimed pass per r for distinct experts and inputs
         for r in range(1, max_rows + 1):
             REC.enabled, REC.capture_tensors = True, True
             target(rows_all[:r][None], cache=cache)
@@ -159,7 +157,6 @@ def run(target, prompts, args):
     L = facts["num_moe_layers"]
     bpe = facts["bytes_per_expert"]
 
-    # continuation = target's own greedy output, so rows look like accepted drafts
     from spec_decode import greedy_baseline
 
     contexts = []

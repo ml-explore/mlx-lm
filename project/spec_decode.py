@@ -43,13 +43,12 @@ def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None)
     tcache, dcache = common.new_cache(target), common.new_cache(draft)
     draft_y = common.prefill(draft, dcache, ids)
     y = common.prefill(target, tcache, ids)
-    ctx = len(ids) - 1  # tokens already in the target cache
+    ctx = len(ids) - 1
 
     out = []
     while len(out) < max_tokens:
         k = min(num_draft, max_tokens - len(out))
 
-        # Draft k tokens autoregressively.
         mx.synchronize()
         td = time.perf_counter()
         dtoks, dprobs = [], []
@@ -70,13 +69,12 @@ def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None)
         mx.synchronize()
         draft_s = time.perf_counter() - td
 
-        # Verify all k+1 rows in one target pass, recording routing.
         REC.enabled = True
         mx.synchronize()
         t0 = time.perf_counter()
         logits = target(verify_in[None], cache=tcache)[0]
         ttoks = mx.argmax(logits, axis=-1)
-        calls = REC.take()  # evaluates routing (and tensors) with the logits
+        calls = REC.take()
         mx.eval(ttoks)
         mx.synchronize()
         verify_s = time.perf_counter() - t0
@@ -106,8 +104,6 @@ def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None)
                 )
             )
 
-        # Rewind exactly as mlx_lm does: the target keeps y + n drafts; the
-        # draft never processed its last drafted token.
         common.trim(tcache, k - n)
         common.trim(dcache, max(k - n - 1, 0))
         ctx += n + 1
@@ -183,7 +179,7 @@ def run(target, draft, tok, args, prompts=None):
 
     if args.dump_layers == "all":
         dump_layers = None
-    elif args.dump_layers == "auto":  # first, middle, last: keeps the trace small
+    elif args.dump_layers == "auto":
         dump_layers = {0, L // 2, L - 1}
     else:
         dump_layers = {int(s) for s in args.dump_layers.split(",")}

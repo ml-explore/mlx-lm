@@ -41,13 +41,10 @@ import math
 
 import mlx.core as mx
 
-NSG = 8           # simdgroups (= output neurons) per threadgroup
-TG = 32 * NSG     # threads per threadgroup
-MAX_PAIRS = TG    # task table lives in one threadgroup: rows * top_k <= 256
+NSG = 8
+TG = 32 * NSG
+MAX_PAIRS = TG
 
-# ---------------------------------------------------------------------------
-# Metal source. INPUT_ROW_BASE / STORE are filled in per kernel.
-# ---------------------------------------------------------------------------
 
 _TABLE = r"""
     const uint tid  = thread_position_in_threadgroup.x;
@@ -55,13 +52,12 @@ _TABLE = r"""
     const uint lane = tid & 31u;
     const uint sg   = tid >> 5;
 
-    const int IN  = dims[0];   // input dim of this projection
-    const int OUT = dims[1];   // output dim
-    const int K   = dims[2];   // top-k
-    const int P   = dims[3];   // pairs = rows * K
-    const int NT  = dims[4];   // tiles per slot = ceil(OUT / NSG)
+    const int IN  = dims[0];
+    const int OUT = dims[1];
+    const int K   = dims[2];
+    const int P   = dims[3];
+    const int NT  = dims[4];
 
-    // ---- task table: distinct experts in order of first appearance ----
     threadgroup int t_e[256];
     threadgroup int t_first[256];
     threadgroup int slot_e[256];
@@ -88,20 +84,20 @@ _TABLE = r"""
     for (int q = 0; q < P; q++) nslots += t_first[q];
 
     const int slot = (int)tg / NT;
-    const int o    = ((int)tg % NT) * NSG + (int)sg;   // this simdgroup's output neuron
-    if (slot >= nslots || o >= OUT) return;            // no barriers after this point
+    const int o    = ((int)tg % NT) * NSG + (int)sg;
+    if (slot >= nslots || o >= OUT) return;
 
     const int e = slot_e[slot];
-    int pr[MAXR];                                      // pairs routed to expert e
+    int pr[MAXR];
     int cnt = 0;
     for (int q = 0; q < P; q++) {
         if (t_e[q] == e && cnt < MAXR) { pr[cnt] = q; cnt++; }
     }
 
-    constexpr int  PER  = 32 / BITS;                   // values per uint32
+    constexpr int  PER  = 32 / BITS;
     constexpr uint MASK = (1u << BITS) - 1u;
-    const int WPR = IN / PER;                          // uint32 words per weight row
-    const int GPR = IN / GS;                           // quant groups per weight row
+    const int WPR = IN / PER;
+    const int GPR = IN / GS;
     const size_t wrow = (size_t)e * (size_t)OUT + (size_t)o;
 """
 
@@ -193,22 +189,6 @@ _DOWN = _TABLE + r"""
     }
 """
 
-# ---------------------------------------------------------------------------
-# v1: simdgroup-matrix tiles (rows <= 8)
-#
-# v0 is load-bound: every (row, output) dot product re-reads all IN activations
-# one scalar at a time. v1 makes each simdgroup compute an 8-output x 8-row
-# tile with Apple's 8x8 simdgroup matrix multiply-accumulate:
-#   A = 8 rows of activations (loaded straight from device memory as 8x8 blocks)
-#   B = 8 x KC dequantized weights of this expert, staged in threadgroup memory
-# Each weight word is dequantized exactly once per call (weights stay read-once),
-# and activations are shared by 8 outputs.
-#
-# Kernel 1 multiplies ALL rows (padded to 8) by expert e's weights and keeps
-# only the rows routed to e: the extra MMA work is cheap, and it needs no
-# gather. It writes h in an expert-grouped layout hg[slot*8 + i, :] (i = i-th
-# pair routed to that expert) so kernel 2 can load its A blocks contiguously.
-# ---------------------------------------------------------------------------
 
 _HEADER_V1 = r"""
 #include <metal_simdgroup_matrix>
@@ -225,7 +205,7 @@ _TABLE_V1 = r"""
     const int OUT = dims[1];
     const int K   = dims[2];
     const int P   = dims[3];
-    const int NT  = dims[4];   // tiles per slot = ceil(OUT / (8 * NSG))
+    const int NT  = dims[4];
 
     threadgroup int t_e[64];
     threadgroup int t_first[64];
@@ -251,8 +231,8 @@ _TABLE_V1 = r"""
     for (int q = 0; q < P; q++) nslots += t_first[q];
 
     const int slot = (int)tg / NT;
-    const int o0   = (((int)tg % NT) * NSG + (int)sg) * 8;   // first of this simdgroup's 8 outputs
-    if (slot >= nslots || o0 >= OUT) return;                  // only simdgroup barriers below
+    const int o0   = (((int)tg % NT) * NSG + (int)sg) * 8;
+    if (slot >= nslots || o0 >= OUT) return;
 
     const int e = slot_e[slot];
     int pr[8];
@@ -263,12 +243,12 @@ _TABLE_V1 = r"""
 
     constexpr int  PER  = 32 / BITS;
     constexpr uint MASK = (1u << BITS) - 1u;
-    constexpr int  VPL  = KC / 4;          // weight values each lane dequantizes per chunk
-    constexpr int  WPL  = VPL / PER;       // uint32 words each lane loads per chunk
+    constexpr int  VPL  = KC / 4;
+    constexpr int  WPL  = VPL / PER;
     const int WPR = IN / PER;
     const int GPR = IN / GS;
-    const int n    = (int)(lane >> 2);     // which of the 8 outputs this lane stages
-    const int part = (int)(lane & 3u);     // which quarter of the KC-wide chunk
+    const int n    = (int)(lane >> 2);
+    const int part = (int)(lane & 3u);
     const size_t wrow = (size_t)e * (size_t)OUT + (size_t)(o0 + n);
 """
 
@@ -317,8 +297,8 @@ _GATE_UP_V1 = _TABLE_V1 + r"""
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int j = (int)lane; j < 64; j += 32) {
-        const int r  = j >> 3;    // activation row
-        const int nn = j & 7;     // output within the tile
+        const int r  = j >> 3;
+        const int nn = j & 7;
         for (int i = 0; i < 8; i++) {
             if (i < cnt && pr[i] / K == r) {
                 const float g = Cs[sg][0][j];
@@ -336,7 +316,7 @@ _DOWN_V1 = _TABLE_V1 + r"""
 
     const device uint32_t* wd = wq_d + wrow * WPR;
     const size_t srow = wrow * GPR;
-    const device float* ha = hg + (size_t)slot * 8 * (size_t)IN;   // this expert's 8 h rows
+    const device float* ha = hg + (size_t)slot * 8 * (size_t)IN;
 
     simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 A;
@@ -365,7 +345,7 @@ _DOWN_V1 = _TABLE_V1 + r"""
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int j = (int)lane; j < 64; j += 32) {
-        const int i  = j >> 3;    // i-th pair routed to this expert
+        const int i  = j >> 3;
         const int nn = j & 7;
         if (i < cnt) {
             y[(size_t)pr[i] * (size_t)OUT + (size_t)(o0 + nn)] = Cs[sg][j];
@@ -373,28 +353,6 @@ _DOWN_V1 = _TABLE_V1 + r"""
     }
 """
 
-# ---------------------------------------------------------------------------
-# v2: weights dequantized straight into simdgroup-matrix registers
-#
-# v1 writes every dequantized weight to threadgroup memory as a float (8x the
-# 4-bit weight bytes) and reads it back with simdgroup_load; that traffic, not
-# DRAM, capped it at ~200 GB/s. v2 skips threadgroup memory for weights: each
-# lane fills its own two elements of the 8x8 B matrix in registers
-# (thread_elements()).
-#
-# To make each lane's values come from whole packed words, the 8 columns of
-# every 8x8 tile are taken with a stride of 8 inside each 64-column block:
-#   tile t, matrix column k  <->  input column kc + 8*k + t
-# so across the 8 tiles of a block, element (k, n) walks columns kc+8k .. kc+8k+7,
-# which is exactly one 32-bit word (4-bit) or two (8-bit). Activations are
-# permuted the same way once on the host side (x is tiny), and kernel 1 writes
-# h in that permuted order so kernel 2 can use it directly. The sum over k is
-# unchanged by the reordering, and the math stays float32.
-#
-# Which (row, col) of the 8x8 matrix a lane holds is not documented, so each
-# simdgroup measures it at start: load a matrix whose entries are their own
-# positions and read back thread_elements().
-# ---------------------------------------------------------------------------
 
 _TASK_V2 = r"""
     const uint tid  = thread_position_in_threadgroup.x;
@@ -434,7 +392,7 @@ _TASK_V2 = r"""
 
     const int slot = (int)tg / NT;
     const int o0   = (((int)tg % NT) * NSG + (int)sg) * 8;
-    if (slot >= nslots || o0 >= OUT) return;                  // only simdgroup barriers below
+    if (slot >= nslots || o0 >= OUT) return;
 
     const int e = slot_e[slot];
     int pr[8];
@@ -443,7 +401,6 @@ _TASK_V2 = r"""
         if (t_e[q] == e && cnt < 8) { pr[cnt] = q; cnt++; }
     }
 
-    // which two elements of an 8x8 simdgroup matrix this lane holds
     probe[sg][lane] = (float)lane;
     probe[sg][lane + 32] = (float)(lane + 32);
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -451,12 +408,12 @@ _TASK_V2 = r"""
     simdgroup_load(Pm, &probe[sg][0], 8);
     const int pe0 = (int)Pm.thread_elements()[0];
     const int pe1 = (int)Pm.thread_elements()[1];
-    const int k0 = pe0 >> 3, n0 = pe0 & 7;     // element 0: B row k0 (input), col n0 (output)
+    const int k0 = pe0 >> 3, n0 = pe0 & 7;
     const int k1 = pe1 >> 3, n1 = pe1 & 7;
 
     constexpr int  PER  = 32 / BITS;
     constexpr uint MASK = (1u << BITS) - 1u;
-    constexpr int  WPE  = 8 / PER;             // words per element per 64-column block
+    constexpr int  WPE  = 8 / PER;
     const int WPR = IN / PER;
     const int GPR = IN / GS;
     const size_t row0 = (size_t)e * (size_t)OUT + (size_t)(o0 + n0);
@@ -515,7 +472,7 @@ _GATE_UP_V2 = _TASK_V2 + r"""
         const int r  = j >> 3;
         const int nn = j & 7;
         const int o  = o0 + nn;
-        const int op = (o & ~63) + (o & 7) * 8 + ((o & 63) >> 3);   // permuted column of h
+        const int op = (o & ~63) + (o & 7) * 8 + ((o & 63) >> 3);
         for (int i = 0; i < 8; i++) {
             if (i < cnt && pr[i] / K == r) {
                 const float g = Cs[sg][0][j];
@@ -570,25 +527,13 @@ _DOWN_V2 = _TASK_V2 + r"""
     }
 """
 
-# ---------------------------------------------------------------------------
-# v3: v2 + split-K + software pipelining
-#
-# v2 gives each simdgroup its own 8 outputs and walks all IN columns serially,
-# one dependent load per 64-column block; at 2-8 rows there are too few
-# simdgroups to hide memory latency, so it streams ~210 GB/s vs stock's ~260-310.
-# v3: the NSG simdgroups of a threadgroup share ONE 8-output tile and split the
-# input columns (block b goes to simdgroup b % NSG), so there are NSG x more
-# independent streams in flight; partial 8x8 sums are added through
-# threadgroup memory at the end. Each simdgroup also loads the next block's
-# weights and scales before doing the current block's matrix multiplies.
-# ---------------------------------------------------------------------------
 
 _TASK_V3 = _TASK_V2.replace(
     "const int o0   = (((int)tg % NT) * NSG + (int)sg) * 8;",
-    "const int o0   = ((int)tg % NT) * 8;                     // whole threadgroup: one tile",
+    "const int o0   = ((int)tg % NT) * 8;",
 ).replace(
-    "if (slot >= nslots || o0 >= OUT) return;                  // only simdgroup barriers below",
-    "if (slot >= nslots || o0 >= OUT) return;                  // uniform across the threadgroup",
+    "if (slot >= nslots || o0 >= OUT) return;",
+    "if (slot >= nslots || o0 >= OUT) return;",
 )
 
 _GATE_UP_V3 = _TASK_V3 + r"""
@@ -606,7 +551,7 @@ _GATE_UP_V3 = _TASK_V3 + r"""
     simdgroup_float8x8 Bu;
 
     const int NB = IN / 64;
-    uint ng0[WPE], ng1[WPE], nu0[WPE], nu1[WPE];      // next block's words
+    uint ng0[WPE], ng1[WPE], nu0[WPE], nu1[WPE];
     float nsg0 = 0, nbg0 = 0, nsg1 = 0, nbg1 = 0, nsu0 = 0, nbu0 = 0, nsu1 = 0, nbu1 = 0;
 
     int b = (int)sg;
@@ -629,7 +574,7 @@ _GATE_UP_V3 = _TASK_V3 + r"""
         const float sg0 = nsg0, bg0 = nbg0, sg1 = nsg1, bg1 = nbg1;
         const float su0 = nsu0, bu0 = nbu0, su1 = nsu1, bu1 = nbu1;
 
-        const int bn = b + NSG;                      // prefetch the next block
+        const int bn = b + NSG;
         if (bn < NB) {
             const int c0 = bn * 64 + 8 * k0;
             const int c1 = bn * 64 + 8 * k1;
@@ -731,22 +676,6 @@ _DOWN_V3 = _TASK_V3 + r"""
     }
 """
 
-# ---------------------------------------------------------------------------
-# v4 / v5: task table built ONCE per call
-#
-# v0-v3 rebuild the "distinct experts -> pairs" table inside every
-# threadgroup (O(P^2) loops + 3 threadgroup barriers), and the host must
-# launch min(P, E) slots because it cannot know how many experts are distinct
-# without a GPU->CPU sync. So the overhead grows with rows even when the
-# work does not (8 rows, "same" routing: 56 of 64 slots are empty but still
-# build the table). v4/v5 run a one-threadgroup kernel that writes the table
-# to memory; the main kernels read their slot and exit at once if it is empty.
-#   tbl[0]                 number of distinct experts (slots in use)
-#   tbl[1 + s]             expert of slot s
-#   tbl[65 + s]            pairs routed to it (<= 8)
-#   tbl[129 + 8*s + i]     i-th pair index p = row*K + k
-# v4 = v2's compute body, v5 = v3's (split-K + prefetch).
-# ---------------------------------------------------------------------------
 
 _TABLE_KERNEL = r"""
     const uint tid = thread_position_in_threadgroup.x;
@@ -825,25 +754,14 @@ _TASK_TBL = r"""
     const size_t row1 = (size_t)e * (size_t)OUT + (size_t)(o0 + n1);
 """
 
-_O0_V2 = "const int o0 = (((int)tg % NT) * NSG + (int)sg) * 8;   // each simdgroup: own 8 outputs"
-_O0_V3 = "const int o0 = ((int)tg % NT) * 8;                     // whole threadgroup: one tile"
+_O0_V2 = "const int o0 = (((int)tg % NT) * NSG + (int)sg) * 8;"
+_O0_V3 = "const int o0 = ((int)tg % NT) * 8;"
 
 _GATE_UP_V4 = _TASK_TBL.replace("O0_LINE", _O0_V2) + _GATE_UP_V2[len(_TASK_V2):]
 _DOWN_V4 = _TASK_TBL.replace("O0_LINE", _O0_V2) + _DOWN_V2[len(_TASK_V2):]
 _GATE_UP_V5 = _TASK_TBL.replace("O0_LINE", _O0_V3) + _GATE_UP_V3[len(_TASK_V3):]
 _DOWN_V5 = _TASK_TBL.replace("O0_LINE", _O0_V3) + _DOWN_V3[len(_TASK_V3):]
 
-# ---------------------------------------------------------------------------
-# v6 / v7: 3 GPU operations per layer
-#
-# v4 runs ~7 small GPU operations per layer (cast to float32, pad to 8 rows,
-# permute columns, cast indices, table, gate_up, down, cast back to bf16);
-# stock runs ~4-5. At 32-48 layers the extra launches cost ~0.5 ms per
-# verify pass. v6/v7: one "prep" kernel builds the task table (threadgroup 0)
-# AND writes the padded, permuted float32 activations (all threads); the
-# router's indices are read as they are; the down kernel writes the model
-# dtype directly. v6 = v4's compute, v7 = v5's (split-K).
-# ---------------------------------------------------------------------------
 
 _PREP_KERNEL = r"""
     const uint gid = thread_position_in_grid.x;
@@ -852,11 +770,10 @@ _PREP_KERNEL = r"""
     const int R = dims[0];
     const int H = dims[1];
     const int P = dims[2];
-    threadgroup int t_e[64];          // threadgroup arrays must be declared at kernel scope
+    threadgroup int t_e[64];
     threadgroup int t_first[64];
     threadgroup int slot_e[64];
 
-    // padded + permuted float32 activations: xa[r][blk*64 + t*8 + k] = x[r][blk*64 + k*8 + t]
     if ((int)gid < 8 * H) {
         const int r = (int)gid / H;
         const int c = (int)gid % H;
@@ -905,19 +822,6 @@ _GATE_UP_V6, _GATE_UP_V7 = _GATE_UP_V4, _GATE_UP_V5
 _DOWN_V6 = _out_typed(_DOWN_V4, "y[(size_t)pr[i] * (size_t)OUT + (size_t)(o0 + nn)] = Cs[sg][j];")
 _DOWN_V7 = _out_typed(_DOWN_V5, "y[(size_t)pr[i] * (size_t)OUT + (size_t)(o0 + ((int)tid & 7))] = v;")
 
-# ---------------------------------------------------------------------------
-# v11 / v11h: v7 in half precision
-#
-# v7 converts activations to float32 and multiplies float32 8x8 tiles; every
-# weight is dequantized (s*q + b) in float32. v11 keeps v7's structure (prep +
-# split-K gate_up + split-K down, 3 operations) but stores the activations
-# (xa) and the gate/up output (hg) as half, dequantizes in half, and feeds
-# half tiles to the matrix unit: half the bytes for xa/hg, half-width
-# dequant arithmetic, and half-precision MMA. Accumulators stay float32 in
-# v11 (mixed precision); v11h accumulates in half too (fallback if the
-# Metal compiler refuses mixed-type simdgroup_multiply_accumulate).
-# Accuracy: ~1e-3 relative, the same order as casting the result to bf16.
-# ---------------------------------------------------------------------------
 
 def _to_half(src):
     reps = [
@@ -963,21 +867,6 @@ _HEADER_V11 = _HEADER_V1 + "#define MT half\n#define CT float\n"
 _HEADER_V11H = _HEADER_V1 + "#define MT half\n#define CT half\n"
 _HALF_VARIANTS = ("v11", "v11h", "v12")
 
-# ---------------------------------------------------------------------------
-# v12: v11 + scale/bias applied once per 64-column block (gate/up only)
-#
-# v7/v11 dequantize every weight (s*q + b) before it enters the 8x8 tile.
-# Within one quantization group the scale s and bias b are constant for an
-# output row, so for a block of 64 columns (one group when group_size = 64):
-#     sum_c x_c * (s*q_c + b) = s * (sum_c x_c * q_c) + b * (sum_c x_c)
-# v12 multiplies RAW q values (exact small integers in half) into a per-block
-# accumulator Q, then folds Cg += s*Q + b*xsum once per block. xsum (per row,
-# per block) is computed once by the prep kernel. Per weight: one int->half
-# convert instead of convert + multiply + add. Scales stay float32.
-# Needs group_size % 64 == 0 (scale constant across a 64-column block).
-# The down projection keeps v11's per-weight dequantization: its input (h) is
-# produced across many threadgroups, so its block sums are not free.
-# ---------------------------------------------------------------------------
 
 def _fold_gate_up(src):
     """v7 gate_up source -> v12: half A/B tiles, raw-q B, per-block fold."""
@@ -999,8 +888,6 @@ def _fold_gate_up(src):
         ("simdgroup_multiply_accumulate(Cg, A, Bg, Cg);", "simdgroup_multiply_accumulate(Qg, A, Bg, Qg);"),
         ("simdgroup_multiply_accumulate(Cu, A, Bu, Cu);\n        }\n    }\n",
          "simdgroup_multiply_accumulate(Qu, A, Bu, Qu);\n        }\n"
-         "        // fold: accumulator element [j] sits at (row r = kj, output n = nj),\n"
-         "        // and row0/row1's scales are exactly those outputs' scales\n"
          "        const float xs0 = xs[k0 * NB + b];\n"
          "        const float xs1 = xs[k1 * NB + b];\n"
          "        Cg.thread_elements()[0] += sg0 * Qg.thread_elements()[0] + bg0 * xs0;\n"
@@ -1020,8 +907,7 @@ _GATE_UP_V12 = _fold_gate_up(_GATE_UP_V7)
 _DOWN_V12 = _DOWN_V11
 _PREP_KERNEL_FOLD = _PREP_KERNEL_HALF.replace(
     "    if (tg == 0) {",
-    """    // per-row, per-64-column-block sums of the half-rounded activations (for v12's fold)
-    if ((int)gid < 8 * (H / 64)) {
+    """    if ((int)gid < 8 * (H / 64)) {
         const int NBk = H / 64;
         const int r = (int)gid / NBk;
         const int blk = (int)gid % NBk;
@@ -1035,9 +921,9 @@ _PREP_KERNEL_FOLD = _PREP_KERNEL_HALF.replace(
     if (tg == 0) {""", 1)
 assert _PREP_KERNEL_FOLD != _PREP_KERNEL_HALF
 
-NSG_V1 = 4          # simdgroups per threadgroup in v1 (each owns 8 outputs)
+NSG_V1 = 4
 TG_V1 = 32 * NSG_V1
-KC_V1 = 64          # input columns staged per step
+KC_V1 = 64
 
 _kernels = {}
 
@@ -1287,7 +1173,7 @@ def _distinct_v45(mod, x, indices, v):
         output_shapes=[(1 + 64 + 64 + 64 * 8,)],
         output_dtypes=[mx.int32],
     )
-    per_tg = 8 * NSG_V1 if v == "v4" else 8           # outputs per threadgroup
+    per_tg = 8 * NSG_V1 if v == "v4" else 8
     nt1 = math.ceil(I / per_tg)
     (hg,) = k[f"gate_up_{v}"](
         inputs=[xa, tbl, g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, _dims(H, I, K, P, nt1)],
@@ -1313,7 +1199,7 @@ def _distinct_v67(mod, x, indices, v, out_dtype, nsg=None):
     """3 GPU operations: prep (table + activations), gate_up, down (writes out_dtype)."""
     nsg = nsg or HOT_NSG
     if v == "v6":
-        nsg = NSG_V1                     # v6 tiles depend on NSG; only the split-K versions are swept
+        nsg = NSG_V1
     tg = 32 * nsg
     half = v in _HALF_VARIANTS
     k = _get_half_kernels(v) if half else _get_kernels()
@@ -1424,7 +1310,7 @@ def _distinct_v3(mod, x, indices):
     slots = min(P, E)
     xa = _perm64(_pad8(xr))
 
-    nt1 = I // 8                                   # one 8-output tile per threadgroup
+    nt1 = I // 8
     (hg,) = k["gate_up_v3"](
         inputs=[xa, idx, g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, _dims(H, I, K, P, nt1)],
         template=[("BITS", g.bits), ("GS", g.group_size), ("NSG", NSG_V1)],
@@ -1675,27 +1561,15 @@ def _distinct_v0(mod, x, indices):
     return y
 
 
-# ---------------------------------------------------------------------------
-# Patching mlx-lm so whole models use the kernel
-# ---------------------------------------------------------------------------
-
 _saved = {}
 STATS = {"fused": 0, "fallback": 0, "reasons": {}}
 
 
 _UNSET = object()
 
-# which <= 8-row kernel install() uses; override with FUSED_VARIANT=v7 etc.
 import os as _os
 HOT_VARIANT = _os.environ.get("FUSED_VARIANT", "v7")
-# Simdgroups per threadgroup for the split-K kernels (v7 / v11): each threadgroup
-# computes one 8-output x 8-row tile and splits the input columns NSG ways.
-# Threadgroup size = 32 * NSG. Valid: 2, 4, 8 (the final reduction needs >= 64 threads).
 HOT_NSG = int(_os.environ.get("FUSED_NSG", "4"))
-# Fewest rows routed to the fused kernel; smaller calls use stock MLX. On a full
-# Granite verify pass (Dec 4) v7 was slower than stock at 2-6 rows (fixed cost of
-# 3 dispatches) and tied/won at 7-8. Re-measure the crossover with
-# diag_verify.py --min-rows 2 and set FUSED_MIN_ROWS to the first winning row count.
 MIN_ROWS = int(_os.environ.get("FUSED_MIN_ROWS", "7"))
 
 
@@ -1703,7 +1577,7 @@ def _fused_call(self, x, indices):
     """Patched SwitchGLU.__call__. Kept lean: during a verify pass MLX builds the whole
     graph in Python before the GPU starts, so per-call Python work adds to latency."""
     static = self.__dict__.get("_fused_static", _UNSET)
-    if static is _UNSET:                                   # module checks: once per module
+    if static is _UNSET:
         static = _static_reason(self)
         self.__dict__["_fused_static"] = static
     rows = x.size // x.shape[-1]
@@ -1724,7 +1598,7 @@ def _fused_call(self, x, indices):
         reason = f"{rows} rows < MIN_ROWS={MIN_ROWS} (stock is faster)"
     else:
         reason = static or ("1 row (stock is faster)" if rows == 1 else _rows_reason(x, indices))
-    if reason is None:                                     # 9-32 rows: simple kernel
+    if reason is None:
         STATS["fused"] += 1
         return distinct_switch_glu(self, x, indices)
     STATS["fallback"] += 1

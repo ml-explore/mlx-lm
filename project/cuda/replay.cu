@@ -1,19 +1,3 @@
-// CUDA trace-replay harness for the MLX MoE traces (see TRACE_FORMAT.md).
-//
-// Loads MLX's quantized expert weights (4- or 8-bit per projection) exactly as MLX stores them, dequantizes on
-// the fly, recomputes every recorded expert output
-//     y[row, slot] = down( silu(gate x) * (up x) ),  expert = idx[row, slot]
-// and compares with the outputs MLX produced on the M5 Max. It also checks
-// the dequantizer alone against MLX's dequantization of one expert.
-//
-// The kernels are a simple, correct reference (one warp per output value),
-// not the optimized fused kernel; they establish that loading, layout and
-// math match MLX, which the fused kernel is then checked against.
-//
-// Build: nvcc -O2 -std=c++17 -arch=native replay.cu -o replay   (GPU + CPU paths)
-//        g++  -O2 -std=c++17 -x c++ replay.cu -o replay_cpu     (CPU path only)
-// Run:   ./replay <trace_dir> [--cpu] [--bf16 | --fp32] [--strict-tol 1e-4] [--tol 0.02] [--cos 0.9999]
-//        bf16 rounding is emulated automatically when the trace's dtype is bfloat16.
 
 #include <cmath>
 #include <cstdint>
@@ -42,23 +26,15 @@
 #define HD
 #endif
 
-// ---------------------------------------------------------------------------
-// MLX affine layout (verified against mx.quantize / mx.dequantize, 4 and 8 bits):
-//   q[e][o][w]  uint32, per = 32/bits values per word, w = i / per; value i sits in
-//               bits bits*(i%per) .. bits*(i%per)+bits-1 (lowest bits first)
-//   s[e][o][g], b[e][o][g]  one scale and bias per group of `group` inputs
-//   W[o][i] = s[o][i/group] * nibble + b[o][i/group]
-// The matmul is y = W x (MLX calls gather_qmm with transpose=True).
-// ---------------------------------------------------------------------------
-struct QMat {           // one projection, all experts
-  const uint32_t* q;    // [E, out, in*bits/32]
-  const float* s;       // [E, out, in/group]
-  const float* b;       // [E, out, in/group]
-  int E, out, in, group, bits;  // bits = 4 or 8 (mlx-lm keeps Granite's down_proj at 8)
+struct QMat {
+  const uint32_t* q;
+  const float* s;
+  const float* b;
+  int E, out, in, group, bits;
 };
 
 HD inline float deq_one(const QMat& m, int e, int o, int i) {
-  int per = 32 / m.bits;  // values per word: 8 (4-bit) or 4 (8-bit)
+  int per = 32 / m.bits;
   uint32_t mask = (1u << m.bits) - 1u;
   size_t row = (size_t)e * m.out + o;
   uint32_t w = m.q[row * (m.in / per) + i / per];
@@ -67,8 +43,6 @@ HD inline float deq_one(const QMat& m, int e, int o, int i) {
   return m.s[g] * v + m.b[g];
 }
 
-// Partial dot product of row o of expert e with x, over packed words
-// lane, lane + nlanes, ... (nlanes = 32 on the GPU, 1 on the CPU).
 template <int BITS>
 HD inline float dot_qb(const QMat& m, int e, int o, const float* x, int lane, int nlanes) {
   constexpr int PER = 32 / BITS;
@@ -81,7 +55,7 @@ HD inline float dot_qb(const QMat& m, int e, int o, const float* x, int lane, in
   for (int w = lane; w < m.in / PER; w += nlanes) {
     uint32_t v = qr[w];
     int i0 = w * PER;
-    float sc = sr[i0 / m.group], bi = br[i0 / m.group];  // group is a multiple of PER
+    float sc = sr[i0 / m.group], bi = br[i0 / m.group];
     float part = 0.f, xs = 0.f;
 #pragma unroll
     for (int j = 0; j < PER; j++) {
@@ -89,7 +63,7 @@ HD inline float dot_qb(const QMat& m, int e, int o, const float* x, int lane, in
       part += (float)((v >> (BITS * j)) & MASK) * xv;
       xs += xv;
     }
-    acc += sc * part + bi * xs;  // sum_j (s*q_j + b) x_j
+    acc += sc * part + bi * xs;
   }
   return acc;
 }
@@ -98,7 +72,6 @@ HD inline float dot_q(const QMat& m, int e, int o, const float* x, int lane, int
   return m.bits == 8 ? dot_qb<8>(m, e, o, x, lane, nlanes) : dot_qb<4>(m, e, o, x, lane, nlanes);
 }
 
-// Round to bfloat16 (round to nearest even), returned as float.
 HD inline float bf16r(float v) {
 #ifdef __CUDA_ARCH__
   uint32_t u = __float_as_uint(v);
@@ -116,8 +89,6 @@ HD inline float bf16r(float v) {
 #endif
 }
 
-// Expert activation. emu=1 rounds where MLX's bf16 kernels round:
-// gather_qmm outputs (gate, up), sigmoid, gate*sigmoid, and *up.
 HD inline float swiglu(float g, float u, int emu) {
   if (!emu) return g / (1.f + expf(-g)) * u;
   g = bf16r(g);
@@ -126,9 +97,6 @@ HD inline float swiglu(float g, float u, int emu) {
   return bf16r(bf16r(g * sig) * u);
 }
 
-// ---------------------------------------------------------------------------
-// CPU reference path (same math, serial)
-// ---------------------------------------------------------------------------
 void moe_cpu(const QMat& G, const QMat& U, const QMat& D, const float* x, const int* idx,
              int rows, int topk, int emu, float* y) {
   int hidden = G.in, inter = G.out;
@@ -147,9 +115,6 @@ void moe_cpu(const QMat& G, const QMat& U, const QMat& D, const float* x, const 
 }
 
 #ifdef __CUDACC__
-// ---------------------------------------------------------------------------
-// GPU reference kernels: one warp per output value, lanes stride the input
-// ---------------------------------------------------------------------------
 constexpr int WARPS = 4;
 
 __device__ inline float warp_sum(float v) {
@@ -157,12 +122,11 @@ __device__ inline float warp_sum(float v) {
   return v;
 }
 
-// grid (ceil(inter / WARPS), rows * topk)
 __global__ void k_gate_up(QMat G, QMat U, const float* x, const int* idx, int topk, int emu, float* act) {
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int j = blockIdx.x * WARPS + warp;
   int pair = blockIdx.y;
-  if (j >= G.out) return;  // whole warp exits together, so the shuffles stay convergent
+  if (j >= G.out) return;
   int e = idx[pair], row = pair / topk;
   const float* xr = x + (size_t)row * G.in;
   float g = warp_sum(dot_q(G, e, j, xr, lane, 32));
@@ -170,7 +134,6 @@ __global__ void k_gate_up(QMat G, QMat U, const float* x, const int* idx, int to
   if (lane == 0) act[(size_t)pair * G.out + j] = swiglu(g, u, emu);
 }
 
-// grid (ceil(hidden / WARPS), rows * topk)
 __global__ void k_down(QMat D, const float* act, const int* idx, int emu, float* y) {
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int o = blockIdx.x * WARPS + warp;
@@ -195,7 +158,6 @@ template <class T> T* to_dev(const Npy& a) {
 }
 #endif
 
-// ---------------------------------------------------------------------------
 struct Meta {
   std::map<std::string, std::string> kv;
   int geti(const std::string& k) const {
@@ -257,7 +219,7 @@ int main(int argc, char** argv) {
   }
   std::string dir = argv[1];
   bool cpu = false;
-  int emu = -1;  // -1: follow the trace's dtype
+  int emu = -1;
   double tol = 0.02, cos_min = 0.9999, strict_tol = 1e-4;
   for (int i = 2; i < argc; i++) {
     std::string a = argv[i];
@@ -275,7 +237,6 @@ int main(int argc, char** argv) {
   const int E = meta.geti("num_experts"), topk = meta.geti("top_k");
   const int hidden = meta.geti("hidden"), inter = meta.geti("intermediate");
   const int group = meta.geti("group_size"), ref_e = meta.geti("ref_expert");
-  // per-projection bits and group (older traces have one "bits" for all three)
   std::map<std::string, int> pbits, pgroup;
   for (const char* n : {"gate", "up", "down"}) { pbits[n] = meta.geti("bits"); pgroup[n] = group; }
   auto parse_pairs = [&](const std::string& key, std::map<std::string, int>& dst) {
@@ -289,7 +250,7 @@ int main(int argc, char** argv) {
   for (auto& [n, b] : pbits)
     if (b != 4 && b != 8) throw std::runtime_error(n + " projection is " + std::to_string(b) + "-bit; only 4 and 8 are supported");
   if (emu < 0) emu = meta.kv.count("dtype") && meta.kv["dtype"] == "bfloat16";
-  std::vector<std::pair<int, int>> rounds;  // (id, rows)
+  std::vector<std::pair<int, int>> rounds;
   {
     std::istringstream ss(meta.kv["rounds"]);
     std::string tok;
@@ -337,7 +298,6 @@ int main(int argc, char** argv) {
         Md[p] = {to_dev<uint32_t>(q[p]), to_dev<float>(s[p]), to_dev<float>(b[p]), E, M[p].out, M[p].in, M[p].group, M[p].bits};
 #endif
 
-    // 1. dequantizer alone vs MLX's dequantization of expert ref_e
     for (int p = 0; p < 3; p++) {
       Npy ref = load_npy(dir + "/weights/L" + std::to_string(L) + "_" + pn[p] + "_e" + std::to_string(ref_e) + "_deq.npy");
       size_t n = (size_t)M[p].out * M[p].in;
@@ -363,11 +323,6 @@ int main(int argc, char** argv) {
                   "-", er.maxabs, er.refmax, er.maxabs / (er.refmax + 1e-30), er.cosine, ok ? "ok" : "FAIL");
     }
 
-    // 2. every recorded round for this layer.
-    //    strict: fp32 replay vs MLX's own float32 recompute (y32): pass/fail
-    //    vs-mlx: replay (bf16 emulated if the model ran in bf16) vs what MLX
-    //            actually produced on the Mac (y): reported, not pass/fail,
-    //            because MLX backends differ in how they accumulate in bf16
     for (auto [rid, rows_meta] : rounds) {
       std::string base = dir + "/rounds/R" + std::to_string(rid) + "_L" + std::to_string(L);
       if (!file_exists(base + "_x.npy")) continue;
@@ -384,7 +339,7 @@ int main(int argc, char** argv) {
         y32 = load_npy(base + "_y32.npy");
         check_shape(y32, "<f4", {rows, topk, hidden}, base + "_y32");
       }
-      for (int mode = 0; mode < 2; mode++) {  // 0 = strict fp32, 1 = vs MLX output
+      for (int mode = 0; mode < 2; mode++) {
         if (mode == 0 && !has32) continue;
         int e_mode = mode == 0 ? 0 : emu;
         std::vector<float> y((size_t)rows * topk * hidden);

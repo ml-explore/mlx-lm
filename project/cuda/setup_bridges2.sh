@@ -1,7 +1,4 @@
 #!/bin/bash
-# Run on the Bridges-2 LOGIN node (ssh <psc-username>@bridges2.psc.edu).
-# Confirms the GPU allocation and CUDA modules, and prints the commands for
-# getting a GPU. Building and running happen on a GPU node (build_and_test.sh).
 set -u
 
 echo "== 1. Allocations on this account"

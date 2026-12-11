@@ -1,34 +1,3 @@
-// GPU memory-consistency litmus tests across thread blocks (CUDA).
-//
-// Each test instance is two threads in DIFFERENT blocks (the analogue of two
-// Metal threadgroups), touching two locations x and y on different cache
-// lines. Instances are scattered through memory with a fresh random
-// permutation every iteration, and extra "stress" blocks hammer an unrelated
-// buffer to perturb timing, as in GPU litmus testing practice.
-//
-// Tests (initially x = y = 0; r0, r1 are loaded values):
-//   MP  message passing   T0: x=1; y=1          T1: r0=y; r1=x     weak: r0=1, r1=0
-//   SB  store buffering   T0: x=1; r0=y         T1: y=1; r1=x      weak: r0=0, r1=0
-//   LB  load buffering    T0: r0=x; y=1         T1: r1=y; x=1      weak: r0=1, r1=1
-//
-// Variants (what sits between each thread's two operations):
-//   relaxed       device-scope atomics, memory_order_relaxed, no fence
-//   plain         ordinary (non-atomic) loads/stores; the reader first loads
-//                 the data location so a stale copy can sit in L1 (Volta+
-//                 caches ordinary global loads in L1, which is not coherent)
-//   fence_block   relaxed atomics + atomic_thread_fence(seq_cst, block scope)
-//                 (too narrow a scope: the other thread is in another block)
-//   fence_device  relaxed atomics + atomic_thread_fence(seq_cst, device scope)
-//   ordered       MP/LB: release stores + acquire loads; SB: seq_cst ops
-// Compiler barriers sit between the two operations in every variant, so any
-// weak outcome comes from the hardware, not from compiler reordering.
-//
-// The PTX memory model forbids the weak outcome for fence_device and ordered;
-// observing one there is a model violation and is flagged. For relaxed,
-// plain and fence_block it is allowed (it may or may not show up).
-//
-// Build: nvcc -O2 -std=c++17 -arch=native litmus.cu -o litmus
-// Run:   ./litmus [--iters 2000] [--inst 1024] [--stress 128] [--csv litmus.csv]
 
 #include <cuda/atomic>
 
@@ -56,9 +25,9 @@ static const char* TEST_NAMES[] = {"MP", "SB", "LB"};
 static const char* VAR_NAMES[] = {"relaxed", "plain", "fence_block", "fence_device", "ordered"};
 
 using Ref = cuda::atomic_ref<int, cuda::thread_scope_device>;
-constexpr int STRIDE = 64;            // ints between instances (256 B)
-constexpr int Y_OFF = 32;             // y is 128 B after x: a different cache line
-constexpr long SPIN_LIMIT = 1L << 22; // soft-barrier timeout
+constexpr int STRIDE = 64;
+constexpr int Y_OFF = 32;
+constexpr long SPIN_LIMIT = 1L << 22;
 
 __device__ __forceinline__ void cbar() { asm volatile("" ::: "memory"); }
 
@@ -90,7 +59,7 @@ template <int T, int V>
 __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* invalid, int n, int* stress,
                        int stress_words, unsigned seed) {
   int b = blockIdx.x;
-  if (b >= 2 * n) {  // stress block: scattered read-modify-writes on its own buffer
+  if (b >= 2 * n) {
     unsigned h = seed ^ (b * 0x9E3779B9u) ^ (threadIdx.x * 0x85EBCA6Bu);
     for (int i = 0; i < 256; i++) {
       h ^= h << 13; h ^= h >> 17; h ^= h << 5;
@@ -100,11 +69,10 @@ __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* inva
     return;
   }
   if (threadIdx.x != 0) return;
-  int inst = b % n, role = b / n;  // role-0 blocks come first, role-1 blocks n later
+  int inst = b % n, role = b / n;
   int* x = loc + (size_t)perm[inst] * STRIDE;
   int* y = x + Y_OFF;
 
-  // PLAIN: the reader warms its L1 with the initial value of what it reads last.
   int warm = 0;
   if (V == PLAIN) {
     if (T == MP && role == 1) warm = *x;
@@ -112,8 +80,6 @@ __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* inva
     cbar();
   }
 
-  // Soft barrier so both threads start together. Bounded: blocks are not
-  // guaranteed to be co-resident, so never wait forever on the partner.
   Ref s(sync[inst]);
   s.fetch_add(1, cuda::memory_order_relaxed);
   long spins = 0;
@@ -132,11 +98,11 @@ __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* inva
   } else if (T == SB) {
     if (role == 0) { st<T, V>(x, false); mid_fence<V>(); res[2 * inst] = load(y, true); }
     else { st<T, V>(y, false); mid_fence<V>(); res[2 * inst + 1] = load(x, true); }
-  } else {  // LB
+  } else {
     if (role == 0) { int r0 = load(x, true); mid_fence<V>(); st<T, V>(y, true); res[2 * inst] = r0; }
     else { int r1 = load(y, true); mid_fence<V>(); st<T, V>(x, true); res[2 * inst + 1] = r1; }
   }
-  if (V == PLAIN && warm == 12345) res[0] = warm;  // keep the warm-up load alive
+  if (V == PLAIN && warm == 12345) res[0] = warm;
 }
 
 typedef void (*Kernel)(int*, const int*, int*, int*, int*, int, int*, int, unsigned);

@@ -14,9 +14,6 @@ import mlx_lm.models.switch_layers as SL
 from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
 
 
-# --------------------------------------------------------------------------
-# Routing recorder
-# --------------------------------------------------------------------------
 class RoutingRecorder:
     """Collects (moe_layer, indices, x, y) for each tagged SwitchGLU call.
 
@@ -90,9 +87,6 @@ def untag(model):
             del mod._trace_layer
 
 
-# --------------------------------------------------------------------------
-# Model facts
-# --------------------------------------------------------------------------
 def moe_facts(model):
     """Expert count, top-k, sizes, and bytes per expert for each MoE layer."""
     layers = find_moe_layers(model)
@@ -125,13 +119,12 @@ def moe_facts(model):
         "hidden": int(hidden),
         "intermediate": int(inter),
         "quantized": quantized,
-        "bits": int(gp.bits) if quantized else None,  # gate projection; see proj_bits
+        "bits": int(gp.bits) if quantized else None,
         "group_size": int(gp.group_size) if quantized else None,
-        # mlx-lm's Granite recipe keeps down_proj at 8 bits, so record each projection
         "proj_bits": {n: int(getattr(first, f"{n}_proj").bits) for n in ("gate", "up", "down")} if quantized else None,
         "proj_group": {n: int(getattr(first, f"{n}_proj").group_size) for n in ("gate", "up", "down")} if quantized else None,
         "quant_mode": getattr(gp, "mode", None) if quantized else None,
-        "bytes_per_expert": per_layer,  # one value per MoE layer
+        "bytes_per_expert": per_layer,
     }
 
 
@@ -145,9 +138,6 @@ def top_k_of(model):
     raise RuntimeError("cannot find experts-per-token in model.args")
 
 
-# --------------------------------------------------------------------------
-# Loading and prompts
-# --------------------------------------------------------------------------
 def load_pair(target_path, draft_path):
     from mlx_lm import load
 
@@ -176,8 +166,6 @@ def encode_prompt(tok, text, chat=True):
     return tok.encode(text)
 
 
-# Varied on purpose: routing depends on content, so a single genre would
-# understate how much expert usage changes between rounds.
 PROMPTS = [
     "Write a Python function that merges two sorted linked lists, with comments.",
     "Explain how a CPU cache works to a first-year computer science student.",
@@ -201,9 +189,6 @@ PROMPTS = [
 ]
 
 
-# --------------------------------------------------------------------------
-# Cache helpers
-# --------------------------------------------------------------------------
 def prefill(model, cache, ids, step=512):
     """Run ids[:-1] into cache; return the last token as an array of shape (1,)."""
     y = mx.array(ids, mx.uint32)

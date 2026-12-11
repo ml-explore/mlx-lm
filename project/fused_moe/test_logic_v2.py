@@ -12,9 +12,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import emulate  # noqa: E402
-from test_logic import make_module, proj_np, routing  # noqa: E402
-from trace_format import fp32_expert_output  # noqa: E402
+import emulate
+from test_logic import make_module, proj_np, routing
+from trace_format import fp32_expert_output
 
 
 def main():

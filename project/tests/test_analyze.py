@@ -49,7 +49,6 @@ if __name__ == "__main__":
         res = analyze.analyze(d)
         assert res["verdict"][0] in ("GO", "MARGINAL", "NO-GO")
         assert set(res["policies"]) >= {"fixed-all", "fixed-best", "pre-pass", "in-pass-oracle"}
-        # the oracle has strictly more information than pre-pass on the same value term
         assert res["policies"]["in-pass-oracle"]["tok_per_ms"] >= res["policies"]["pre-pass"]["tok_per_ms"] * 0.999
         figs = [f for f in os.listdir(d) if f.startswith("fig_")]
         assert len(figs) == 3, figs

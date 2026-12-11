@@ -1,6 +1,4 @@
 #!/bin/bash
-# Batch version: sbatch -A <chargeID> run_bridges2.sbatch [trace_dir]
-# For an H100 instead of a V100, change the --gpus line to h100-80:1.
 #SBATCH -J moe-litmus-replay
 #SBATCH -p GPU-shared
 #SBATCH --gpus=v100-32:1

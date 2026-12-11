@@ -16,8 +16,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import emulate  # noqa: E402
-from trace_format import fp32_expert_output  # noqa: E402
+import emulate
+from trace_format import fp32_expert_output
 
 
 def make_module(H, I, E, down_bits, seed):
@@ -31,7 +31,7 @@ def make_module(H, I, E, down_bits, seed):
 
         d = QuantizedSwitchLinear(I, H, E, bias=False, group_size=64, bits=down_bits)
         mod.down_proj = d
-    mod.set_dtype(mx.bfloat16)  # scales/biases in bf16 like a converted model
+    mod.set_dtype(mx.bfloat16)
     return mod
 
 
@@ -65,7 +65,6 @@ def main():
                 ref = np.array(fp32_expert_output(mod, x, xi).astype(mx.float32)).reshape(R, K, H)
                 xf = np.array(x.astype(mx.float32)).reshape(R, H)
                 got, table = emulate.distinct_switch_glu(xf, idx, gate, up, down, cache)
-                # every pair covered exactly once, distinct count right
                 pairs = sorted(p for _, ps in table for p in ps)
                 assert pairs == list(range(R * K)), "task table misses or repeats a pair"
                 assert len(table) == len(np.unique(idx)), "slot count != distinct experts"

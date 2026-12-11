@@ -42,7 +42,6 @@ import os
 import numpy as np
 
 
-# --------------------------------------------------------------------------
 def load_run(d):
     z = np.load(os.path.join(d, "routing.npz"))
     summary = json.load(open(os.path.join(d, "summary.json")))
@@ -55,11 +54,11 @@ def prefix_unions(routing, offsets, E):
     """Per round: U[r-1, l] = distinct experts among the first r rows at layer l."""
     out = []
     for i in range(len(offsets) - 1):
-        R = routing[offsets[i]: offsets[i + 1]].astype(np.int64)  # rows, L, k
+        R = routing[offsets[i]: offsets[i + 1]].astype(np.int64)
         rows, L, k = R.shape
         mask = np.zeros((rows, L, E), bool)
         np.put_along_axis(mask, R, True, axis=2)
-        out.append(np.logical_or.accumulate(mask, axis=0).sum(-1))  # rows, L
+        out.append(np.logical_or.accumulate(mask, axis=0).sum(-1))
     return out
 
 
@@ -142,7 +141,6 @@ def fit_cost(bench):
                 moe_a=float(cm[0]), moe_b=float(cm[1]))
 
 
-# --------------------------------------------------------------------------
 def union_stats(U_list, top_k, bpe):
     L = U_list[0].shape[1]
     max_rows = max(U.shape[0] for U in U_list)
@@ -172,7 +170,6 @@ def acceptance_stats(k, n, dprobs):
     K = int(k.max())
     full = k == K
     pos = [float((n[full] >= i).mean()) for i in range(1, K + 1)]
-    # calibration: predicted P(first i drafts accepted) vs observed
     bins = np.linspace(0, 1, 6)
     pred, obs = [], []
     for row, kk, nn in zip(dprobs, k, n):
@@ -191,12 +188,10 @@ def acceptance_stats(k, n, dprobs):
                 p_accept_at_least=pos, calibration=cal)
 
 
-# --------------------------------------------------------------------------
 def simulate(U_list, k, n, qvals, cost, draft_ms, decision_layers):
     a, b, c = cost["a"], cost["b"], cost["c"]
     L = U_list[0].shape[1]
     maxr = max(U.shape[0] for U in U_list)
-    # average experts read at r rows (what a pre-pass profile knows)
     avg_X = np.array([np.mean([U[r - 1].sum() for U in U_list if U.shape[0] >= r]) for r in range(1, maxr + 1)])
 
     def tok(i, r):
@@ -261,7 +256,7 @@ def early_late_correlation(U_list, decision_layers):
     full = [U for U in U_list if U.shape[0] == K and K > 1]
     if len(full) < 3:
         return {}
-    new = np.array([U[K - 1] - U[K - 2] for U in full])  # rounds, L
+    new = np.array([U[K - 1] - U[K - 2] for U in full])
     out = {}
     L = new.shape[1]
     for lstar in decision_layers:
@@ -273,7 +268,6 @@ def early_late_correlation(U_list, decision_layers):
     return out
 
 
-# --------------------------------------------------------------------------
 BLUE, ORANGE, AQUA, YELLOW = "#2a78d6", "#eb6834", "#1baf7a", "#eda100"
 INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e5e4e0", "#fcfcfb"
 
@@ -300,7 +294,6 @@ def make_figures(d, rstats, bench, policies, top_k):
         return []
     figs = []
 
-    # 1. experts read per layer vs rows, with the no-overlap ceiling
     r = [x["rows"] for x in rstats]
     m = [x["per_layer_mean"] for x in rstats]
     fig, ax = plt.subplots(figsize=(6, 3.6), facecolor=SURFACE)
@@ -320,7 +313,6 @@ def make_figures(d, rstats, bench, policies, top_k):
     figs.append(p)
     plt.close(fig)
 
-    # 2. verify and MoE latency vs rows (same unit, one axis)
     if bench:
         rows = sorted({x["rows"] for x in bench["verify"]})
         vm = [np.median([x["verify_ms_median"] for x in bench["verify"] if x["rows"] == q]) for q in rows]
@@ -343,7 +335,6 @@ def make_figures(d, rstats, bench, policies, top_k):
         figs.append(p)
         plt.close(fig)
 
-    # 3. policies: change in tokens per ms vs pre-pass (signed bars about zero)
     if policies:
         base = policies["pre-pass"]["tok_per_ms"]
         names = list(policies)
@@ -373,7 +364,6 @@ def make_figures(d, rstats, bench, policies, top_k):
     return figs
 
 
-# --------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", help="directory with routing.npz, summary.json, bench.json")

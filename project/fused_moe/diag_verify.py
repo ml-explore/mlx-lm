@@ -26,8 +26,8 @@ import mlx.core as mx
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-import common  # noqa: E402
-import fused_moe.fused as fused  # noqa: E402
+import common
+import fused_moe.fused as fused
 
 
 def run_mode(model, cache, rows_all, rows, reps):
@@ -39,7 +39,7 @@ def run_mode(model, cache, rows_all, rows, reps):
         mx.eval(out)
         t2 = time.perf_counter()
         common.trim(cache, rows)
-        if i >= 3:                         # warm-up passes
+        if i >= 3:
             builds.append(t1 - t0)
             totals.append(t2 - t0)
     return statistics.median(builds) * 1e3, statistics.median(totals) * 1e3
@@ -70,7 +70,7 @@ def main():
                 fused.uninstall()
             else:
                 fused.install()
-                fused.set_variant(variant)            # "v11" or "v11@8" (simdgroups per threadgroup)
+                fused.set_variant(variant)
                 fused.MIN_ROWS = args.min_rows
         return setup
 

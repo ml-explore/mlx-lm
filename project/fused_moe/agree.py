@@ -29,8 +29,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-import common  # noqa: E402
-import fused_moe.fused as fused  # noqa: E402
+import common
+import fused_moe.fused as fused
 
 
 def set_mode(mode):
@@ -68,22 +68,22 @@ def main():
 
     model, tok = load(args.target)
     variants = args.variants.split(",")
-    modes = variants + ["stock"]          # stock last: its cache entries are the ones kept
+    modes = variants + ["stock"]
     R = args.rows
 
     n_pos = 0
-    agree = {v: 0 for v in variants}          # variant vs stock 8-row
-    agree_greedy = {m: 0 for m in modes}      # mode vs 1-row greedy token
-    gaps_dis = {v: [] for v in variants}      # stock top1-top2 gap where variant disagrees
+    agree = {v: 0 for v in variants}
+    agree_greedy = {m: 0 for m in modes}
+    gaps_dis = {v: [] for v in variants}
     gaps_all = []
-    maxdiff = {v: [] for v in variants}       # max |logit - stock logit| per row
+    maxdiff = {v: [] for v in variants}
 
     for pid, text in enumerate(common.PROMPTS[: args.prompts]):
         ids = common.encode_prompt(tok, text)
         cont = greedy_continuation(model, ids, args.tokens)
         cache = common.new_cache(model)
         y = common.prefill(model, cache, ids)
-        seq = [int(y.item())] + cont          # row j of a window predicts seq[w + j + 1]
+        seq = [int(y.item())] + cont
         for w in range(0, len(cont) - R + 1, R):
             rows = mx.array(seq[w: w + R], mx.uint32)[None]
             target = np.array(seq[w + 1: w + R + 1])

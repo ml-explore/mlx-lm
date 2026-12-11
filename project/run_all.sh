@@ -1,9 +1,4 @@
 #!/bin/bash
-# Whole pipeline on the M5 Max:   bash run_all.sh          (Granite; or: bash run_all.sh qwen)
-#   1. speculative decoding + routing logs + a 6-round trace for the CUDA replay
-#   2. verify latency at 1-8 rows, MoE-only time, repeated-expert test
-#   3. union statistics, cost table, go/no-go
-# Results land in runs/<model>/ (report.md has everything).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -14,7 +9,6 @@ case "$MODEL" in
     DRAFT=mlx-community/Qwen3-0.6B-4bit
     ;;
   granite)
-    # no ready-made 4-bit MLX Granite MoE checkpoints, so convert once
     mkdir -p models
     [ -d models/granite-3b-a800m-4bit ] || mlx_lm.convert --hf-path ibm-granite/granite-3.1-3b-a800m-instruct \
         -q --q-bits 4 --q-group-size 64 --mlx-path models/granite-3b-a800m-4bit

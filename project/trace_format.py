@@ -44,9 +44,8 @@ class TraceWriter:
         os.makedirs(os.path.join(root, "weights"), exist_ok=True)
         os.makedirs(os.path.join(root, "rounds"), exist_ok=True)
         self.meta = {}
-        self.rounds = []  # (round_id, rows)
+        self.rounds = []
 
-    # -- model and weights ---------------------------------------------------
     def write_model(self, model, facts, top_k, layers=None, ref_expert=0):
         """Write the 4-bit expert weights of the chosen MoE layers.
 
@@ -79,8 +78,6 @@ class TraceWriter:
                 if p.biases is None:
                     raise RuntimeError("affine quantization without biases is unexpected")
                 np.save(base + "_b.npy", _np(p.biases, mx.float32))
-                # float32 scales/biases so the reference is s*q+b exactly; with
-                # bf16 scales MLX would round the result to bf16
                 deq = mx.dequantize(
                     p.weight[ref_expert], p.scales[ref_expert].astype(mx.float32),
                     p.biases[ref_expert].astype(mx.float32),
@@ -101,12 +98,11 @@ class TraceWriter:
             group_size=facts["group_size"],
             proj_bits=" ".join(f"{n}:{pb[n]}" for n in ("gate", "up", "down")),
             proj_group=" ".join(f"{n}:{pg[n]}" for n in ("gate", "up", "down")),
-            activation="swiglu",  # y = down( silu(gate x) * (up x) )
+            activation="swiglu",
             ref_expert=ref_expert,
             layers=" ".join(str(l) for l in chosen),
         )
 
-    # -- recorded verify rounds ----------------------------------------------
     def write_round(self, round_id, calls, layers=None, modules=None):
         """calls: RoutingRecorder output for one verify pass, with tensors.
 
@@ -132,7 +128,6 @@ class TraceWriter:
             ia = _np(idx.reshape(-1, idx.shape[-1]), mx.int32)
             ya = _np(y.reshape(-1, y.shape[-2], y.shape[-1]), mx.float32)
             rows = xa.shape[0]
-            # dtype MLX computed in; the replay emulates its bf16 rounding
             self.meta["dtype"] = str(x.dtype).replace("mlx.core.", "")
             np.save(base + "_x.npy", xa)
             np.save(base + "_idx.npy", ia)

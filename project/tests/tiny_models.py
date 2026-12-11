@@ -24,7 +24,7 @@ def tiny_qwen3_moe(seed=0, layers=4, experts=16, top_k=4, hidden=128, inter=64, 
         tie_word_embeddings=False, max_position_embeddings=4096, norm_topk_prob=True,
     )
     m = qwen3_moe.Model(args)
-    if dtype is not None:  # real checkpoints are bf16 before quantization
+    if dtype is not None:
         m.set_dtype(dtype)
     if quantize:
         nn.quantize(m, group_size=64, bits=4)
