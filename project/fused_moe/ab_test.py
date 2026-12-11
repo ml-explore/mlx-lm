@@ -1,4 +1,5 @@
 import argparse
+import itertools
 import os
 import random
 import statistics
@@ -16,14 +17,15 @@ import fused_moe.fused as fused
 
 
 def wilcoxon_greater(x):
-    x = np.asarray(x)
-    n = len(x)
     ranks = np.argsort(np.argsort(np.abs(x))) + 1
-    w = ranks[x > 0].sum()
-    patterns = np.arange(2 ** n)[:, None]
-    signs = (patterns >> np.arange(n)) & 1
-    null = (signs * ranks).sum(axis=1)
-    return float((null >= w).mean())
+    w = sum(r for r, v in zip(ranks, x) if v > 0)
+    count = 0
+    total = 0
+    for signs in itertools.product((0, 1), repeat=len(x)):
+        total += 1
+        if sum(r for r, s in zip(ranks, signs) if s) >= w:
+            count += 1
+    return count / total
 
 
 def set_mode(mode):

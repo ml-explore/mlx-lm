@@ -16,10 +16,9 @@ def task_table(idx):
 
 
 def _mlx_lane_coords(lane):
-    qid = lane // 4
-    fm = (qid & 4) + ((lane // 2) % 4)
-    fn = (qid & 2) * 2 + (lane % 2) * 2
-    return [(fm, fn), (fm, fn + 1)]
+    row = 4 * (lane // 16) + (lane // 2) % 4
+    col = 4 * ((lane // 8) % 2) + 2 * (lane % 2)
+    return [(row, col), (row, col + 1)]
 
 
 def perm64(a):
