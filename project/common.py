@@ -48,8 +48,6 @@ def find_moe_layers(model):
     for name, mod in model.named_modules():
         if isinstance(mod, SL.SwitchGLU):
             m = re.search(r"layers\.(\d+)\.", name + ".")
-            if m is None:
-                raise RuntimeError(f"cannot find a layer index in module name {name!r}")
             found.append((int(m.group(1)), mod))
     found.sort(key=lambda t: t[0])
     return [(i, layer_idx, mod) for i, (layer_idx, mod) in enumerate(found)]
@@ -57,8 +55,6 @@ def find_moe_layers(model):
 
 def tag_moe_layers(model):
     layers = find_moe_layers(model)
-    if not layers:
-        raise RuntimeError("target model has no SwitchGLU (MoE) layers")
     for moe_idx, _, mod in layers:
         mod._trace_layer = moe_idx
     return layers
@@ -66,28 +62,17 @@ def tag_moe_layers(model):
 
 def untag(model):
     for _, _, mod in find_moe_layers(model):
-        if hasattr(mod, "_trace_layer"):
-            del mod._trace_layer
+        del mod._trace_layer
 
 
 def moe_facts(model):
     layers = find_moe_layers(model)
     _, _, first = layers[0]
     gp = first.gate_proj
-    quantized = isinstance(gp, SL.QuantizedSwitchLinear)
     num_experts = gp.weight.shape[0]
-    hidden = gp.input_dims if quantized else gp.weight.shape[2]
-    inter = gp.output_dims if quantized else gp.weight.shape[1]
 
     def proj_bytes(p):
-        n = p.weight.nbytes
-        if quantized:
-            n += p.scales.nbytes
-            if getattr(p, "biases", None) is not None:
-                n += p.biases.nbytes
-        if "bias" in p:
-            n += p["bias"].nbytes
-        return n
+        return p.weight.nbytes + p.scales.nbytes + p.biases.nbytes
 
     per_layer = []
     for _, layer_idx, mod in layers:
@@ -98,52 +83,32 @@ def moe_facts(model):
         "num_moe_layers": len(layers),
         "decoder_layer_index": [li for _, li, _ in layers],
         "num_experts": int(num_experts),
-        "hidden": int(hidden),
-        "intermediate": int(inter),
-        "quantized": quantized,
-        "bits": int(gp.bits) if quantized else None,
-        "group_size": int(gp.group_size) if quantized else None,
-        "proj_bits": {n: int(getattr(first, f"{n}_proj").bits) for n in ("gate", "up", "down")} if quantized else None,
-        "proj_group": {n: int(getattr(first, f"{n}_proj").group_size) for n in ("gate", "up", "down")} if quantized else None,
-        "quant_mode": getattr(gp, "mode", None) if quantized else None,
+        "hidden": int(gp.input_dims),
+        "intermediate": int(gp.output_dims),
+        "bits": int(gp.bits),
+        "group_size": int(gp.group_size),
+        "proj_bits": {n: int(getattr(first, f"{n}_proj").bits) for n in ("gate", "up", "down")},
+        "proj_group": {n: int(getattr(first, f"{n}_proj").group_size) for n in ("gate", "up", "down")},
         "bytes_per_expert": per_layer,
     }
 
 
 def top_k_of(model):
-    args = getattr(model, "args", None)
-    for key in ("num_experts_per_tok", "top_k", "moe_top_k"):
-        v = getattr(args, key, None)
-        if v:
-            return int(v)
-    raise RuntimeError("cannot find experts-per-token in model.args")
+    return int(model.args.num_experts_per_tok)
 
 
 def load_pair(target_path, draft_path):
     from mlx_lm import load
 
     target, tok = load(target_path)
-    draft, dtok = load(draft_path)
-    if tok.vocab_size != dtok.vocab_size:
-        print(
-            f"WARNING: tokenizer vocab sizes differ (target {tok.vocab_size}, "
-            f"draft {dtok.vocab_size}); speculative decoding needs a shared tokenizer."
-        )
+    draft, _ = load(draft_path)
     return target, draft, tok
 
 
 def encode_prompt(tok, text, chat=True):
-    if chat and getattr(tok, "chat_template", None):
+    if chat:
         msgs = [{"role": "user", "content": text}]
-        try:
-            ids = tok.apply_chat_template(
-                msgs, add_generation_prompt=True, enable_thinking=False
-            )
-        except TypeError:
-            ids = tok.apply_chat_template(msgs, add_generation_prompt=True)
-        if isinstance(ids, str):
-            ids = tok.encode(ids, add_special_tokens=False)
-        return list(ids)
+        return list(tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False))
     return tok.encode(text)
 
 

@@ -318,13 +318,6 @@ def _get():
     return _kernel["k"]
 
 
-def ok(mod, rows):
-    from fused_moe.fused import supported
-    g, d = mod.gate_proj, mod.down_proj
-    same_scale_dtype = g.scales.dtype == d.scales.dtype == mod.up_proj.scales.dtype
-    return supported(mod, rows) and same_scale_dtype
-
-
 def switch_glu(mod, x, indices, variant="v8", out_dtype=None, persist=None):
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     H = x.shape[-1]
@@ -358,5 +351,4 @@ def switch_glu(mod, x, indices, variant="v8", out_dtype=None, persist=None):
 
 
 def timed_out(variant):
-    c = LAST_CTR.get(variant)
-    return bool(c is not None and int(c[67].item()) != 0)
+    return int(LAST_CTR[variant][67].item()) != 0

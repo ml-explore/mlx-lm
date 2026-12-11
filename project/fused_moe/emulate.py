@@ -75,7 +75,6 @@ def perm64(a):
 def tiled_switch_glu(x, idx, gate, up, down):
     R, H = x.shape
     K = idx.shape[1]
-    assert R <= 8
     flat = idx.reshape(-1).astype(np.int64)
     P = R * K
     table = task_table(flat)

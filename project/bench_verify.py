@@ -78,7 +78,7 @@ def repeated_expert_test(target, layer, max_rows, top_k, reps, bytes_per_expert)
     _, _, mod = common.find_moe_layers(target)[layer]
     E = mod.gate_proj.weight.shape[0]
     hidden = common.moe_facts(target)["hidden"]
-    dtype = mod.gate_proj.scales.dtype if hasattr(mod.gate_proj, "scales") else mx.float32
+    dtype = mod.gate_proj.scales.dtype
     out = []
     for r in range(1, max_rows + 1):
         x = mx.random.normal((1, r, hidden)).astype(dtype)
@@ -165,7 +165,7 @@ def run(target, prompts, args):
         print(f"{x['rows']:>4} {x['same']['ms']:>9.3f} {x['distinct']['ms']:>12.3f} "
               f"{x['distinct']['unique_experts']:>14}  {'yes' if x['sorted_path'] else ''}")
     common.untag(target)
-    if getattr(args, "fused", False):
+    if args.fused:
         import fused_moe.fused as fused
 
         print(f"fused kernel calls: {fused.STATS['fused']}, stock fallbacks: {fused.STATS['fallback']}")

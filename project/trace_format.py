@@ -4,8 +4,6 @@ import numpy as np
 
 
 def _np(a, dtype=None):
-    import mlx.core as mx
-
     if dtype is not None:
         a = a.astype(dtype)
     return np.array(a)
@@ -39,11 +37,6 @@ class TraceWriter:
 
         from common import find_moe_layers
 
-        if not facts["quantized"]:
-            raise RuntimeError("trace export expects a quantized model (mlx_lm.convert -q)")
-        if facts["quant_mode"] not in (None, "affine"):
-            raise RuntimeError(f"quantization mode {facts['quant_mode']!r} not supported; use affine")
-
         all_layers = find_moe_layers(model)
         chosen = list(range(len(all_layers))) if layers is None else list(layers)
         for l in chosen:
@@ -53,8 +46,6 @@ class TraceWriter:
                 base = os.path.join(self.root, "weights", f"L{l}_{pname}")
                 np.save(base + "_q.npy", _np(p.weight))
                 np.save(base + "_s.npy", _np(p.scales, mx.float32))
-                if p.biases is None:
-                    raise RuntimeError("affine quantization without biases is unexpected")
                 np.save(base + "_b.npy", _np(p.biases, mx.float32))
                 deq = mx.dequantize(
                     p.weight[ref_expert], p.scales[ref_expert].astype(mx.float32),
@@ -64,9 +55,6 @@ class TraceWriter:
                 np.save(base + f"_e{ref_expert}_deq.npy", _np(deq, mx.float32))
 
         pb, pg = facts["proj_bits"], facts["proj_group"]
-        for n in ("gate", "up", "down"):
-            if pb[n] not in (4, 8):
-                raise RuntimeError(f"{n}_proj is {pb[n]}-bit; the replay supports 4 and 8")
         self.meta.update(
             num_experts=facts["num_experts"],
             top_k=top_k,
@@ -88,8 +76,6 @@ class TraceWriter:
         for layer, idx, x, y in calls:
             if layers is not None and layer not in layers:
                 continue
-            if x is None:
-                raise RuntimeError("round dump needs REC.capture_tensors = True")
             base = os.path.join(self.root, "rounds", f"R{round_id}_L{layer}")
             xa = _np(x.reshape(-1, x.shape[-1]), mx.float32)
             ia = _np(idx.reshape(-1, idx.shape[-1]), mx.int32)

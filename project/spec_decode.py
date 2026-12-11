@@ -112,8 +112,6 @@ def routing_array(calls, num_layers, top_k):
     arr = np.full((rows, num_layers, top_k), -1, np.int16)
     for layer, idx, _, _ in calls:
         arr[:, layer, :] = np.array(idx.reshape(-1, top_k)).astype(np.int16)
-    if (arr < 0).any():
-        raise RuntimeError("some MoE layers were not recorded in a verify pass")
     return arr
 
 
@@ -228,7 +226,7 @@ def run(target, draft, tok, args, prompts=None):
         **{k: np.array(v) for k, v in meta.items()},
     )
     summary = dict(
-        target=getattr(args, "target", None), draft=getattr(args, "draft", None),
+        target=args.target, draft=args.draft,
         num_draft=args.num_draft, max_tokens=args.max_tokens, top_k=top_k, facts=facts,
         rounds=len(meta["k"]), mean_accept=float(np.mean(meta["n_accept"])),
         per_prompt=per_prompt,

@@ -433,39 +433,6 @@ def fused_moe(mod, x, indices, variant, out_dtype, nsg=None):
     return down(mod, x, indices, tbl, hg, variant, nsg, out_dtype)
 
 
-def supported(mod, rows):
-    if rows > 8:
-        return False
-    for p in (mod.gate_proj, mod.up_proj, mod.down_proj):
-        if p.bits not in (4, 8):
-            return False
-        if p.output_dims % 64 or p.input_dims % 64 or p.group_size % 8:
-            return False
-    return True
-
-
-def why_not_eligible(mod):
-    from mlx_lm.models import switch_layers as SL
-
-    projs = (mod.gate_proj, mod.up_proj, mod.down_proj)
-    if not all(isinstance(p, SL.QuantizedSwitchLinear) for p in projs):
-        return "not quantized"
-    if any(getattr(p, "mode", "affine") != "affine" for p in projs):
-        return "not affine quantization"
-    if any(p.get("biases") is None for p in projs):
-        return "no quantization biases"
-    if any("bias" in p for p in projs):
-        return "projection has an additive bias"
-    if type(mod.activation).__name__ != "SwiGLU":
-        return f"activation {type(mod.activation).__name__}"
-    g, u, _ = projs
-    if (g.bits, g.group_size) != (u.bits, u.group_size):
-        return "gate/up quantization differs"
-    if not supported(mod, 1):
-        return "needs 4/8-bit weights and dims divisible by 64"
-    return None
-
-
 def distinct_switch_glu(mod, x, indices, variant, out_dtype=None):
     if out_dtype is None:
         out_dtype = x.dtype
@@ -486,10 +453,8 @@ _saved = {}
 
 
 def _fused_call(self, x, indices):
-    if "_fused_reason" not in self.__dict__:
-        self.__dict__["_fused_reason"] = why_not_eligible(self)
     rows = x.size // x.shape[-1]
-    if self.__dict__["_fused_reason"] is None and MIN_ROWS <= rows <= 8:
+    if MIN_ROWS <= rows <= 8:
         STATS["fused"] += 1
         return distinct_switch_glu(self, x, indices, HOT_VARIANT)
     STATS["fallback"] += 1

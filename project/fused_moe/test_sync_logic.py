@@ -52,7 +52,6 @@ def sim_v8(work, nprep, nt1, resident, rng):
 
 
 def sim_v9(work, nprep, n_gu, np_, resident, rng):
-    phases = [[i for i, w in enumerate(work) if w[0] == k] for k in ("prep", "gate_up", "down")]
     arrivals = 0
     launched, running = 0, []
     total_steps = 0

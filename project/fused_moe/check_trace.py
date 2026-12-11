@@ -53,14 +53,10 @@ def main():
         mod = SimpleNamespace(**{f"{p}_proj": load_proj(root, l, p, pb[p], pg[p]) for p in ("gate", "up", "down")})
         for r, rows in rounds:
             base = os.path.join(root, "rounds", f"R{r}_L{l}")
-            if not os.path.exists(base + "_x.npy"):
-                continue
             x = mx.array(np.load(base + "_x.npy"))
             idx = mx.array(np.load(base + "_idx.npy"))
             y = np.load(base + "_y.npy")
             y32 = np.load(base + "_y32.npy")
-            if not fused.supported(mod, rows):
-                continue
             for v in VARIANTS:
                 got = np.array(fused.distinct_switch_glu(mod, x, idx, v, out_dtype=mx.float32))
                 srel = float(np.abs(got - y32).max() / np.abs(y32).max())
