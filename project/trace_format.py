@@ -1,9 +1,3 @@
-"""Writer for the CUDA replay trace. The format is documented in TRACE_FORMAT.md.
-
-Everything is plain .npy (little-endian, C order) plus a meta.txt of
-`key value` lines, so the C++ side needs no JSON or npz library.
-"""
-
 import os
 
 import numpy as np
@@ -18,12 +12,6 @@ def _np(a, dtype=None):
 
 
 def fp32_expert_output(mod, x, idx):
-    """SwitchGLU's math with float32 activations, scales and biases.
-
-    Same weights (4-bit values are exact in any dtype), so this is the
-    precision-independent answer the CUDA replay must reproduce; MLX's
-    gather_qmm in float32 matches s*q+b arithmetic to ~1e-7.
-    """
     import mlx.core as mx
     import mlx.nn as nn
 
@@ -47,16 +35,6 @@ class TraceWriter:
         self.rounds = []
 
     def write_model(self, model, facts, top_k, layers=None, ref_expert=0):
-        """Write the 4-bit expert weights of the chosen MoE layers.
-
-        Per layer l and projection p in {gate, up, down}:
-          weights/L{l}_{p}_q.npy   uint32  [E, out, in*bits/32]  packed values (4- or 8-bit;
-                                                                  per projection, see proj_bits)
-          weights/L{l}_{p}_s.npy   float32 [E, out, in/group]    scales
-          weights/L{l}_{p}_b.npy   float32 [E, out, in/group]    biases
-        plus weights/L{l}_{p}_e{ref}_deq.npy, MLX's own dequantization of one
-        expert, so the CUDA dequantizer can be checked on its own.
-        """
         import mlx.core as mx
 
         from common import find_moe_layers
@@ -104,17 +82,6 @@ class TraceWriter:
         )
 
     def write_round(self, round_id, calls, layers=None, modules=None):
-        """calls: RoutingRecorder output for one verify pass, with tensors.
-
-        rounds/R{r}_L{l}_x.npy    float32 [rows, hidden]        expert-block input
-        rounds/R{r}_L{l}_idx.npy  int32   [rows, top_k]         chosen experts
-        rounds/R{r}_L{l}_y.npy    float32 [rows, top_k, hidden] per-expert output, as MLX
-                                                                 computed it (model dtype)
-        rounds/R{r}_L{l}_y32.npy  float32 [rows, top_k, hidden] the same output recomputed
-                                                                 by MLX entirely in float32:
-                                                                 the strict replay reference
-        modules: {moe_layer: SwitchGLU}, needed for y32.
-        """
         import mlx.core as mx
 
         rows = None

@@ -1,14 +1,3 @@
-"""v9 (global-barrier, persistent threadgroups): how many threadgroups can it use?
-
-For each persistent count NP, runs v9 on one real MoE layer at 8 rows and reports
-whether a bounded spin tripped (= not all NP threadgroups were resident, i.e. the
-barrier would have deadlocked), whether the output matches v7, and the time.
-Too few threadgroups leaves the GPU idle; too many deadlocks. v8 (ready flags)
-needs no such tuning, which is part of the comparison.
-
-  python fused_moe/sweep_persist.py --target models/granite-3b-a800m-4bit
-"""
-
 import argparse
 import os
 import statistics

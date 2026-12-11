@@ -1,9 +1,3 @@
-"""Tiny random MoE models for testing the scripts without downloading weights.
-
-Draft = target with slightly perturbed weights, so drafts are often but not
-always accepted, which exercises both the accept and reject paths.
-"""
-
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
@@ -33,8 +27,6 @@ def tiny_qwen3_moe(seed=0, layers=4, experts=16, top_k=4, hidden=128, inter=64, 
 
 
 def tiny_granite_moe_mlxlm(seed=1, layers=4, experts=10, top_k=4, hidden=128, inter=64):
-    """Granite quantized exactly as mlx_lm.convert does: bf16 weights, then
-    mlx-lm's Granite recipe (expert down_proj, o_proj, router at 8 bits)."""
     from mlx_lm.utils import quantize_model
 
     mx.random.seed(seed)
@@ -70,7 +62,6 @@ def tiny_granite_moe(seed=1, layers=2, experts=8, top_k=2, hidden=128, inter=64)
 
 
 def perturbed_copy(model_fn, scale=0.02, seed=7, **kw):
-    """A copy of model_fn(**kw) with small noise on float weights (a 'draft')."""
     m = model_fn(**kw)
     mx.random.seed(seed)
     params = tree_flatten(m.parameters())

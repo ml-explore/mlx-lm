@@ -1,19 +1,7 @@
-"""NumPy model of the distinct-expert kernel's indexing (runs anywhere, no GPU).
-
-Mirrors fused.py's Metal code step by step: the in-threadgroup task table
-(distinct experts in order of first appearance, pairs per expert), the
-packed-weight unpacking (lowest bits first), group indexing, and the
-pair -> row mapping. It does not model timing or simdgroup reduction order.
-
-Used by test_logic.py to check the kernel's logic against MLX's own
-gather_qmm on CPU before the Metal code ever runs.
-"""
-
 import numpy as np
 
 
 def task_table(idx):
-    """idx: flat int array of length P. Returns [(expert, [pairs])] per slot."""
     P = len(idx)
     first = [all(idx[q] != idx[p] for q in range(p)) for p in range(P)]
     slot_e = {}
@@ -28,7 +16,6 @@ def task_table(idx):
 
 
 def unpack_row(words, scales, biases, bits, gs):
-    """One packed weight row -> float32 values, as the kernel computes them."""
     per = 32 // bits
     mask = (1 << bits) - 1
     n = len(words) * per
@@ -46,10 +33,6 @@ def unpack_expert(wq, s, b, e, bits, gs):
 
 
 def distinct_switch_glu(x, idx, gate, up, down, cache=None):
-    """x [R, H] float32; idx [R, K]; gate/up/down = (wq, s, b, bits, gs) numpy.
-
-    Returns y [R, K, H] float32 and the task table.
-    """
     R, H = x.shape
     K = idx.shape[1]
     flat = idx.reshape(-1).astype(np.int64)
@@ -78,9 +61,6 @@ def distinct_switch_glu(x, idx, gate, up, down, cache=None):
 
 
 def distinct_switch_glu_v1(x, idx, gate, up, down, KC=64, NSG=4):
-    """NumPy model of v1 (simdgroup-matrix tiles, rows <= 8), mirroring its indexing:
-    lane -> (output n = lane // 4, quarter = lane % 4) staging of KC-wide weight chunks,
-    A = all 8 (padded) activation rows, expert-grouped h layout hg[slot*8 + i]."""
     R, H = x.shape
     K = idx.shape[1]
     assert R <= 8
@@ -91,7 +71,6 @@ def distinct_switch_glu_v1(x, idx, gate, up, down, KC=64, NSG=4):
     xa[:R] = x
 
     def stage(proj, e, o0, kc, IN):
-        """8 x KC block of dequantized weights, filled the way the 32 lanes fill it."""
         wq, s, b, bits, gs = proj
         per, vpl = 32 // bits, KC // 4
         wpl, mask = vpl // per, (1 << bits) - 1
@@ -136,8 +115,6 @@ def distinct_switch_glu_v1(x, idx, gate, up, down, KC=64, NSG=4):
 
 
 def _mlx_lane_coords(lane):
-    """(row, col) of a lane's two elements in an 8x8 simdgroup matrix, per MLX's mma.h.
-    The kernel measures this at run time; any layout that covers all 64 elements works."""
     qid = lane // 4
     fm = (qid & 4) + ((lane // 2) % 4)
     fn = (qid & 2) * 2 + (lane % 2) * 2
@@ -150,8 +127,6 @@ def perm64(a):
 
 
 def distinct_switch_glu_v2(x, idx, gate, up, down):
-    """NumPy model of v2: permuted 64-column blocks, lanes filling their own B elements
-    from whole packed words, h written in permuted order."""
     R, H = x.shape
     K = idx.shape[1]
     assert R <= 8

@@ -1,11 +1,3 @@
-"""Check the kernel's indexing logic (via emulate.py) against MLX's gather_qmm.
-
-Runs on any machine with MLX (CPU is fine); no Metal needed. Covers 4-bit and
-mixed 4/8-bit experts, 1-16 rows, repeated and distinct routing.
-
-  python fused_moe/test_logic.py
-"""
-
 import os
 import sys
 

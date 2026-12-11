@@ -1,12 +1,3 @@
-"""Run the Metal kernel on a recorded trace (real weights, inputs and routing).
-
-Same checks as the CUDA replay: strict against y32 (MLX's float32 recompute),
-informational against y (what MLX actually produced in bf16).
-
-  python fused_moe/check_trace.py runs/granite/trace
-  python fused_moe/check_trace.py runs/qwen/trace
-"""
-
 import os
 import sys
 from types import SimpleNamespace

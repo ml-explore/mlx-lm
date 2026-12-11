@@ -1,18 +1,3 @@
-"""Greedy speculative decoding on MLX with per-layer routing logs.
-
-Runs the target + draft pair over a set of prompts. For every verify pass it
-records which experts each row picked in each MoE layer, the draft model's
-probability for each drafted token, how many drafts were accepted, and the
-verify latency. Optionally dumps full expert inputs/outputs for a few rounds
-in the CUDA replay format.
-
-Example (Qwen pair, as in our task list):
-  python spec_decode.py --target mlx-community/Qwen3-30B-A3B-4bit \
-      --draft mlx-community/Qwen3-0.6B-4bit --num-draft 7 --out runs/qwen
-
-Output: <out>/routing.npz, <out>/summary.json, and <out>/trace/ if --dump-rounds > 0.
-"""
-
 import argparse
 import json
 import os
@@ -26,7 +11,6 @@ from common import REC
 
 
 def draft_step(draft, cache, y):
-    """One draft forward on y (1 or 2 tokens). Returns (token, prob)."""
     logits = draft(y[None], cache=cache)[0, -1]
     probs = mx.softmax(logits.astype(mx.float32), axis=-1)
     tok = mx.argmax(probs)
@@ -34,12 +18,6 @@ def draft_step(draft, cache, y):
 
 
 def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None):
-    """Greedy speculative decoding; mirrors mlx_lm's speculative_generate_step.
-
-    on_round(info) is called after every verify pass with a dict holding the
-    round's tokens, acceptance, draft probabilities, timing and routing calls.
-    Returns the generated token list.
-    """
     tcache, dcache = common.new_cache(target), common.new_cache(draft)
     draft_y = common.prefill(draft, dcache, ids)
     y = common.prefill(target, tcache, ids)
@@ -115,7 +93,6 @@ def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None)
 
 
 def greedy_baseline(target, ids, max_tokens):
-    """Plain autoregressive greedy decoding, for tokens/s and output checking."""
     cache = common.new_cache(target)
     y = common.prefill(target, cache, ids)
     out = []
@@ -131,7 +108,6 @@ def greedy_baseline(target, ids, max_tokens):
 
 
 def routing_array(calls, num_layers, top_k):
-    """calls -> int16 [rows, layers, top_k]."""
     rows = calls[0][1].reshape(-1, top_k).shape[0]
     arr = np.full((rows, num_layers, top_k), -1, np.int16)
     for layer, idx, _, _ in calls:
@@ -169,7 +145,6 @@ def main():
 
 
 def run(target, draft, tok, args, prompts=None):
-    """Separated from main() so tests can call it with tiny models."""
     layers = common.tag_moe_layers(target)
     facts = common.moe_facts(target)
     top_k = common.top_k_of(target)

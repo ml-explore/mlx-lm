@@ -1,8 +1,3 @@
-"""End to end on tiny models: spec_decode -> bench_verify -> analyze.
-
-Also checks the union and expected-token math against brute force.
-"""
-
 import os
 import sys
 import tempfile

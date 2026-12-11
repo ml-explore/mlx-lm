@@ -1,11 +1,3 @@
-"""Checks spec_decode on tiny random models (CPU is fine).
-
-1. Speculative output must equal plain greedy output token for token.
-2. Routing is recorded for every target MoE layer on every verify pass, and
-   matches the expert ids the router computes for the same rows.
-3. A MoE draft model is never recorded.
-"""
-
 import os
 import sys
 import tempfile

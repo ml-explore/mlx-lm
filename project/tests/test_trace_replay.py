@@ -1,9 +1,3 @@
-"""Write traces from tiny models, build the CPU replay, and require it to pass;
-then corrupt one expert id and require it to fail.
-
-Two traces: an all-4-bit Qwen3-MoE, and a Granite-MoE quantized with mlx-lm's
-own recipe (expert down_proj at 8 bits), which is what mlx_lm.convert produces."""
-
 import os
 import shutil
 import subprocess

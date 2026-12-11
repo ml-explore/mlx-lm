@@ -1,7 +1,3 @@
-"""Check v2's indexing (emulate.distinct_switch_glu_v2) against MLX's gather_qmm.
-
-  python fused_moe/test_logic_v2.py
-"""
 import os
 import sys
 

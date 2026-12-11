@@ -1,23 +1,3 @@
-"""One MoE layer, stock MLX vs the distinct-expert kernel, rows 1..8.
-
-Three routings with the same number of (row, expert) pairs:
-  same      every row picks the same top-k experts   (distinct = k)
-  random    each row picks k random experts           (realistic-ish)
-  distinct  rows pick disjoint experts                (distinct = rows*k, capped at E)
-
-The fused kernel should follow distinct experts: "same" stays near the 1-row
-cost. Effective bandwidth = distinct experts x bytes per expert / time.
-
-Warm vs cold: by default one layer is timed with 20 back-to-back calls, so its
-weights partly stay in the GPU's caches and bandwidth looks higher than in a
-real forward pass. --cold instead calls every MoE layer once per timed step
-(each layer has its own weights, far more than fit in cache) and reports the
-mean per layer, which is what a verify pass actually sees.
-
-  python fused_moe/bench_layer.py --target mlx-community/Qwen3-30B-A3B-4bit
-  python fused_moe/bench_layer.py --target models/granite-3.1-3b-a800m-4bit --layer 16
-"""
-
 import argparse
 import json
 import os
@@ -36,7 +16,6 @@ import fused
 
 
 def timeit(fn, reps, inner=20):
-    """Median over reps of the mean time of `inner` back-to-back calls (one eval)."""
     mx.eval(fn())
     mx.eval(fn())
     ts = []
@@ -89,7 +68,6 @@ def main():
         return timeit(lambda: [fn(m) for m in mods], args.reps, inner=inner) / len(mods)
 
     def cpu_ms(fn):
-        """Host time to build one step's graph (no GPU work): Python + MLX dispatch."""
         ts = []
         for _ in range(max(3, args.reps // 3)):
             t0 = time.perf_counter()

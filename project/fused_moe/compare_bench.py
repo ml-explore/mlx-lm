@@ -1,12 +1,3 @@
-"""Side-by-side verify cost: stock MLX vs the distinct-expert kernel.
-
-Reads two bench.json files written by bench_verify.py (one without and one
-with --fused) and prints, per row count, the full verify pass, the MoE-only
-time, and the same-vs-distinct expert test.
-
-  python fused_moe/compare_bench.py runs/qwen/bench.json runs/qwen_fused/bench.json
-"""
-
 import json
 import statistics
 import sys

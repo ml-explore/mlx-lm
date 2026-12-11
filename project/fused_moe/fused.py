@@ -1,42 +1,3 @@
-"""Distinct-expert MoE kernel for MLX (Apple GPU).
-
-MLX's stock path (SwitchGLU -> gather_qmm) does the work per (row, expert)
-pair: if 8 rows all pick expert 5, expert 5's weights are streamed 8 times.
-At decode/verify sizes the expert matmuls are memory-bound, so that makes
-verify cost grow with pairs instead of with distinct experts.
-
-This kernel reads each distinct expert's weights ONCE per call and applies
-them to every row that chose it.
-
-Structure (two dispatches, no cross-threadgroup synchronization):
-
-  kernel 1 (gate_up): h[p, :] = silu(Wg[e] x_r) * (Wu[e] x_r)   for every pair p=(r, k)
-  kernel 2 (down):    y[p, :] = Wd[e] h[p, :]
-
-  Work unit: one threadgroup = (slot, tile). A slot is one distinct expert; a
-  tile is NSG consecutive output neurons, one per simdgroup. The simdgroup's
-  32 lanes stride over the packed weight row (coalesced uint32 loads),
-  dequantize each word once, and FMA it into an accumulator per row of that
-  expert (at most MAXR rows). simd_sum reduces at the end.
-
-  Task table: every threadgroup rebuilds the (tiny) table "distinct experts ->
-  pairs" from the routing indices in threadgroup memory (P = rows*top_k <= 256
-  entries, O(P^2) integer compares). That costs a few hundred cycles but
-  needs no extra dispatch and no host round trip. Slots beyond the number of
-  distinct experts exit immediately.
-
-  Kernel 1 -> kernel 2 is a true dependency (a down tile of expert e needs
-  all of h for e's pairs), which is what a single-dispatch version would
-  have to synchronize across threadgroups (global barrier or per-expert
-  ready counters). This two-dispatch version is the baseline for that study.
-
-Weights use MLX's affine quantization unchanged: W = scale * q + bias, q packed
-lowest bits first into uint32, group size along the input dimension. Gate and
-up must share bits/group; down may differ (Granite: 4-bit gate/up, 8-bit down).
-Math is float32 (activations, dequantized weights, accumulators); the output
-is cast back to the input dtype.
-"""
-
 import math
 
 import mlx.core as mx
@@ -813,7 +774,6 @@ _PREP_KERNEL = r"""
 """
 
 def _out_typed(src, old):
-    """Make the down kernel write the output dtype (template OT) instead of float."""
     assert old in src, old
     return src.replace(old, old.replace("= ", "= static_cast<OT>(", 1).rstrip(";") + ");")
 
@@ -869,7 +829,6 @@ _HALF_VARIANTS = ("v11", "v11h", "v12")
 
 
 def _fold_gate_up(src):
-    """v7 gate_up source -> v12: half A/B tiles, raw-q B, per-block fold."""
     reps = [
         ("simdgroup_float8x8 Cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);",
          "simdgroup_float8x8 Cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
@@ -1030,7 +989,6 @@ def _get_kernels():
 
 
 def _get_half_kernels(v):
-    """v11 / v11h kernels, compiled on first use (a compile error here does not break v0-v10)."""
     k = _get_kernels()
     if f"down_{v}" not in k:
         if "prep_half" not in k:
@@ -1085,7 +1043,6 @@ def _get_v12_kernels():
 
 
 def _distinct_v12(mod, x, indices, out_dtype):
-    """v11 with the gate/up scale+bias folded once per 64-column block."""
     k = _get_v12_kernels()
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     H = x.shape[-1]
@@ -1135,7 +1092,6 @@ def _dims(*vals):
 
 
 def _pad8(xr):
-    """[R, H] float32 -> [8, H], zero rows appended (R <= 8)."""
     R, H = xr.shape
     if R == 8:
         return xr
@@ -1146,13 +1102,11 @@ def _pad8(xr):
 
 
 def _perm64(a):
-    """Within every 64-column block, column 8*k + t moves to 8*t + k (v2's tile order)."""
     r, D = a.shape
     return a.reshape(r, D // 64, 8, 8).swapaxes(2, 3).reshape(r, D)
 
 
 def _distinct_v45(mod, x, indices, v):
-    """v4 (one tile per simdgroup) or v5 (split-K), both reading a shared task table."""
     k = _get_kernels()
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     H = x.shape[-1]
@@ -1196,7 +1150,6 @@ def _distinct_v45(mod, x, indices, v):
 
 
 def _distinct_v67(mod, x, indices, v, out_dtype, nsg=None):
-    """3 GPU operations: prep (table + activations), gate_up, down (writes out_dtype)."""
     nsg = nsg or HOT_NSG
     if v == "v6":
         nsg = NSG_V1
@@ -1280,7 +1233,6 @@ def v11h_ok(mod, rows):
 
 
 def v12_ok(mod, rows):
-    """v12 also needs the gate/up group size to be a multiple of 64 (scale constant per block)."""
     return v2_ok(mod, rows) and mod.gate_proj.group_size % 64 == 0 and mod.up_proj.group_size % 64 == 0
 
 
@@ -1332,7 +1284,6 @@ def _distinct_v3(mod, x, indices):
 
 
 def v2_ok(mod, rows):
-    """v2: <= 8 rows, 4- or 8-bit, dims that tile by 8 outputs / 64 columns, group >= 8."""
     if rows > 8:
         return False
     for p in (mod.gate_proj, mod.up_proj, mod.down_proj):
@@ -1377,7 +1328,6 @@ def _distinct_v2(mod, x, indices):
 
 
 def v1_ok(mod, rows):
-    """v1 handles <= 8 rows when every dimension tiles by 8 outputs / KC columns."""
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     if rows > 8:
         return False
@@ -1436,7 +1386,6 @@ def _maxr(rows):
 
 
 def _static_reason(mod):
-    """Checks that depend only on the module (not on the call); None if eligible."""
     from mlx_lm.models import switch_layers as SL
 
     projs = (mod.gate_proj, mod.up_proj, mod.down_proj)
@@ -1472,18 +1421,10 @@ def _rows_reason(x, indices):
 
 
 def why_not_eligible(mod, x, indices):
-    """None if the fused path can handle this call, else a reason string."""
     return _static_reason(mod) or _rows_reason(x, indices)
 
 
 def distinct_switch_glu(mod, x, indices, out_dtype=None, variant="auto"):
-    """Same result as SwitchGLU.__call__(x, indices), shape [..., K, H].
-
-    Math is float32; the result is cast to out_dtype (default: x.dtype).
-    variant: "v6" / "v7" (v4 / v5 with 3 GPU operations per call), "v4" (v2 + shared task table), "v5" (v3 + shared task table),
-    "v3" (v2 + split-K + prefetch, <= 8 rows), "v2" (register-direct simdgroup-matrix, <= 8 rows), "v1" (simdgroup-matrix
-    with threadgroup staging, <= 8 rows), "v0" (simple, <= 32 rows), or "auto" (best that applies).
-    """
     H = x.shape[-1]
     rows = x.size // H
     if variant == "auto":
@@ -1574,8 +1515,6 @@ MIN_ROWS = int(_os.environ.get("FUSED_MIN_ROWS", "7"))
 
 
 def _fused_call(self, x, indices):
-    """Patched SwitchGLU.__call__. Kept lean: during a verify pass MLX builds the whole
-    graph in Python before the GPU starts, so per-call Python work adds to latency."""
     static = self.__dict__.get("_fused_static", _UNSET)
     if static is _UNSET:
         static = _static_reason(self)
@@ -1615,7 +1554,6 @@ def _v2_static_ok(mod):
 
 
 def set_variant(spec):
-    """'v11' or 'v11@8' (variant @ simdgroups per threadgroup) -> sets HOT_VARIANT / HOT_NSG."""
     global HOT_VARIANT, HOT_NSG
     v, _, n = spec.partition("@")
     HOT_VARIANT = v
@@ -1625,11 +1563,6 @@ def set_variant(spec):
 
 
 def install():
-    """Route every SwitchGLU call through the distinct-expert kernel (with fallback).
-
-    Works with or without common.py's routing recorder: if common is
-    imported, its wrapper keeps recording and calls the fused path inside.
-    """
     import sys
 
     from mlx_lm.models import switch_layers as SL

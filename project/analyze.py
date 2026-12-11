@@ -1,40 +1,3 @@
-"""Expert-union statistics, memory traffic, cost table, and the go/no-go.
-
-Inputs:  <run>/routing.npz + <run>/summary.json  (from spec_decode.py)
-         <run>/bench.json                         (from bench_verify.py)
-Outputs: <run>/analysis.json, <run>/report.md, <run>/fig_*.png
-
-THE GO/NO-GO QUESTION
-In-pass truncation only beats a pre-pass rule (EVICT-style) if the experts a
-round actually reads differ enough from the average that knowing them changes
-the cut, AND the first few layers' routing predicts the rest. This script
-replays every logged round under several cut policies, using the measured
-cost model, and compares realized tokens per millisecond:
-
-  fixed-all      verify every drafted row
-  fixed-best     the single best fixed row count, chosen in hindsight
-  pre-pass       per round, maximize E[tokens]/avg_cost(r), using draft
-                 probabilities and the AVERAGE cost of r rows (what EVICT does)
-  in-pass@l      decide after seeing routing for the first l MoE layers;
-                 earlier layers already ran with all rows; later layers'
-                 experts are extrapolated from the first l
-  in-pass-oracle same, but with this round's full routing known (upper bound)
-
-E[tokens](r) = 1 + sum_{i<r} prod_{j<=i} q_j. By default q_j is the draft
-probability calibrated to how often drafts with that probability were really
-accepted (fit 2-fold by prompt); --value draft uses raw draft probabilities.
-Every policy uses the same estimate, so only the cost information differs.
-Realized tokens for r rows = min(accepted, r-1) + 1.
-Cost(r) = a + b * experts_read(r) + c * r  (fit from bench.json) + draft time.
-
-Verdict: GO if the best realistic in-pass policy beats pre-pass by at least
---threshold (default 5%) in tokens/ms. If only the oracle clears it, the
-per-round information is there but early layers do not predict it. If even
-the oracle does not, in-pass truncation cannot beat a pre-pass rule here.
-Simplifications: one cut point per round (the real kernel can cut at every
-layer), and attention for dropped rows is charged in proportion to layers.
-"""
-
 import argparse
 import json
 import os
@@ -51,7 +14,6 @@ def load_run(d):
 
 
 def prefix_unions(routing, offsets, E):
-    """Per round: U[r-1, l] = distinct experts among the first r rows at layer l."""
     out = []
     for i in range(len(offsets) - 1):
         R = routing[offsets[i]: offsets[i + 1]].astype(np.int64)
@@ -63,15 +25,12 @@ def prefix_unions(routing, offsets, E):
 
 
 def expected_tokens(p, r):
-    """1 + sum_{i=1}^{r-1} prod_{j<=i} p_j."""
     if r <= 1:
         return 1.0
     return 1.0 + float(np.cumprod(p[: r - 1]).sum())
 
 
 def conditional_samples(dprobs, k, n, sel):
-    """(p, accepted) for every draft that was actually judged: draft j counts
-    only if drafts 1..j-1 were accepted (greedy verify stops at the first miss)."""
     ps, ys = [], []
     for i in np.flatnonzero(sel):
         for j in range(min(int(n[i]) + 1, int(k[i]))):
@@ -81,8 +40,6 @@ def conditional_samples(dprobs, k, n, sel):
 
 
 def fit_calibration(ps, ys, bins=10, prior=5.0):
-    """Binned map p -> P(accepted | earlier drafts accepted), with quantile
-    bin edges and shrinkage toward the overall rate (prior pseudo-counts)."""
     base = ys.mean() if len(ys) else 0.5
     if len(ps) < 2 * bins:
         return lambda p: np.full_like(np.asarray(p, float), base)
@@ -98,12 +55,6 @@ def fit_calibration(ps, ys, bins=10, prior=5.0):
 
 
 def value_model(dprobs, k, n, prompt_id, mode="calibrated"):
-    """Per-round arrays q_j used in E[tokens](r) = 1 + sum_i prod_{j<=i} q_j.
-
-    'draft'      q_j = the draft model's own probability (what EVICT uses)
-    'calibrated' q_j = P(accepted | earlier accepted, draft prob), learned
-                 2-fold by prompt so no round is scored by a map fit on itself
-    """
     if mode == "draft":
         return np.nan_to_num(dprobs), {"mode": "draft"}
     folds = prompt_id % 2
@@ -127,7 +78,6 @@ def value_model(dprobs, k, n, prompt_id, mode="calibrated"):
 
 
 def fit_cost(bench):
-    """verify_ms = a + b*experts_read + c*rows, by least squares."""
     v = bench["verify"]
     X = np.array([[1.0, x["experts_read_total"], x["rows"]] for x in v])
     y = np.array([x["verify_ms_median"] for x in v])
@@ -251,7 +201,6 @@ def simulate(U_list, k, n, qvals, cost, draft_ms, decision_layers):
 
 
 def early_late_correlation(U_list, decision_layers):
-    """Does the last row's new-expert count in early layers predict later layers?"""
     K = max(U.shape[0] for U in U_list)
     full = [U for U in U_list if U.shape[0] == K and K > 1]
     if len(full) < 3:

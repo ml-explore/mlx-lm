@@ -1,23 +1,3 @@
-"""Does a fused kernel pick the same next token as stock MLX? (no drift)
-
-Speculative-decoding runs cannot answer this cleanly: once one near-tie
-token flips, the rest of the text differs and acceptance is compared on
-different continuations. Here every mode sees IDENTICAL inputs:
-
-  1. For each prompt, generate a greedy continuation with stock MLX one
-     token at a time (1-row passes, like plain decoding).
-  2. Walk that text in windows of --rows tokens. For each window run one
-     verify pass per mode on the same cache and the same rows, and take the
-     argmax token of every row.
-  3. Report how often modes agree, and how close the stock logits were
-     (top-1 minus top-2 gap) where they disagree.
-
-The "stock 8-row vs 1-row" line is the floor: MLX itself picks a different
-kernel for 8 rows than for 1, so some near-ties already flip with stock.
-
-  python fused_moe/agree.py --target models/granite-3b-a800m-4bit
-"""
-
 import argparse
 import os
 import statistics

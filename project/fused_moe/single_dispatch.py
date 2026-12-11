@@ -1,50 +1,3 @@
-"""Single-dispatch MoE block: the cross-threadgroup synchronization study.
-
-v7 runs the MoE block as three dependent dispatches (prep -> gate_up -> down).
-Each dispatch boundary is an implicit device-wide barrier, but also a launch
-and a pipeline drain, which is the per-call latency v7 still loses on. Here
-the whole block is ONE dispatch and the dependencies are enforced inside it.
-
-Phases and dependencies
-  prep      item 0 builds the task table; every prep item writes a chunk of
-            the padded, permuted float32 activations (xa)
-  gate_up   one item per (slot, 8-output tile); needs the table and all of xa
-  down      one item per (slot, 8-output tile); needs every gate_up tile of
-            THAT slot (expert), not of all experts
-
-v8: per-expert ready flags + ordered work queue (one item per threadgroup)
-  Each threadgroup claims an item number from an atomic counter, so items are
-  claimed in order prep < gate_up < down. A gate_up item waits until the
-  "prep done" counter reaches the number of prep items; a down item for slot s
-  waits until ready[s] reaches the number of gate_up tiles per slot.
-  Deadlock freedom does not need any co-residency guarantee: an item only
-  waits on lower-numbered items, which were claimed by threadgroups that are
-  already running.
-
-v9: global barriers + persistent threadgroups
-  NP threadgroups (FUSED_PERSIST, default 80) loop over each phase's items
-  with stride NP and meet at a grid-wide barrier (atomic arrival counter)
-  between phases. Every expert waits for the slowest tile of the previous
-  phase. If the NP threadgroups are not all resident at once this would
-  deadlock; Metal gives no guarantee, so every spin is bounded and sets an
-  error flag instead of hanging.
-
-v10: v8 with a lagged slot-major claim order (gu(s+1) is claimed before down(s)),
-  so fewer threadgroups sit spinning on unfinished experts. Same deadlock argument.
-
-Handoffs use device-scope sequentially consistent fences, which our Metal
-litmus tests (base M5) showed are required and sufficient for cross-
-threadgroup message passing.
-
-Counters (int32, zeroed per call)
-  ctr[0] work queue   ctr[1] prep items done   ctr[2 + s] gate_up tiles done for slot s
-  ctr[66] barrier arrivals   ctr[67] error flag (a bounded spin timed out)
-
-The compute (split-K over the 4 simdgroups, weights dequantized straight into
-simdgroup-matrix registers, permuted 64-column blocks) is v7's, moved into
-device functions.
-"""
-
 import math
 import os
 
@@ -376,8 +329,6 @@ def ok(mod, rows):
 
 
 def switch_glu(mod, x, indices, variant="v8", out_dtype=None, persist=None):
-    """One dispatch for the whole MoE block.
-    variant: "v8" (ready flags), "v10" (ready flags, lagged slot-major order), "v9" (global barrier)."""
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     H = x.shape[-1]
     K = indices.shape[-1]
@@ -410,6 +361,5 @@ def switch_glu(mod, x, indices, variant="v8", out_dtype=None, persist=None):
 
 
 def timed_out(variant):
-    """True if the last call of this variant hit a bounded spin (deadlock guard)."""
     c = LAST_CTR.get(variant)
     return bool(c is not None and int(c[67].item()) != 0)

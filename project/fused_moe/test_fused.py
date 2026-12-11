@@ -1,17 +1,3 @@
-"""Correctness of the Metal distinct-expert kernel (needs an Apple GPU).
-
-For each case it compares the kernel's output with
-  strict:  MLX's float32 recompute of SwitchGLU (same weights, float32 math);
-           must match to rel err <= 1e-4 (only summation order differs)
-  vs-mlx:  the stock bf16 SwitchGLU output; informational, expected within
-           ~2% / cosine >= 0.9999 because MLX rounds to bf16 in between.
-
-Shapes include the real Granite (1536/512/40 experts, 8-bit down) and Qwen
-(2048/768/128 experts) expert sizes with random weights.
-
-  python fused_moe/test_fused.py
-"""
-
 import os
 import sys
 

@@ -1,17 +1,3 @@
-"""Scheduler simulation of the single-dispatch synchronization (no GPU needed).
-
-Models the GPU as: threadgroups are launched in index order, at most `resident`
-run at once, a running threadgroup is never descheduled, and the order in which
-running threadgroups make progress is random. Checks
-  v8 (ordered queue + per-expert ready flags): always finishes, for ANY resident
-     limit >= 1, and never lets a down tile run before its expert's gate_up tiles;
-  v9 (global barriers, NP persistent threadgroups): finishes when NP <= resident,
-     and deadlocks (all running threadgroups spin, the rest can never launch)
-     when NP > resident -- which is why the kernel bounds its spins.
-
-  python fused_moe/test_sync_logic.py
-"""
-
 import random
 
 
@@ -23,7 +9,6 @@ def items(nprep, slots, nt1, nt2):
 
 
 def items_lagged(nprep, slots, nt1, nt2):
-    """v10's claim order: gu(0) | gu(1) down(0) | gu(2) down(1) | ... | down(slots-1)."""
     out = [("prep", None)] * nprep + [("gate_up", 0)] * nt1
     for g in range(1, slots):
         out += [("gate_up", g)] * nt1 + [("down", g - 1)] * nt2

@@ -1,29 +1,3 @@
-"""Verify latency at 1-8 rows, plus MoE-only timing and a repeated-expert test.
-
-Three measurements, all on the target model:
-
-1. Full verify pass at r = 1..max-rows rows on real contexts. Rows are the
-   target's own greedy continuation (what fully accepted drafts look like), so
-   routing is realistic rather than random. Each r is timed several times in
-   shuffled order and the median kept; one extra untimed pass records how many
-   distinct experts each layer read.
-
-2. MoE-only time: just the expert matmuls (every layer's SwitchGLU) on the
-   recorded inputs and expert ids, i.e. "MoE time per round" without
-   attention, router or LM head.
-
-3. Repeated expert ids: one MoE layer timed with synthetic routing where every
-   row picks the SAME top-k experts vs. rows picking DIFFERENT experts. Same
-   number of (row, expert) pairs, very different number of distinct experts.
-   If "same" costs as much as "distinct", MLX's gather_qmm re-reads repeated
-   experts from memory; if "same" stays near the 1-row cost, it does not.
-   Note mlx-lm sorts indices once rows*top_k >= 64 (8 rows at top-8), which
-   changes the access pattern; the output marks those points.
-
-Example:
-  python bench_verify.py --target mlx-community/Qwen3-30B-A3B-4bit --out runs/qwen
-"""
-
 import argparse
 import json
 import os
@@ -45,7 +19,6 @@ def median_time(fn, reps, warmup=2):
 
 
 def verify_latency(target, contexts, max_rows, reps, L, top_k):
-    """contexts: list of (prompt_ids, continuation_ids). Returns list of records."""
     records = []
     for cid, (ids, cont) in enumerate(contexts):
         cache = common.new_cache(target)
@@ -91,7 +64,6 @@ def verify_latency(target, contexts, max_rows, reps, L, top_k):
 
 
 def moe_only_time(target, calls, reps):
-    """Time every MoE layer's SwitchGLU on recorded (x, ids); returns seconds."""
     mods = {i: m for i, _, m in common.find_moe_layers(target)}
     REC.enabled = False
 
@@ -103,7 +75,6 @@ def moe_only_time(target, calls, reps):
 
 
 def repeated_expert_test(target, layer, max_rows, top_k, reps, bytes_per_expert):
-    """Same-experts vs distinct-experts routing on one layer."""
     _, _, mod = common.find_moe_layers(target)[layer]
     E = mod.gate_proj.weight.shape[0]
     hidden = common.moe_facts(target)["hidden"]

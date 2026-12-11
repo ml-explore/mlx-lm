@@ -1,20 +1,3 @@
-"""Where does the time in one verify pass go? Stock vs fused, same process.
-
-For one real context it times a verify pass at the given row counts with
-stock mlx-lm and with each fused variant in --variants (default v6,v7).
-(An earlier version also had a "wrapper" mode, the patch forwarding to stock:
-it matched stock, so the patch's Python cost is negligible.)
-and splits each pass into
-  build    host time to construct the forward graph (Python + MLX dispatch;
-           the GPU has not started yet)
-  total    build + GPU execution (mx.eval)
-
-If fused's GPU part (total - build) is smaller than stock's but total is not,
-the loss is on the host side.
-
-  python fused_moe/diag_verify.py --target models/granite-3b-a800m-4bit
-"""
-
 import argparse
 import os
 import statistics

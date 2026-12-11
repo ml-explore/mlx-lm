@@ -1,11 +1,3 @@
-"""Shared helpers: model loading, routing capture, cache helpers, expert sizes.
-
-Routing capture works by wrapping mlx_lm's SwitchGLU.__call__, which every
-MoE model in mlx-lm (qwen3_moe, granitemoe, mixtral, olmoe, ...) uses for its
-expert matmuls. Only SwitchGLU instances that tag_moe_layers() marked on the
-*target* model are recorded, so a MoE draft model is never logged by mistake.
-"""
-
 import re
 import time
 
@@ -15,13 +7,6 @@ from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
 
 
 class RoutingRecorder:
-    """Collects (moe_layer, indices, x, y) for each tagged SwitchGLU call.
-
-    enabled          -- record anything at all
-    capture_tensors  -- also keep the expert input x and output y (for the
-                        CUDA replay trace); off by default because y is large
-    Arrays are kept lazy; call take() to evaluate and clear them.
-    """
 
     def __init__(self):
         self.enabled = False
@@ -59,7 +44,6 @@ SL.SwitchGLU.__call__ = _recording_call
 
 
 def find_moe_layers(model):
-    """Return [(moe_index, decoder_layer_index, SwitchGLU module)] in layer order."""
     found = []
     for name, mod in model.named_modules():
         if isinstance(mod, SL.SwitchGLU):
@@ -72,7 +56,6 @@ def find_moe_layers(model):
 
 
 def tag_moe_layers(model):
-    """Mark the target model's SwitchGLU modules so the recorder logs them."""
     layers = find_moe_layers(model)
     if not layers:
         raise RuntimeError("target model has no SwitchGLU (MoE) layers")
@@ -88,7 +71,6 @@ def untag(model):
 
 
 def moe_facts(model):
-    """Expert count, top-k, sizes, and bytes per expert for each MoE layer."""
     layers = find_moe_layers(model)
     _, _, first = layers[0]
     gp = first.gate_proj
@@ -129,7 +111,6 @@ def moe_facts(model):
 
 
 def top_k_of(model):
-    """Experts per token, read from the model config."""
     args = getattr(model, "args", None)
     for key in ("num_experts_per_tok", "top_k", "moe_top_k"):
         v = getattr(args, key, None)
@@ -190,7 +171,6 @@ PROMPTS = [
 
 
 def prefill(model, cache, ids, step=512):
-    """Run ids[:-1] into cache; return the last token as an array of shape (1,)."""
     y = mx.array(ids, mx.uint32)
     while y.size > 1:
         n = min(step, y.size - 1)
@@ -210,7 +190,6 @@ def trim(cache, n):
 
 
 def sync_time(fn):
-    """Time fn() including GPU completion. fn must return arrays to evaluate."""
     mx.synchronize()
     t0 = time.perf_counter()
     out = fn()
