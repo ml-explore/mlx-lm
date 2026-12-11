@@ -2,17 +2,33 @@
 
 You can use use the `mlx-lm` package to fine-tune an LLM with low rank
 adaptation (LoRA) for a target task.[^lora] The example also supports quantized
-LoRA (QLoRA).[^qlora] LoRA fine-tuning works with the following model families:
+LoRA (QLoRA).[^qlora] LoRA fine-tuning works with all model families 
+supported by MLX-LM, which currently includes (but is not limited to):
 
-- Mistral
-- Llama
-- Phi2
-- Mixtral
-- Qwen2
-- Gemma
-- OLMo
-- MiniCPM
-- InternLM2
+- **Qwen** (Qwen2, Qwen3, Qwen3.5, Qwen4, and Qwen-Coder variants)
+- **DeepSeek** (DeepSeek, DeepSeek V2, V3, V4.1)
+- **GLM** (GLM, GLM-4)
+- **Llama** (Llama 2, 3, 4)
+- **Mistral** & **Mixtral**
+- **Gemma** (Gemma 2, 3, 4, and Gemma-N variants)
+- **Inkling**  (Incling, Incling 2)
+- **Ernie** (Ernie 4.5, Ernie 4.5 MoE)
+- **Phi** (Phi-2, Phi-3)
+- **OLMo** & **OLMoE**
+- **MiniCPM** (MiniCPM, MiniCPM3, MiniCPM5)
+- **InternLM2**
+- **Cohere** (Cohere, Cohere 2)
+- **Exaone** (Exaone, Exaone 4, Exaone MoE)
+- **Baichuan** (Baichuan M1)
+- **Bailing** (Bailing Hybrid, Bailing MoE variants)
+- **Bitnet**
+- **Falcon** (Falcon H1)
+- **Emerging architectures** (e.g., AFM7, AFMoE, Apertus, Dots1, Flint, Gear)
+
+> [!NOTE]
+> While the core LoRA logic applies broadly, always verify that the specific 
+> model variant you are using has a compatible chat template and linear layer 
+> structure for your target fine-tuning task.
 
 ## Contents
 
