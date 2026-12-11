@@ -13,7 +13,7 @@ __all__ = [
     "load_processor",
 ]
 
-PROCESSORS = ("muse_spark",)
+PROCESSORS = ("muse_spark", "qwen4_exp")
 
 # A checkpoint converted without its encoders has none of these, and takes
 # only text.
