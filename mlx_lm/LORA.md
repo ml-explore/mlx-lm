@@ -11,7 +11,7 @@ supported by MLX-LM, which currently includes (but is not limited to):
 - **Llama** (Llama 2, 3, 4)
 - **Mistral** & **Mixtral**
 - **Gemma** (Gemma 2, 3, 4, and Gemma-N variants)
-- **Inkling**  (Incling, Incling 2)
+- **Inkling**  (Inkling, Inkling 2)
 - **Ernie** (Ernie 4.5, Ernie 4.5 MoE)
 - **Phi** (Phi-2, Phi-3)
 - **OLMo** & **OLMoE**
