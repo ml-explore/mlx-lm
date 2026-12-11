@@ -1,0 +1,25 @@
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 5134.83it/s]
+timing full verify pass, rows 1..8, 6 contexts x 15 reps
+timing MoE-only (expert matmuls of all layers)
+repeated-expert test on MoE layer 0
+
+rows  verify ms   MoE ms  experts read  MiB unique  MoE GB/s
+   1      12.35     5.16           384       972.0     197.6
+   2      17.09    10.05           603      1525.9     159.2
+   3      21.14    15.25           793      2007.7     138.1
+   4      25.80    20.44           962      2435.9     124.9
+   5      30.85    26.27          1094      2769.2     110.5
+   6      35.48    30.84          1232      3117.2     106.0
+   7      39.73    36.36          1374      3477.5     100.3
+   8      40.04    35.81          1476      3737.0     109.4
+
+rows   same ms  distinct ms  distinct uniq  sorted
+   1     0.329        0.320              8  
+   2     0.432        0.449             16  
+   3     0.560        0.536             24  
+   4     0.676        0.624             32  
+   5     0.756        0.732             40  
+   6     0.869        0.784             48  
+   7     0.915        0.877             56  
+   8     0.948        0.945             64  yes
+-> runs/qwen/bench.json

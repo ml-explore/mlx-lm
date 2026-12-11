@@ -1,0 +1,104 @@
+import argparse
+import os
+import statistics
+import sys
+
+import mlx.core as mx
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import common
+import fused_moe.fused as fused
+
+
+def set_mode(mode):
+    if mode == "stock":
+        fused.uninstall()
+    else:
+        fused.install()
+        fused.set_variant(mode)
+        fused.MIN_ROWS = 2
+
+
+def greedy_continuation(model, ids, n):
+    set_mode("stock")
+    cache = common.new_cache(model)
+    y = common.prefill(model, cache, ids)
+    out = []
+    for _ in range(n):
+        t = mx.argmax(model(y[None], cache=cache)[0, -1])
+        mx.eval(t)
+        out.append(t.item())
+        y = t.reshape(1).astype(mx.uint32)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--variants", default="v7,v11")
+    ap.add_argument("--rows", type=int, default=8)
+    ap.add_argument("--tokens", type=int, default=256)
+    ap.add_argument("--prompts", type=int, default=len(common.PROMPTS))
+    args = ap.parse_args()
+
+    from mlx_lm import load
+
+    model, tok = load(args.target)
+    variants = args.variants.split(",")
+    modes = variants + ["stock"]
+    R = args.rows
+
+    n_pos = 0
+    agree = {v: 0 for v in variants}
+    agree_greedy = {m: 0 for m in modes}
+    gaps_dis = {v: [] for v in variants}
+    gaps_all = []
+
+    for pid, text in enumerate(common.PROMPTS[: args.prompts]):
+        ids = common.encode_prompt(tok, text)
+        cont = greedy_continuation(model, ids, args.tokens)
+        cache = common.new_cache(model)
+        y = common.prefill(model, cache, ids)
+        seq = [int(y.item())] + cont
+        # Run each mode on the same 8-row windows and compare next-token choices with stock
+        for w in range(0, len(cont) - R + 1, R):
+            rows = mx.array(seq[w: w + R], mx.uint32)[None]
+            target = np.array(seq[w + 1: w + R + 1])
+            logits = {}
+            for m in modes:
+                set_mode(m)
+                out = model(rows, cache=cache)[0].astype(mx.float32)
+                mx.eval(out)
+                logits[m] = np.array(out)
+                if m != "stock":
+                    common.trim(cache, R)
+            s = logits["stock"]
+            s_arg = s.argmax(-1)
+            top2 = np.sort(s, axis=-1)[:, -2:]
+            gap = top2[:, 1] - top2[:, 0]
+            gaps_all.extend(gap.tolist())
+            n_pos += R
+            for m in modes:
+                agree_greedy[m] += int((logits[m].argmax(-1) == target).sum())
+            for v in variants:
+                a = logits[v].argmax(-1)
+                same = a == s_arg
+                agree[v] += int(same.sum())
+                gaps_dis[v].extend(gap[~same].tolist())
+        print(f"prompt {pid}: {n_pos} positions so far", flush=True)
+    fused.uninstall()
+
+    print(f"\n{args.target}: {n_pos} positions\n")
+    print(f"stock {R}-row vs 1-row: {100 * agree_greedy['stock'] / n_pos:.2f}% same token")
+    for v in variants:
+        print(f"{v} vs stock: {100 * agree[v] / n_pos:.2f}% same token")
+    print(f"\nlogit gap (top-1 minus top-2), median over all positions: {statistics.median(gaps_all):.3f}")
+    for v in variants:
+        if gaps_dis[v]:
+            print(f"median gap where {v} disagrees with stock: {statistics.median(gaps_dis[v]):.3f}")
+
+if __name__ == "__main__":
+    main()

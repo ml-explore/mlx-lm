@@ -1,0 +1,20 @@
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files:   8%|▊         | 1/12 [00:00<00:01,  6.32it/s]Fetching 12 files:  25%|██▌       | 3/12 [00:00<00:00, 11.64it/s]Fetching 12 files:  50%|█████     | 6/12 [00:00<00:00, 15.62it/s]Fetching 12 files:  67%|██████▋   | 8/12 [00:01<00:00,  5.43it/s]Fetching 12 files:  67%|██████▋   | 8/12 [00:20<00:00,  5.43it/s]Fetching 12 files:  75%|███████▌  | 9/12 [01:12<00:44, 14.98s/it]Fetching 12 files:  83%|████████▎ | 10/12 [02:42<01:04, 32.25s/it]Fetching 12 files:  92%|█████████▏| 11/12 [02:45<00:24, 24.95s/it]Fetching 12 files: 100%|██████████| 12/12 [02:47<00:00, 19.09s/it]Fetching 12 files: 100%|██████████| 12/12 [02:47<00:00, 13.98s/it]
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Fetching 9 files:  22%|██▏       | 2/9 [00:00<00:00, 13.40it/s]Fetching 9 files:  56%|█████▌    | 5/9 [00:00<00:00, 19.68it/s]Fetching 9 files:  89%|████████▉ | 8/9 [00:00<00:00, 16.82it/s]Fetching 9 files: 100%|██████████| 9/9 [00:05<00:00,  1.56it/s]
+target: 48 MoE layers, 128 experts, top-8, 2.53 MiB per expert
+prompt 0: 256 tokens, 62 rounds, 4.13 tok/round, 40.2 tok/s (greedy 114.5 tok/s, x0.35, match=False)
+prompt 1: 256 tokens, 104 rounds, 2.46 tok/round, 61.1 tok/s (greedy 112.6 tok/s, x0.54, match=False)
+prompt 2: 256 tokens, 55 rounds, 4.65 tok/round, 110.0 tok/s (greedy 111.7 tok/s, x0.98, match=False)
+prompt 3: 256 tokens, 134 rounds, 1.91 tok/round, 46.4 tok/s (greedy 97.0 tok/s, x0.48, match=False)
+prompt 4: 256 tokens, 92 rounds, 2.78 tok/round, 64.7 tok/s (greedy 104.7 tok/s, x0.62, match=False)
+prompt 5: 256 tokens, 65 rounds, 3.94 tok/round, 90.2 tok/s (greedy 103.6 tok/s, x0.87, match=False)
+prompt 6: 256 tokens, 62 rounds, 4.13 tok/round, 89.6 tok/s (greedy 103.4 tok/s, x0.87, match=False)
+prompt 7: 256 tokens, 85 rounds, 3.01 tok/round, 68.6 tok/s (greedy 103.1 tok/s, x0.67, match=False)
+prompt 8: 256 tokens, 126 rounds, 2.03 tok/round, 45.7 tok/s (greedy 103.6 tok/s, x0.44, match=False)
+prompt 9: 256 tokens, 112 rounds, 2.29 tok/round, 51.3 tok/s (greedy 103.9 tok/s, x0.49, match=False)
+prompt 10: 256 tokens, 78 rounds, 3.28 tok/round, 69.7 tok/s (greedy 104.5 tok/s, x0.67, match=False)
+prompt 11: 256 tokens, 101 rounds, 2.53 tok/round, 54.1 tok/s (greedy 104.7 tok/s, x0.52, match=False)
+prompt 12: 256 tokens, 95 rounds, 2.69 tok/round, 56.9 tok/s (greedy 94.9 tok/s, x0.60, match=False)
+prompt 13: 256 tokens, 87 rounds, 2.94 tok/round, 59.6 tok/s (greedy 103.7 tok/s, x0.57, match=False)
+prompt 14: 256 tokens, 54 rounds, 4.74 tok/round, 91.5 tok/s (greedy 103.0 tok/s, x0.89, match=False)
+prompt 15: 256 tokens, 94 rounds, 2.72 tok/round, 51.2 tok/s (greedy 102.8 tok/s, x0.50, match=False)
+1406 verify rounds, mean accepted drafts 1.92 -> runs/qwen

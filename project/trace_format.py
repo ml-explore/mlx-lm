@@ -1,0 +1,102 @@
+import os
+
+import numpy as np
+
+
+def _np(a, dtype=None):
+    if dtype is not None:
+        a = a.astype(dtype)
+    return np.array(a)
+
+
+def fp32_expert_output(mod, x, idx):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    f32 = mx.float32
+    h = mx.expand_dims(x.astype(f32), (-2, -3))
+
+    def proj(p, v):
+        return mx.gather_qmm(v, p.weight, p.scales.astype(f32), p.biases.astype(f32),
+                             rhs_indices=idx, transpose=True, group_size=p.group_size, bits=p.bits)
+
+    act = nn.silu(proj(mod.gate_proj, h)) * proj(mod.up_proj, h)
+    return proj(mod.down_proj, act).squeeze(-2)
+
+
+class TraceWriter:
+    def __init__(self, root):
+        self.root = root
+        os.makedirs(os.path.join(root, "weights"), exist_ok=True)
+        os.makedirs(os.path.join(root, "rounds"), exist_ok=True)
+        self.meta = {}
+        self.rounds = []
+
+    def write_model(self, model, facts, top_k, layers=None, ref_expert=0):
+        import mlx.core as mx
+
+        from common import find_moe_layers
+
+        all_layers = find_moe_layers(model)
+        chosen = list(range(len(all_layers)))
+        if layers is not None:
+            chosen = list(layers)
+        for l in chosen:
+            _, _, mod = all_layers[l]
+            for pname in ("gate", "up", "down"):
+                p = getattr(mod, f"{pname}_proj")
+                base = os.path.join(self.root, "weights", f"L{l}_{pname}")
+                np.save(base + "_q.npy", _np(p.weight))
+                np.save(base + "_s.npy", _np(p.scales, mx.float32))
+                np.save(base + "_b.npy", _np(p.biases, mx.float32))
+                deq = mx.dequantize(
+                    p.weight[ref_expert], p.scales[ref_expert].astype(mx.float32),
+                    p.biases[ref_expert].astype(mx.float32),
+                    group_size=p.group_size, bits=p.bits,
+                )
+                np.save(base + f"_e{ref_expert}_deq.npy", _np(deq, mx.float32))
+
+        pb, pg = facts["proj_bits"], facts["proj_group"]
+        self.meta.update(
+            num_experts=facts["num_experts"],
+            top_k=top_k,
+            hidden=facts["hidden"],
+            intermediate=facts["intermediate"],
+            bits=facts["bits"],
+            group_size=facts["group_size"],
+            proj_bits=" ".join(f"{n}:{pb[n]}" for n in ("gate", "up", "down")),
+            proj_group=" ".join(f"{n}:{pg[n]}" for n in ("gate", "up", "down")),
+            activation="swiglu",
+            ref_expert=ref_expert,
+            layers=" ".join(str(l) for l in chosen),
+        )
+
+    def write_round(self, round_id, calls, layers=None, modules=None):
+        import mlx.core as mx
+
+        rows = None
+        for layer, idx, x, y in calls:
+            if layers is not None and layer not in layers:
+                continue
+            base = os.path.join(self.root, "rounds", f"R{round_id}_L{layer}")
+            xa = _np(x.reshape(-1, x.shape[-1]), mx.float32)
+            ia = _np(idx.reshape(-1, idx.shape[-1]), mx.int32)
+            ya = _np(y.reshape(-1, y.shape[-2], y.shape[-1]), mx.float32)
+            rows = xa.shape[0]
+            self.meta["dtype"] = str(x.dtype).replace("mlx.core.", "")
+            np.save(base + "_x.npy", xa)
+            np.save(base + "_idx.npy", ia)
+            np.save(base + "_y.npy", ya)
+            if modules is not None:
+                y32 = fp32_expert_output(modules[layer], x, idx)
+                np.save(base + "_y32.npy", _np(y32.reshape(ya.shape)))
+        if rows is not None:
+            self.rounds.append((round_id, rows))
+
+    def close(self, extra=None):
+        if extra:
+            self.meta.update(extra)
+        self.meta["rounds"] = " ".join(f"{r}:{n}" for r, n in self.rounds)
+        with open(os.path.join(self.root, "meta.txt"), "w") as f:
+            for k, v in self.meta.items():
+                f.write(f"{k} {v}\n")

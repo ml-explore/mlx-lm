@@ -1,0 +1,64 @@
+import argparse
+import os
+import sys
+
+import mlx.core as mx
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import fused_moe.fused as fused
+import fused_moe.single_dispatch as sd
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--counts", default="8,16,32,64,80,120,160,240,320,480,640,960")
+    ap.add_argument("--rows", type=int, default=8)
+    ap.add_argument("--reps", type=int, default=20)
+    args = ap.parse_args()
+
+    import common
+    from mlx_lm import load
+
+    model, _ = load(args.target)
+    layers = common.find_moe_layers(model)
+    mod = layers[len(layers) // 2][2]
+    K = common.top_k_of(model)
+    E = mod.gate_proj.num_experts
+    H = mod.gate_proj.input_dims
+    rng = np.random.default_rng(0)
+    x = mx.random.normal((1, args.rows, H)).astype(mod.gate_proj.scales.dtype)
+    idx = mx.array(np.stack([rng.choice(E, K, replace=False) for _ in range(args.rows)]).astype(np.uint32))
+    idx = idx.reshape(1, args.rows, K)
+    ref = fused.distinct_switch_glu(mod, x, idx, out_dtype=mx.float32, variant="v7")
+    mx.eval(ref)
+
+    def t(fn):
+        return common.median_ms(fn, args.reps, warmup=1)
+
+    print(f"{args.target}: one MoE layer, {args.rows} rows, median ms\n")
+    print(f"v7: {t(lambda: fused.distinct_switch_glu(mod, x, idx, variant='v7')):.3f} ms")
+    print(f"v8: {t(lambda: sd.switch_glu(mod, x, idx, 'v8')):.3f} ms\n")
+    for variant in ("v8", "v10"):
+        got = sd.switch_glu(mod, x, idx, variant, out_dtype=mx.float32)
+        mx.eval(got)
+        rel = float(np.abs(np.array(got) - np.array(ref)).max() / np.abs(np.array(ref)).max())
+        print(f"{variant}: timed out {sd.timed_out(variant)}, rel err vs v7 {rel:.1e}")
+    print()
+    print(f"{'NP':>5} {'timed out':>10} {'rel err':>9} {'v9 ms':>8}")
+    for n in [int(c) for c in args.counts.split(",")]:
+        got = sd.switch_glu(mod, x, idx, "v9", out_dtype=mx.float32, persist=n)
+        mx.eval(got)
+        tripped = sd.timed_out("v9")
+        rel = float(np.abs(np.array(got) - np.array(ref)).max() / np.abs(np.array(ref)).max())
+        ms = float("nan")
+        if not tripped:
+            ms = t(lambda: sd.switch_glu(mod, x, idx, "v9", persist=n))
+        print(f"{n:>5} {str(tripped):>10} {rel:>9.1e} {ms:>8.3f}")
+
+
+if __name__ == "__main__":
+    main()

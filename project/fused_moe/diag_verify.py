@@ -1,0 +1,73 @@
+import argparse
+import os
+import statistics
+import sys
+import time
+
+import mlx.core as mx
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import common
+import fused_moe.fused as fused
+
+
+def run_mode(model, cache, rows_all, rows, reps):
+    builds, totals = [], []
+    for i in range(reps + 3):
+        t0 = time.perf_counter()
+        out = model(rows_all[:rows][None], cache=cache)
+        t1 = time.perf_counter()
+        mx.eval(out)
+        t2 = time.perf_counter()
+        common.trim(cache, rows)
+        if i >= 3:
+            builds.append(t1 - t0)
+            totals.append(t2 - t0)
+    return statistics.median(builds) * 1e3, statistics.median(totals) * 1e3
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--rows", default="2,4,7,8")
+    ap.add_argument("--reps", type=int, default=30)
+    ap.add_argument("--variants", default="v7,v8,v10,v9")
+    ap.add_argument("--min-rows", type=int, default=2)
+    args = ap.parse_args()
+
+    from mlx_lm import load
+
+    model, tok = load(args.target)
+    ids = common.encode_prompt(tok, common.PROMPTS[0])
+    cache = common.new_cache(model)
+    y = common.prefill(model, cache, ids)
+    cont = tok.encode(" The quick brown fox jumps over the lazy dog again and again")[:7]
+    rows_all = mx.concatenate([y, mx.array(cont, mx.uint32)])
+
+    def use(variant):
+        def setup():
+            if variant == "stock":
+                fused.uninstall()
+            else:
+                fused.install()
+                fused.set_variant(variant)
+                fused.MIN_ROWS = args.min_rows
+        return setup
+
+    modes = [("stock", use("stock"))] + [(v, use(v)) for v in args.variants.split(",")]
+    print(f"{args.target}: verify pass, {args.reps} reps per cell (medians, ms)\n")
+    print(f"{'rows':>4} | " + " | ".join(f"{m:>7} build  total    gpu" for m, _ in modes))
+    for r in [int(v) for v in args.rows.split(",")]:
+        cells = []
+        for name, setup in modes:
+            setup()
+            b, t = run_mode(model, cache, rows_all, r, args.reps)
+            cells.append(f"{'':>7} {b:>5.2f} {t:>6.2f} {t - b:>6.2f}")
+        print(f"{r:>4} | " + " | ".join(cells))
+    fused.uninstall()
+
+
+if __name__ == "__main__":
+    main()

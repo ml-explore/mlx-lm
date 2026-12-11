@@ -1,0 +1,223 @@
+{
+ "target": "mlx-community/Qwen3-30B-A3B-4bit",
+ "layer": 24,
+ "bytes_per_expert": 2654208.0,
+ "results": [
+  {
+   "rows": 1,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.08191875094780698,
+   "fused_ms": 0.1299020994338207,
+   "stock_GBps": 259.2039521394636,
+   "fused_GBps": 163.45897481678193
+  },
+  {
+   "rows": 1,
+   "routing": "random",
+   "distinct": 8,
+   "stock_ms": 0.0486624994664453,
+   "fused_ms": 0.14935000072000548,
+   "stock_GBps": 436.3455275173739,
+   "fused_GBps": 142.1738459834888
+  },
+  {
+   "rows": 1,
+   "routing": "distinct",
+   "distinct": 8,
+   "stock_ms": 0.6214979497599415,
+   "fused_ms": 0.18225209933007136,
+   "stock_GBps": 34.1653001561818,
+   "fused_GBps": 116.50710240404057
+  },
+  {
+   "rows": 2,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.14389165007742122,
+   "fused_ms": 0.2535125007852912,
+   "stock_GBps": 147.56703386593438,
+   "fused_GBps": 83.75785783433042
+  },
+  {
+   "rows": 2,
+   "routing": "random",
+   "distinct": 16,
+   "stock_ms": 0.0858958504977636,
+   "fused_ms": 0.30687085090903565,
+   "stock_GBps": 494.40488398337334,
+   "fused_GBps": 138.38827596104395
+  },
+  {
+   "rows": 2,
+   "routing": "distinct",
+   "distinct": 16,
+   "stock_ms": 0.08633955003460869,
+   "fused_ms": 0.3077062501688488,
+   "stock_GBps": 491.864133910557,
+   "fused_GBps": 138.01256223003838
+  },
+  {
+   "rows": 3,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.10424165084259585,
+   "fused_ms": 0.27124795014970005,
+   "stock_GBps": 203.69654383220276,
+   "fused_GBps": 78.28138051653947
+  },
+  {
+   "rows": 3,
+   "routing": "random",
+   "distinct": 23,
+   "stock_ms": 0.11695205030264333,
+   "fused_ms": 0.5333229506504722,
+   "stock_GBps": 521.9813063732174,
+   "fused_GBps": 114.46494834985768
+  },
+  {
+   "rows": 3,
+   "routing": "distinct",
+   "distinct": 24,
+   "stock_ms": 0.11870000016642734,
+   "fused_ms": 0.5582395504461601,
+   "stock_GBps": 536.6553657176569,
+   "fused_GBps": 114.1104960210871
+  },
+  {
+   "rows": 4,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.13506874965969473,
+   "fused_ms": 0.3718292005942203,
+   "stock_GBps": 157.20634161120276,
+   "fused_GBps": 57.10596146313005
+  },
+  {
+   "rows": 4,
+   "routing": "random",
+   "distinct": 30,
+   "stock_ms": 0.15568960079690441,
+   "fused_ms": 0.8362020991626196,
+   "stock_GBps": 511.44225171385506,
+   "fused_GBps": 95.22367867736573
+  },
+  {
+   "rows": 4,
+   "routing": "distinct",
+   "distinct": 32,
+   "stock_ms": 0.15966664941515774,
+   "fused_ms": 0.8732187503483146,
+   "stock_GBps": 531.9498862856256,
+   "fused_GBps": 97.26618440811167
+  },
+  {
+   "rows": 5,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.1605541998287663,
+   "fused_ms": 0.4872604491538368,
+   "stock_GBps": 132.2523111986236,
+   "fused_GBps": 43.577647307253855
+  },
+  {
+   "rows": 5,
+   "routing": "random",
+   "distinct": 35,
+   "stock_ms": 0.189339549979195,
+   "fused_ms": 1.1897896009031683,
+   "stock_GBps": 490.63853806670465,
+   "fused_GBps": 78.0787459643972
+  },
+  {
+   "rows": 5,
+   "routing": "distinct",
+   "distinct": 40,
+   "stock_ms": 0.20096040097996593,
+   "fused_ms": 1.2974187498912215,
+   "stock_GBps": 528.3046783459797,
+   "fused_GBps": 81.83041906007709
+  },
+  {
+   "rows": 6,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.19182705000275746,
+   "fused_ms": 0.6134625000413507,
+   "stock_GBps": 110.69170901442091,
+   "fused_GBps": 34.61281496190678
+  },
+  {
+   "rows": 6,
+   "routing": "random",
+   "distinct": 38,
+   "stock_ms": 0.2168333507142961,
+   "fused_ms": 1.5013458498287946,
+   "stock_GBps": 465.149404682193,
+   "fused_GBps": 67.17966017723465
+  },
+  {
+   "rows": 6,
+   "routing": "distinct",
+   "distinct": 48,
+   "stock_ms": 0.26825000095414,
+   "fused_ms": 1.7666479005129077,
+   "stock_GBps": 474.9374969127424,
+   "fused_GBps": 72.11509659791949
+  },
+  {
+   "rows": 7,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.2196271001594141,
+   "fused_ms": 0.7550770998932421,
+   "stock_GBps": 96.68052797030857,
+   "fused_GBps": 28.12118656889761
+  },
+  {
+   "rows": 7,
+   "routing": "random",
+   "distinct": 45,
+   "stock_ms": 0.2669000008609146,
+   "fused_ms": 1.980404149799142,
+   "stock_GBps": 447.5060307783272,
+   "fused_GBps": 60.31059872910984
+  },
+  {
+   "rows": 7,
+   "routing": "distinct",
+   "distinct": 56,
+   "stock_ms": 0.33750419970601797,
+   "fused_ms": 2.3066854497301392,
+   "stock_GBps": 440.396439894581,
+   "fused_GBps": 64.43689494698508
+  },
+  {
+   "rows": 8,
+   "routing": "same",
+   "distinct": 8,
+   "stock_ms": 0.22598329960601404,
+   "fused_ms": 0.9146666488959454,
+   "stock_GBps": 93.96120880179818,
+   "fused_GBps": 23.214647681349525
+  },
+  {
+   "rows": 8,
+   "routing": "random",
+   "distinct": 51,
+   "stock_ms": 0.3309041989268735,
+   "fused_ms": 2.488881250610575,
+   "stock_GBps": 409.0749178734786,
+   "fused_GBps": 54.38773262757804
+  },
+  {
+   "rows": 8,
+   "routing": "distinct",
+   "distinct": 64,
+   "stock_ms": 0.40632294985698536,
+   "fused_ms": 2.9249333500047214,
+   "stock_GBps": 418.0647735004616,
+   "fused_GBps": 58.07630180692007
+  }
+ ]
+}

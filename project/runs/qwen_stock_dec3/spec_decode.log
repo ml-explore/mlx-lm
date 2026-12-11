@@ -1,0 +1,20 @@
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 4880.41it/s]
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 2630.02it/s]
+target: 48 MoE layers, 128 experts, top-8, 2.53 MiB per expert
+prompt 0: 256 tokens, 62 rounds, 4.13 tok/round, 63.9 tok/s (greedy 119.4 tok/s, x0.54, match=False)
+prompt 1: 256 tokens, 104 rounds, 2.46 tok/round, 62.8 tok/s (greedy 116.8 tok/s, x0.54, match=False)
+prompt 2: 256 tokens, 55 rounds, 4.65 tok/round, 112.5 tok/s (greedy 118.6 tok/s, x0.95, match=False)
+prompt 3: 256 tokens, 134 rounds, 1.91 tok/round, 49.0 tok/s (greedy 117.6 tok/s, x0.42, match=False)
+prompt 4: 256 tokens, 92 rounds, 2.78 tok/round, 71.1 tok/s (greedy 118.4 tok/s, x0.60, match=False)
+prompt 5: 256 tokens, 65 rounds, 3.94 tok/round, 97.5 tok/s (greedy 118.1 tok/s, x0.83, match=False)
+prompt 6: 256 tokens, 62 rounds, 4.13 tok/round, 102.5 tok/s (greedy 118.4 tok/s, x0.87, match=False)
+prompt 7: 256 tokens, 85 rounds, 3.01 tok/round, 75.4 tok/s (greedy 118.2 tok/s, x0.64, match=False)
+prompt 8: 256 tokens, 126 rounds, 2.03 tok/round, 51.8 tok/s (greedy 118.3 tok/s, x0.44, match=False)
+prompt 9: 256 tokens, 112 rounds, 2.29 tok/round, 58.3 tok/s (greedy 117.7 tok/s, x0.50, match=False)
+prompt 10: 256 tokens, 78 rounds, 3.28 tok/round, 81.0 tok/s (greedy 118.2 tok/s, x0.69, match=False)
+prompt 11: 256 tokens, 101 rounds, 2.53 tok/round, 62.6 tok/s (greedy 118.0 tok/s, x0.53, match=False)
+prompt 12: 256 tokens, 95 rounds, 2.69 tok/round, 66.4 tok/s (greedy 118.2 tok/s, x0.56, match=False)
+prompt 13: 256 tokens, 87 rounds, 2.94 tok/round, 73.8 tok/s (greedy 118.2 tok/s, x0.62, match=False)
+prompt 14: 256 tokens, 54 rounds, 4.74 tok/round, 116.8 tok/s (greedy 118.1 tok/s, x0.99, match=False)
+prompt 15: 256 tokens, 94 rounds, 2.72 tok/round, 68.0 tok/s (greedy 118.1 tok/s, x0.58, match=False)
+1406 verify rounds, mean accepted drafts 1.92 -> runs/qwen_stock_dec3
