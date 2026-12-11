@@ -1,6 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
-"""Fused sparse prefill attention: DSA (deepseek_v32, glm_moe_dsa), QSA (qwen4_exp).
+"""Fused sparse prefill attention: DSA (deepseek_v32, glm_moe_dsa, kimi_k31), QSA (qwen4_exp).
 
 ``indexed_attention`` computes, for every query, attention over its own selected key rows,
 without a gathered ``[L, topk, ...]`` copy. Two layouts use it:
