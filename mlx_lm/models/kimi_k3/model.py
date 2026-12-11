@@ -6,9 +6,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.kimi_k3 import checkpoint
 from mlx_lm.models.kimi_k3.config import ModelArgs, TextArgs
 from mlx_lm.models.kimi_k3.layers import (
@@ -50,15 +52,9 @@ class KimiK3TextModel(nn.Module):
         self.in_blocks = 0
         self._set_cache_indices()
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
-    ) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         h = self.embed_tokens(inputs)
         boundary_dtype = h.dtype
-        if cache is None:
-            cache = [None] * self.num_layers
 
         ssm_mask = (
             create_ssm_mask(h, cache[self.ssm_idx])
@@ -105,11 +101,7 @@ class KimiK3TextModel(nn.Module):
                 h = packed[-1]
             else:
                 h = mx.distributed.send(h.astype(boundary_dtype), dst)
-            if cache[-1] is not None:
-                if hasattr(cache[-1], "keys"):
-                    cache[-1].keys = mx.depends(cache[-1].keys, h)
-                else:
-                    cache[-1][0] = mx.depends(cache[-1][0], h)
+            cache[-1].depends_on(h)
         elif blocks is not None:
             if self.training or self._output_res_w_eff is None:
                 self._output_res_w_eff = self.output_attn_res_norm.weight.astype(
@@ -180,7 +172,7 @@ class KimiK3Model(nn.Module):
         self.language_model.pipeline(group)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -192,12 +184,12 @@ class Model(nn.Module):
             )
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         language_model = self.model.language_model
-        out = language_model(inputs, cache)
+        out = language_model(inputs, cache=cache)
         if self.args.text.tie_word_embeddings:
             return language_model.embed_tokens.as_linear(out)
         return self.lm_head(out)
@@ -345,7 +337,7 @@ class Model(nn.Module):
         caches: List[Any] = []
         for layer in self.layers:
             if layer.is_linear:
-                caches.append(ArraysCache(size=2))
+                caches.append(legacy_cache.ArraysCache(size=2))
             else:
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
         return caches

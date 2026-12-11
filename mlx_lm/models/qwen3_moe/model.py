@@ -6,8 +6,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.qwen3_moe import checkpoint
 from mlx_lm.models.qwen3_moe.config import ModelArgs
 from mlx_lm.models.qwen3_moe.layers import MLP, Qwen3MoeDecoderLayer
@@ -37,38 +39,23 @@ class Qwen3MoeModel(PipelineMixin, nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
         else:
             h = self.embed_tokens(inputs)
 
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
-
         mask = create_attention_mask(h, cache[0])
 
-        # Receive from the previous process in the pipeline
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
+        h = self.pipeline_receive(h)
 
         for layer, c in zip(self.pipeline_layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
-        # Send to the next process in the pipeline
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1].keys = mx.depends(cache[-1].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
+        h = self.pipeline_send(h, cache=cache[-1])
 
         return self.norm(h)
 
@@ -121,7 +108,7 @@ def shard_layers(layers, group: mx.distributed.Group):
             shard_inplace(layer.mlp.switch_mlp.up_proj, "all-to-sharded", group=group)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -133,10 +120,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

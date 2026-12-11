@@ -2,9 +2,10 @@
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gpt_bigcode.config import ModelArgs
 from mlx_lm.models.gpt_bigcode.layers import TransformerBlock
 
@@ -25,32 +26,25 @@ class GPTBigCodeModel(nn.Module):
         self.h = [TransformerBlock(args=args) for _ in range(args.n_layer)]
         self.ln_f = nn.LayerNorm(args.n_embd, eps=args.layer_norm_epsilon)
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         B, L = inputs.shape
 
         hidden_states = self.wte(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.h)
-            position_ids = mx.array(np.arange(L))
-        else:
-            position_ids = mx.array(np.arange(cache[0].offset, cache[0].offset + L))
+        offset = mx.array(cache[0].offset)
+        position_ids = mx.arange(L) + offset[..., None]
 
         mask = create_attention_mask(hidden_states, cache[0])
 
         hidden_states += self.wpe(position_ids)
 
         for layer, c in zip(self.h, cache):
-            hidden_states = layer(hidden_states, mask, cache=c)
+            hidden_states = layer(hidden_states, mask=mask, cache=c)
 
         return self.ln_f(hidden_states)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -60,11 +54,11 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(args.n_embd, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.transformer(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.transformer(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.transformer.wte.as_linear(out)
         else:

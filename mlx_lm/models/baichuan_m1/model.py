@@ -5,11 +5,13 @@ from typing import Any, List
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.baichuan_m1 import checkpoint
 from mlx_lm.models.baichuan_m1.config import ModelArgs
 from mlx_lm.models.baichuan_m1.layers import DecoderLayer
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
+from mlx_lm.models.base import BaseModel
 
 __all__ = [
     "BaichuanModel",
@@ -38,11 +40,8 @@ class BaichuanModel(nn.Module):
             self.first_global_idx = i
             break
 
-    def __call__(self, inputs: mx.array, cache: Any = None) -> mx.array:
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         x = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [(None, None)] * len(self.layers)
 
         if self.first_global_idx is None:
             c_global = None
@@ -59,11 +58,11 @@ class BaichuanModel(nn.Module):
 
         for l, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = swa_mask if l in self.swa_layers else global_mask
-            x = layer(x, mask, c)
+            x = layer(x, mask=mask, cache=c)
         return self.norm(x)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.config = config
@@ -73,8 +72,12 @@ class Model(nn.Module):
         if not config.tie_word_embeddings:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache: Any = None) -> mx.array:
-        outputs = self.model(inputs, cache)
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        outputs = self.model(inputs, cache=cache)
         return self.lm_head(outputs)
 
     def sanitize(self, weights: dict) -> dict:
@@ -88,10 +91,12 @@ class Model(nn.Module):
         caches = []
         for i in range(len(self.model.layers)):
             is_swa = i in self.config.sliding_window_layers
-            conv_cache = ArraysCache(size=2)
+            conv_cache = legacy_cache.ArraysCache(size=2)
             if is_swa:
-                kv_cache = RotatingKVCache(max_size=self.config.sliding_window)
+                kv_cache = legacy_cache.RotatingKVCache(
+                    max_size=self.config.sliding_window
+                )
             else:
-                kv_cache = KVCache()
-            caches.append(CacheList(conv_cache, kv_cache))
+                kv_cache = legacy_cache.KVCache()
+            caches.append(legacy_cache.CacheList(conv_cache, kv_cache))
         return caches

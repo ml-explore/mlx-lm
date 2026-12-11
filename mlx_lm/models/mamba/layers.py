@@ -3,8 +3,14 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    ModelCacheHandle,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.common import swiglu
-from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.mamba.config import ModelArgs
 
 __all__ = [
@@ -59,19 +65,15 @@ class MambaBlock(nn.Module):
             self.intermediate_size, self.hidden_size, bias=args.use_bias
         )
 
-    def __call__(self, x, cache):
-        if cache is None:
-            conv_cache, state_cache = None, None
-        else:
-            conv_cache, state_cache = cache[0], cache[1]
+    def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
+        conv_cache, state_cache = cache[0], cache[1]
 
         output, (new_conv_cache, new_state_cache) = self._process_sequence(
             x, conv_cache, state_cache
         )
 
-        if isinstance(cache, ArraysCache):
-            cache[0] = new_conv_cache
-            cache[1] = new_state_cache
+        cache[0] = new_conv_cache
+        cache[1] = new_state_cache
 
         return output
 
@@ -116,7 +118,7 @@ class MambaBlock(nn.Module):
             new_state += state * mx.exp(mx.expand_dims(delta, -1) * A)
         y = (new_state @ mx.expand_dims(C, -1)).squeeze(2)
         y = y + D * x
-        return y, new_state
+        return y.astype(x.dtype), new_state
 
 
 class ResidualBlock(nn.Module):
@@ -125,8 +127,21 @@ class ResidualBlock(nn.Module):
         self.mixer = MambaBlock(args)
         self.norm = nn.RMSNorm(args.hidden_size)
 
-    def __call__(self, x: mx.array, cache):
-        return self.mixer(self.norm(x), cache) + x
+    def __call__(self, x: mx.array, *, cache: StateCacheHandle) -> mx.array:
+        return self.mixer(self.norm(x), cache=cache) + x
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
+        conv_window = (self.mixer.conv_kernel_size - 1, self.mixer.intermediate_size)
+        ssm_state = (self.mixer.intermediate_size, self.mixer.ssm_state_size)
+        return StateCache(
+            (
+                ShapeDtype(conv_window, dtype=dtype),
+                ShapeDtype(ssm_state, dtype=mx.float32),
+            )
+        )
 
 
 class Mamba(nn.Module):
@@ -136,10 +151,8 @@ class Mamba(nn.Module):
         self.layers = [ResidualBlock(args) for _ in range(args.num_hidden_layers)]
         self.norm_f = nn.RMSNorm(args.hidden_size)
 
-    def __call__(self, x: mx.array, cache):
-        x = self.embeddings(x)
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
+        x = self.embeddings(inputs)
         for layer, c in zip(self.layers, cache):
-            x = layer(x, c)
+            x = layer(x, cache=c)
         return self.norm_f(x)

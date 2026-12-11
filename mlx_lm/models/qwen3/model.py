@@ -6,7 +6,9 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.qwen3 import checkpoint
 from mlx_lm.models.qwen3.config import ModelArgs
 from mlx_lm.models.qwen3.layers import TransformerBlock
@@ -34,20 +36,19 @@ class Qwen3Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
         else:
             h = self.embed_tokens(inputs)
 
-        if cache is None:
-            cache = [None] * len(self.layers)
         mask = create_attention_mask(h, cache[0])
 
         for layer, c in zip(self.layers, cache):
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
@@ -84,7 +85,7 @@ def shard_layers(layers, group: mx.distributed.Group):
         )
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -96,10 +97,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
-        out = self.model(inputs, cache, input_embeddings)
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

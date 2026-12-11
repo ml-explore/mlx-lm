@@ -5,6 +5,15 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    Mask,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -94,10 +103,7 @@ class GatedDeltaNet(nn.Module):
         self.o_norm = RMSNormGated(self.head_v_dim, eps=args.layer_norm_epsilon)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         B, S, _ = x.shape
 
@@ -105,9 +111,9 @@ class GatedDeltaNet(nn.Module):
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        conv_q_state = cache[0] if cache is not None else None
-        conv_k_state = cache[1] if cache is not None else None
-        conv_v_state = cache[2] if cache is not None else None
+        conv_q_state = cache[0]
+        conv_k_state = cache[1]
+        conv_v_state = cache[2]
 
         q = self._apply_conv1d(q, self.q_conv1d, conv_q_state, cache, 0)
         k = self._apply_conv1d(k, self.k_conv1d, conv_k_state, cache, 1)
@@ -119,7 +125,7 @@ class GatedDeltaNet(nn.Module):
 
         q, k = normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
 
-        state = cache[3] if (cache is not None and cache[3] is not None) else None
+        state = cache[3]
         out, state = gated_delta_update(
             q,
             k,
@@ -134,9 +140,8 @@ class GatedDeltaNet(nn.Module):
             allow_neg_eigval=self.allow_neg_eigval,
         )
 
-        if cache is not None:
-            cache[3] = state
-            cache.advance(S)
+        cache[3] = state
+        cache.advance(S)
 
         gate = self.g_proj(x)
         out = out.reshape(-1, self.head_v_dim)
@@ -181,14 +186,29 @@ class LinearAttentionDecoderLayer(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         h = x + self.linear_attn(self.input_layernorm(x), mask=mask, cache=cache)
         out = h + self.mlp(self.post_attention_layernorm(h))
         return out
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        """The queries', keys' and values' conv windows, then the recurrent state."""
+        del token_storage
+        mixer = self.linear_attn
+        key_window = (mixer.conv_kernel_size - 1, mixer.key_dim)
+        value_window = (mixer.conv_kernel_size - 1, mixer.value_dim)
+        recurrent_state = (mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim)
+        return StateCache(
+            (
+                ShapeDtype(key_window, dtype=dtype),
+                ShapeDtype(key_window, dtype=dtype),
+                ShapeDtype(value_window, dtype=dtype),
+                ShapeDtype(recurrent_state, dtype=mx.float32),
+            )
+        )
 
 
 class Attention(nn.Module):
@@ -226,10 +246,7 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -247,14 +264,10 @@ class Attention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            if self.rope is not None:
-                q = self.rope(q, offset=cache.offset)
-                k = self.rope(k, offset=cache.offset)
-            k, v = cache.update_and_fetch(k, v)
-        elif self.rope is not None:
-            q = self.rope(q)
-            k = self.rope(k)
+        if self.rope is not None:
+            q = self.rope(q, offset=cache.offset)
+            k = self.rope(k, offset=cache.offset)
+        k, v = cache.update_and_fetch(k, v)
 
         output = scaled_dot_product_attention(
             q, k, v, cache=cache, scale=self.scale, mask=mask
@@ -276,11 +289,18 @@ class FullAttentionDecoderLayer(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         h = x + self.post_attention_layernorm(self.self_attn(x, mask=mask, cache=cache))
         out = h + self.post_feedforward_layernorm(self.mlp(h))
         return out
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.num_key_value_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )

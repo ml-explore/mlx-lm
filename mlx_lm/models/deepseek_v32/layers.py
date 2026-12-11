@@ -1,12 +1,19 @@
 # Copyright © 2025 Apple Inc.
 
 import math
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import (
+    KeyCache,
+    KeyCacheHandle,
+    RawKVCache,
+    RawKVCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import (
     MultiLinear,
     blocked_topk,
@@ -18,6 +25,7 @@ from mlx_lm.layers.attention import (
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.rope import initialize_rope
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.deepseek_v32.config import ModelArgs
 
 __all__ = [
@@ -28,6 +36,7 @@ __all__ = [
     "Indexer",
     "MoEGate",
     "group_expert_select",
+    "tie_index_cache",
 ]
 
 
@@ -81,10 +90,11 @@ class Indexer(nn.Module):
     def __call__(
         self,
         x: mx.array,
+        *,
         qr: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[Any] = None,
-    ):
+        mask: mx.array | None = None,
+        cache: KeyCacheHandle,
+    ) -> mx.array | None:
         # Computes top_k indices for attention
         b, s, _ = x.shape
         q = self.wq_b(qr)
@@ -93,18 +103,15 @@ class Indexer(nn.Module):
         k = self.k_norm(k)
         k = mx.reshape(k, (b, 1, s, self.head_dim))
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
 
         q = self.rope(q, offset=offset)
         k = self.rope(k, offset=offset)
 
-        if cache is not None:
-            k, _ = cache.update_and_fetch(k, k)
-            # Avoid unevaluated graph growing infinitely
-            cache.values = mx.zeros_like(cache.keys)
-        if k.shape[2] <= self.index_topk:
+        keys = cache.update_and_fetch(k)
+        if cache.num_keys <= self.index_topk:
             return None
-        scores = q @ k.swapaxes(-1, -2)
+        scores = cache.scores(q, keys)
         weights = self.weights_proj(x) * (self.n_heads**-0.5 * self.softmax_scale)
         weights = weights.swapaxes(-1, -2)[..., None]
         # TODO(michalk8): remove once ml-explore/mlx#3784 is merged
@@ -117,6 +124,22 @@ class Indexer(nn.Module):
         return mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
             ..., -self.index_topk :
         ]
+
+    def key_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KeyCache:
+        """The keys alone: the indexer reads no values."""
+        return KeyCache(
+            num_heads=1, key_dim=self.head_dim, dtype=dtype, token_storage=token_storage
+        )
+
+
+def tie_index_cache(
+    attention_cache: RawKVCacheHandle, index_cache: KeyCacheHandle
+) -> None:
+    """Evaluating the attention's cache evaluates the indexer's too: nothing
+    reads its keys while every key fits the top-k."""
+    attention_cache.depends_on(*index_cache.keys)
 
 
 class DeepseekV32Attention(nn.Module):
@@ -187,8 +210,9 @@ class DeepseekV32Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[RawKVCacheHandle, KeyCacheHandle],
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -202,16 +226,13 @@ class DeepseekV32Attention(nn.Module):
         k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = self.kv_a_layernorm(compressed_kv)
 
-        offset = cache[0].offset if cache is not None else 0
+        offset = cache[0].offset
         q_pe = self.rope(q_pe, offset)
         k_pe = self.rope(k_pe, offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
-        else:
-            cache = [None] * 2
+        kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
 
         # Sparse prefill supports one sequence. Batches use the masked dense path.
         # Below the minimum context the dense path is faster (see dsa.min_context).
@@ -221,16 +242,14 @@ class DeepseekV32Attention(nn.Module):
             and L > 1
             and kv_latent.shape[2] >= min_context(self, q_pe, kv_latent, k_pe)
         )
+        index_cache = legacy_cache.key_cache_handle(cache[1])
         if sparse:
-            topk_indices = blocked_topk(self.indexer, x, qr, mask, cache[1])
+            topk_indices = blocked_topk(self.indexer, x, qr, mask, index_cache)
         else:
-            topk_indices = self.indexer(x, qr, mask, cache=cache[1])
+            topk_indices = self.indexer(x, qr=qr, mask=mask, cache=index_cache)
 
         if sparse and topk_indices is not None:
-            if cache[0] is not None:
-                cache[0].keys = mx.depends(
-                    cache[0].keys, (cache[1].keys, cache[1].values)
-                )
+            tie_index_cache(cache[0], index_cache)
             return sparse_attention(
                 self, q_nope, q_pe, kv_latent, k_pe, topk_indices, mask, B, L
             )
@@ -263,8 +282,7 @@ class DeepseekV32Attention(nn.Module):
                 mask = sparse_mask
         # Ensure the indexer cache is evaluated even if the topk_indices are unused
         # to keep the graph from getting too large
-        if cache is not None and cache[0] is not None:
-            cache[0].keys = mx.depends(cache[0].keys, (cache[1].keys, cache[1].values))
+        tie_index_cache(cache[0], index_cache)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -282,13 +300,25 @@ class DeepseekV32Attention(nn.Module):
             v = self.unembed_out(kv_latent)
 
         output = scaled_dot_product_attention(
-            q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
+            q_nope, k, v, cache=cache[0], scale=self.scale, mask=pe_scores
         )
         if L == 1:
             output = self.unembed_out(output)
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
+
+    def latent_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> RawKVCache:
+        """The latent as keys and the rope keys as values."""
+        return RawKVCache(
+            num_heads=1,
+            key_dim=self.kv_lora_rank,
+            value_dim=self.qk_rope_head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
 
 
 @mx.compile
@@ -410,10 +440,21 @@ class DeepseekV32DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: mx.array | None = None,
+        cache: tuple[RawKVCacheHandle, KeyCacheHandle],
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> tuple[RawKVCache, KeyCache]:
+        """The attention's latent and rope keys, then the indexer's keys."""
+        attention = self.self_attn
+        return (
+            attention.latent_cache(dtype=dtype, token_storage=token_storage),
+            attention.indexer.key_cache(dtype=dtype, token_storage=token_storage),
+        )

@@ -1,13 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.lfm2_moe import checkpoint
 from mlx_lm.models.lfm2_moe.config import ModelArgs
 from mlx_lm.models.lfm2_moe.layers import Lfm2DecoderLayer
@@ -42,28 +42,26 @@ class Lfm2Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
         else:
             h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         attn_mask = create_attention_mask(h, cache[self.fa_idx])
         conv_mask = create_ssm_mask(h, cache[self.conv_idx])
 
         for layer, c in zip(self.layers, cache):
             mask = attn_mask if layer.is_attention_layer else conv_mask
-            h = layer(h, mask, cache=c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.embedding_norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -73,10 +71,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
-        out = self.model(inputs, cache, input_embeddings)
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         return self.model.embed_tokens.as_linear(out)
 
     def sanitize(self, weights):
@@ -104,6 +105,10 @@ class Model(nn.Module):
 
     def make_cache(self):
         return [
-            KVCache() if l.is_attention_layer else ArraysCache(size=1)
+            (
+                legacy_cache.KVCache()
+                if l.is_attention_layer
+                else legacy_cache.ArraysCache(size=1)
+            )
             for l in self.layers
         ]

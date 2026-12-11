@@ -4,10 +4,10 @@ import importlib
 import unittest
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models import muse_spark, qwen2, qwen3_moe, qwen3_next
-from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.utils import model_package, quantize_model
 
 MUSE_SPARK_OPEN = {
@@ -50,6 +50,19 @@ class Stage(PipelineMixin):
     def __init__(self, num_layers):
         super().__init__()
         self.layers = list(range(num_layers))
+
+
+def _decode_cached(model: nn.Module, inputs: mx.array) -> mx.array:
+    num_sequences, num_tokens = inputs.shape
+    num_prefill = num_tokens - 1
+    cache = model.create_cache()
+    cache.allocate_sequences(num_sequences=num_sequences)
+
+    prefill_cache = cache.allocate_tokens(num_tokens=num_prefill)
+    prefill = model(inputs[:, :num_prefill], cache=prefill_cache)
+    decode_cache = cache.allocate_tokens(num_tokens=1)
+    decode = model(inputs[:, num_prefill:], cache=decode_cache)
+    return mx.concatenate([prefill, decode], axis=1)
 
 
 class TestModelParallel(unittest.TestCase):
@@ -167,12 +180,14 @@ class TestModelParallel(unittest.TestCase):
                 arch = importlib.import_module(f"mlx_lm.models.{model_package(config)}")
                 args = arch.ModelArgs.from_dict(config)
                 model = arch.Model(args)
-                vocab_size = args.vocab_size
+                vocab_size = (args.text if hasattr(args, "text") else args).vocab_size
                 x = mx.random.randint(0, vocab_size, shape=(32, 4))
                 expected = model(x)
                 model.shard()
                 out = model(x)
                 self.assertTrue(mx.allclose(expected, out, rtol=1e-3, atol=1e-3))
+                cached = _decode_cached(model, x)
+                self.assertTrue(mx.allclose(expected, cached, rtol=1e-3, atol=1e-3))
 
     def test_pipeline(self):
         test_configs = [
@@ -267,12 +282,14 @@ class TestModelParallel(unittest.TestCase):
                 arch = importlib.import_module(f"mlx_lm.models.{model_package(config)}")
                 args = arch.ModelArgs.from_dict(config)
                 model = arch.Model(args)
-                vocab_size = args.vocab_size
+                vocab_size = (args.text if hasattr(args, "text") else args).vocab_size
                 x = mx.random.randint(0, vocab_size, shape=(32, 4))
                 expected = model(x)
                 model.model.pipeline(mx.distributed.init())
                 out = model(x)
                 self.assertTrue(mx.allclose(expected, out, rtol=1e-3, atol=1e-3))
+                cached = _decode_cached(model, x)
+                self.assertTrue(mx.allclose(expected, cached, rtol=1e-3, atol=1e-3))
 
     def test_muse_spark_decode(self):
         # Prefill uses the whole pooler; decode steps of one token use the
@@ -287,10 +304,13 @@ class TestModelParallel(unittest.TestCase):
                 x = mx.random.randint(0, args.text.vocab_size, shape=(1, 13))
 
                 def run():
-                    cache = make_prompt_cache(model)
-                    outputs = [model(x[:, :10], cache=cache)]
+                    cache = model.create_cache()
+                    cache.allocate_sequence()
+                    prefill = cache.allocate_tokens(num_tokens=10)
+                    outputs = [model(x[:, :10], cache=prefill)]
                     for i in range(10, 13):
-                        outputs.append(model(x[:, i : i + 1], cache=cache))
+                        decode = cache.allocate_tokens(num_tokens=1)
+                        outputs.append(model(x[:, i : i + 1], cache=decode))
                     return outputs
 
                 expected = run()

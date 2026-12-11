@@ -6,8 +6,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gpt_oss import checkpoint
 from mlx_lm.models.gpt_oss.config import ModelArgs
 from mlx_lm.models.gpt_oss.layers import TransformerBlock
@@ -27,7 +29,10 @@ class GptOssMoeModel(nn.Module):
             "sliding_attention",
             "full_attention",
         ] * (args.num_hidden_layers // 2)
-        self.layers = [TransformerBlock(args) for _ in range(args.num_hidden_layers)]
+        self.layers = [
+            TransformerBlock(args, layer_type=layer_type)
+            for layer_type in self.layer_types
+        ]
         self.window_size = args.sliding_window
         self.swa_idx = self.layer_types.index("sliding_attention")
         self.ga_idx = self.layer_types.index("full_attention")
@@ -35,16 +40,14 @@ class GptOssMoeModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is not None:
             x = input_embeddings
         else:
             x = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
 
         full_mask = create_attention_mask(x, cache[self.ga_idx])
         swa_mask = create_attention_mask(
@@ -53,12 +56,12 @@ class GptOssMoeModel(nn.Module):
 
         for layer, c, layer_type in zip(self.layers, cache, self.layer_types):
             mask = full_mask if layer_type == "full_attention" else swa_mask
-            x = layer(x, mask, c)
+            x = layer(x, mask=mask, cache=c)
         x = self.norm(x)
         return x
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -66,8 +69,12 @@ class Model(nn.Module):
         self.model = GptOssMoeModel(args)
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache=None):
-        return self.lm_head(self.model(inputs, cache))
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        return self.lm_head(self.model(inputs, cache=cache))
 
     def sanitize(self, weights):
         return checkpoint.sanitize(self, weights)
@@ -130,7 +137,9 @@ class Model(nn.Module):
         caches = []
         for lt in self.model.layer_types:
             if lt == "full_attention":
-                caches.append(KVCache())
+                caches.append(legacy_cache.KVCache())
             else:
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window))
+                caches.append(
+                    legacy_cache.RotatingKVCache(max_size=self.args.sliding_window)
+                )
         return caches

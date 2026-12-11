@@ -6,9 +6,11 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.qwen4_exp import checkpoint
 from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs
 from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual
@@ -34,29 +36,26 @@ class Qwen4ExpModel(nn.Module):
 
     def __call__(
         self,
-        ids: mx.array,
-        cache: list[Any] | None = None,
+        inputs: mx.array,
+        *,
+        cache: ModelCacheHandle,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
-        if cache is None:
-            cache = [None] * len(self.layers)
+        h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
 
         # Each kind of layer shares the mask of its first layer.
         attn_cache = cache[self.first_attention]
-        mask = create_attention_mask(
-            h, cache=attn_cache[0] if attn_cache is not None else None
-        )
+        mask = create_attention_mask(h, cache=attn_cache[0])
         # The deltanet and PLE must skip the padding.
         conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
 
         h = mx.tile(h, (1, 1, self.hc))
         for layer, c in zip(self.layers, cache, strict=True):
-            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=inputs)
         return self.hyper_connection_mixer(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -70,10 +69,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache: list[Any] | None = None,
+        *,
+        cache: ModelCacheHandle | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.text.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
@@ -97,9 +99,17 @@ class Model(nn.Module):
         caches = []
         for layer in self.layers:
             if layer.layer_type == "full_attention":
-                caches.append(CacheList(KVCache(), KVCache()))
+                # The attention keys and values, then the indexer's keys and
+                # block keys.
+                caches.append(
+                    legacy_cache.CacheList(
+                        legacy_cache.KVCache(),
+                        legacy_cache.KVCache(),
+                        legacy_cache.KVCache(),
+                    )
+                )
             else:
                 # The deltanet conv and recurrent state; a PLE layer adds its
                 # conv state and n-gram context.
-                caches.append(ArraysCache(2 if layer.ple is None else 4))
+                caches.append(legacy_cache.ArraysCache(2 if layer.ple is None else 4))
         return caches

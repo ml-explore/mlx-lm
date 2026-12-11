@@ -268,19 +268,25 @@ class DynamicNTKScalingRoPE(nn.Module):
             f"factor={self.factor}"
         )
 
-    def __call__(self, x: mx.array, offset: int = 0) -> mx.array:
+    def __call__(self, x: mx.array, offset: int | mx.array = 0) -> mx.array:
         # x.shape: [batch, num_heads, seq_len, head_dim]
-        seq_len = max(x.shape[-2] + offset, self.max_position_embeddings)
+        # The batch's longest sequence sets the base, as in the reference. On
+        # the device: a Python max of an offset array would sync, or raise.
+        seq_len = mx.maximum(
+            mx.array(offset).max() + x.shape[-2], self.max_position_embeddings
+        )
         base = self.base * (
             (self.factor * seq_len / self.max_position_embeddings) - (self.factor - 1)
         ) ** (self.dims / (self.dims - 2))
+        freqs = base ** (mx.arange(0, self.dims, 2, dtype=mx.float32) / self.dims)
         return mx.fast.rope(
             x,
             self.dims,
             traditional=self.traditional,
-            base=base,
+            base=None,
             scale=1.0,
             offset=offset,
+            freqs=freqs,
         )
 
 

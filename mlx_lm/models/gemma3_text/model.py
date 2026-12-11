@@ -1,13 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma3_text import checkpoint
 from mlx_lm.models.gemma3_text.config import ModelArgs
 from mlx_lm.models.gemma3_text.layers import TransformerBlock
@@ -38,17 +38,15 @@ class Gemma3TextModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
         else:
             h = self.embed_tokens(inputs)
-        h *= mx.array(self.args.hidden_size**0.5, mx.bfloat16).astype(h.dtype)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
+        h = h * mx.array(self.args.hidden_size**0.5, mx.bfloat16).astype(h.dtype)
 
         global_mask = create_attention_mask(h, cache[self.sliding_window_pattern - 1])
 
@@ -65,7 +63,7 @@ class Gemma3TextModel(nn.Module):
                 i % self.sliding_window_pattern == self.sliding_window_pattern - 1
             )
             mask = global_mask if is_global else sliding_window_mask
-            h = layer(h, mask, c)
+            h = layer(h, mask=mask, cache=c)
 
         return self.norm(h)
 
@@ -74,13 +72,13 @@ def make_cache(args: ModelArgs):
     caches = []
     for i in range(args.num_hidden_layers):
         if i % args.sliding_window_pattern == args.sliding_window_pattern - 1:
-            caches.append(KVCache())
+            caches.append(legacy_cache.KVCache())
         else:
-            caches.append(RotatingKVCache(max_size=args.sliding_window))
+            caches.append(legacy_cache.RotatingKVCache(max_size=args.sliding_window))
     return caches
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -92,10 +90,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
-        out = self.model(inputs, cache, input_embeddings)
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

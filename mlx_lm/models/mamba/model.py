@@ -3,6 +3,8 @@
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.mamba import checkpoint
 from mlx_lm.models.mamba.config import ModelArgs
@@ -13,7 +15,7 @@ __all__ = [
 ]
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -22,10 +24,14 @@ class Model(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache=None):
+    def __call__(
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         B, T = inputs.shape
 
-        x = self.backbone(inputs, cache)
+        x = self.backbone(inputs, cache=cache)
 
         if self.args.tie_word_embeddings:
             logits = self.backbone.embeddings.as_linear(x)

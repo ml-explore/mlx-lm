@@ -1,13 +1,15 @@
 # Copyright © 2025 Apple Inc.
 
 from functools import partial
-from typing import Optional
+from typing import Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma4_text import checkpoint
 from mlx_lm.models.gemma4_text.config import ModelArgs
 from mlx_lm.models.gemma4_text.layers import DecoderLayer
@@ -15,6 +17,7 @@ from mlx_lm.models.gemma4_text.layers import DecoderLayer
 __all__ = [
     "Gemma4TextModel",
     "Model",
+    "layer_caches",
     "logit_softcap",
     "make_cache",
     "moe_quant_predicate",
@@ -80,11 +83,12 @@ class Gemma4TextModel(nn.Module):
 
     def __call__(
         self,
-        inputs: mx.array = None,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-        per_layer_inputs: Optional[mx.array] = None,
-    ):
+        inputs: mx.array | None = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
+        per_layer_inputs: mx.array | None = None,
+    ) -> mx.array:
         # Make the initial hidden state
         if input_embeddings is None:
             input_embeddings = self.embed_tokens(inputs)
@@ -105,19 +109,15 @@ class Gemma4TextModel(nn.Module):
 
         # Make the kv cache list, be sure to append None for all the shared kv
         # layers
-        if cache is None:
-            cache = [None] * len(self.layers)
-        else:
-            cache = cache + [None] * (len(self.layers) - len(cache))
+        cache = list(cache) + [None] * (len(self.layers) - len(cache))
 
         # Apply each layer. We save all intermediate kvs and offset and grab
         # the previous one for the shared kv layers.
         masks = self._make_masks(h, cache)
         intermediates = [(None, None)] * len(self.layers)
-        for idx, (layer, c, mask, prev_idx, per_layer_input) in enumerate(
+        for idx, (layer, mask, prev_idx, per_layer_input) in enumerate(
             zip(
                 self.layers,
-                cache,
                 masks,
                 self.previous_kvs,
                 per_layer_inputs,
@@ -125,10 +125,12 @@ class Gemma4TextModel(nn.Module):
         ):
             kvs, offset = intermediates[prev_idx]
 
+            # A shared layer reads, through its handle, what the layer it shares
+            # stored.
             h, kvs, offset = layer(
                 h,
-                mask,
-                c,
+                mask=mask,
+                cache=cache[prev_idx],
                 per_layer_input=per_layer_input,
                 shared_kv=kvs,
                 offset=offset,
@@ -230,13 +232,29 @@ def make_cache(args: ModelArgs):
     caches = []
     for i in range(first_kv_shared):
         if args.layer_types[i] == "full_attention":
-            caches.append(KVCache())
+            caches.append(legacy_cache.KVCache())
         else:
-            caches.append(RotatingKVCache(max_size=args.sliding_window, keep=0))
+            caches.append(
+                legacy_cache.RotatingKVCache(max_size=args.sliding_window, keep=0)
+            )
     return caches
 
 
-class Model(nn.Module):
+def layer_caches(
+    layers: Sequence[DecoderLayer],
+    *,
+    dtype: mx.Dtype,
+    token_storage: TokenStorageFactory,
+) -> list[LayerEntry]:
+    """Only the layers before the KV-shared ones keep keys and values."""
+    return [
+        layer.layer_cache(dtype=dtype, token_storage=token_storage)
+        for layer in layers
+        if layer.self_attn.has_kv
+    ]
+
+
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -250,10 +268,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-        per_layer_inputs: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+        per_layer_inputs: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         out = self.model(
             inputs,
             cache=cache,
@@ -281,6 +302,11 @@ class Model(nn.Module):
 
     def make_cache(self):
         return make_cache(self.args)
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> list[LayerEntry]:
+        return layer_caches(self.layers, dtype=dtype, token_storage=token_storage)
 
     @property
     def head_dim(self):

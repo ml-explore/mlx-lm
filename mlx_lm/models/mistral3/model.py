@@ -5,8 +5,10 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
 from mlx_lm.models import llama, ministral3, mistral4
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.mistral3 import checkpoint
 from mlx_lm.models.mistral3.config import ModelArgs, language_model_package
 
@@ -47,7 +49,7 @@ class Mistral3Model(nn.Module):
         self.language_model.pipeline(group, split)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -62,11 +64,14 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         language_model = self.model.language_model
-        out = language_model(inputs, cache, input_embeddings)
+        out = language_model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.args.text.tie_word_embeddings:
             return language_model.embed_tokens.as_linear(out)
         out = self.lm_head(out)

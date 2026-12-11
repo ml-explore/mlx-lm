@@ -1,14 +1,15 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.gemma4 import checkpoint
 from mlx_lm.models.gemma4.config import ModelArgs
 from mlx_lm.models.gemma4_text.model import (
     Gemma4TextModel,
+    layer_caches,
     logit_softcap,
     make_cache,
     moe_quant_predicate,
@@ -28,7 +29,7 @@ class Gemma4Model(nn.Module):
         self.language_model = Gemma4TextModel(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -42,10 +43,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
-        per_layer_inputs: Optional[mx.array] = None,
-    ):
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
+        per_layer_inputs: mx.array | None = None,
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
         language_model = self.model.language_model
         out = language_model(
             inputs,
@@ -75,3 +79,8 @@ class Model(nn.Module):
 
     def make_cache(self):
         return make_cache(self.args.text)
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> list[LayerEntry]:
+        return layer_caches(self.layers, dtype=dtype, token_storage=token_storage)

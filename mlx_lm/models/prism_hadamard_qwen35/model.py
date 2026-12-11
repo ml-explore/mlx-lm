@@ -61,3 +61,14 @@ class Model(qwen3_5.Model):
         if bad and mx.any(mx.stack(bad)).item():
             raise ValueError("Hadamard signs must contain only -1 and +1")
         return weights
+
+    @property
+    def compute_dtype(self) -> mx.Dtype:
+        """The packed embedding gives float16 whatever the other weights are, so
+        the layers compute in what their first norm makes of that."""
+        embedding = self._token_embedding()(mx.zeros((1,), dtype=mx.uint32))
+        return self.layers[0].input_layernorm(embedding).dtype
+
+    def _token_embedding(self) -> nn.Module:
+        """Packs keep a HadamardQuantizedEmbedding, which isn't an nn.Embedding."""
+        return self.model.language_model.embed_tokens

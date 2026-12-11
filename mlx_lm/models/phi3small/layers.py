@@ -2,12 +2,13 @@
 
 import math
 from functools import partial
-from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import RawKVCache, RawKVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
+from mlx_lm.models import cache as legacy_cache
 from mlx_lm.models.phi3small.config import ModelArgs
 
 __all__ = [
@@ -61,10 +62,7 @@ class Attention(nn.Module):
             self.block_sparse = False
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -79,17 +77,37 @@ class Attention(nn.Module):
         keys = keys.transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        offset = cache.offset
+        queries = self.rope(queries, offset=offset)
+        keys = self.rope(keys, offset=offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         if self.block_sparse:
+            if isinstance(cache, RawKVCacheHandle):
+                query_positions, key_positions = cache.qk_positions()
+            else:
+                # Legacy caches return their rows by slot: a batch cache pads
+                # each sequence on the left, and a rotating one keeps the last
+                # positions in a ring.
+                query_positions = mx.array(offset).reshape(-1, 1) + mx.arange(L)
+                key_positions = mx.arange(keys.shape[-2])[None]
+                if isinstance(cache, legacy_cache.BatchRotatingKVCache):
+                    first = cache.offset[:, None] - keys.shape[-2]
+                    key_positions = first + key_positions
+                    if cache.rotated:
+                        key_positions = mx.roll(
+                            key_positions, shift=cache._idx, axis=-1
+                        )
+                elif isinstance(cache, legacy_cache.BatchKVCache):
+                    key_positions = key_positions - cache.left_padding[:, None]
             output = self._block_sparse_attention(
-                queries, keys, values, scale=self.scale, mask=mask
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask=mask,
+                query_positions=query_positions,
+                key_positions=key_positions,
             )
         else:
             output = scaled_dot_product_attention(
@@ -98,7 +116,17 @@ class Attention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.dense(output)
 
-    def _block_sparse_attention(self, queries, keys, values, scale, mask):
+    def _block_sparse_attention(
+        self,
+        queries,
+        keys,
+        values,
+        *,
+        scale,
+        mask,
+        query_positions,
+        key_positions,
+    ):
         queries = scale * queries
         B = queries.shape[0]
         L = queries.shape[2]
@@ -107,7 +135,10 @@ class Attention(nn.Module):
         values = mx.expand_dims(values, 2)
 
         # TODO get rid of dense mask if we have a fill value
-        block_mask, dense_mask = self._block_sparse_mask(L, keys.shape[-2])
+        allowed = self._block_sparse_mask(query_positions, key_positions)
+        if mask is not None:
+            allowed = allowed & mx.expand_dims(mask, -3)
+
         scores = queries @ mx.swapaxes(keys, -1, -2)
         # TODO, uncomment when faster
         # scores = mx.block_masked_mm(
@@ -117,12 +148,10 @@ class Attention(nn.Module):
         #   block_size=self.blocksparse_block_size,
         # )
 
-        if mask is not None:
-            scores = scores + mask
-        scores = scores + mx.where(
-            dense_mask, mx.array(0, scores.dtype), mx.array(-float("inf"), scores.dtype)
-        )
+        scores = mx.where(allowed, scores, mx.array(-float("inf"), scores.dtype))
         scores = mx.softmax(scores, axis=-1, precise=True)
+        # A padded query sees no key, and its softmax is NaN: zero it.
+        scores = mx.where(allowed, scores, mx.array(0, scores.dtype))
 
         output = scores @ values
         # TODO, uncomment when faster
@@ -131,32 +160,23 @@ class Attention(nn.Module):
         # )
         return mx.reshape(output, (B, self.n_heads, L, -1))
 
-    def _block_sparse_mask(self, q_len, kv_len):
-        vert_stride = self.blocksparse_vert_stride
-        local_blocks = self.blocksparse_num_local_blocks
+    def _block_sparse_mask(self, query_positions, key_positions):
+        """Which keys each query may attend to, [sequences, kv heads, queries
+        per kv head, queries, keys], from the positions of each sequence's
+        queries and keys."""
         block_size = self.blocksparse_block_size
-        n_heads = self.n_heads
+        query_blocks = (query_positions // block_size)[:, None, :, None]
+        key_blocks = (key_positions // block_size)[:, None, None, :]
+        heads = mx.arange(1, self.n_heads + 1)[:, None, None]
 
-        kv_blocks = (kv_len + block_size - 1) // block_size
-        q_blocks = (q_len + block_size - 1) // block_size
-        q_pos = mx.arange(kv_blocks - q_blocks, kv_blocks)[None, :, None]
-        k_pos = mx.arange(kv_blocks)[None, None]
+        vertical = (key_blocks + heads) % self.blocksparse_vert_stride == 0
+        local = query_blocks - key_blocks < self.blocksparse_num_local_blocks
+        allowed = (query_blocks >= key_blocks) & (local | vertical)
 
-        mask_vert_strided = (
-            mx.arange(kv_blocks)[None, :] + mx.arange(1, n_heads + 1)[:, None]
-        ) % vert_stride
-        mask_vert_strided = (mask_vert_strided == 0)[:, None, :]
-
-        block_mask = (q_pos >= k_pos) & (
-            (q_pos - k_pos < local_blocks) | mask_vert_strided
+        num_sequences, _, num_queries, num_keys = allowed.shape
+        return allowed.reshape(
+            num_sequences, self.n_kv_heads, self.n_q_per_kv, num_queries, num_keys
         )
-        block_mask = block_mask.reshape(
-            self.n_kv_heads, self.n_q_per_kv, *block_mask.shape[-2:]
-        )
-        dense_mask = mx.repeat(
-            mx.repeat(block_mask, block_size, axis=-1), block_size, axis=-2
-        )
-        return block_mask, dense_mask[..., -q_len:, :kv_len]
 
 
 @partial(mx.compile, shapeless=True)
@@ -211,13 +231,20 @@ class TransformerBlock(nn.Module):
         self.args = args
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r
         return out
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> RawKVCache:
+        return RawKVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )

@@ -12,12 +12,19 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from mlx_lm.cache import (
+    KeyCache,
+    ModelCache,
+    TransientTokenStorage,
+    make_token_storage,
+)
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.models import qwen4_exp
 from mlx_lm.models.cache import (
     CacheList,
     KVCache,
     QuantizedKVCache,
+    key_cache_handle,
     load_prompt_cache,
     make_prompt_cache,
     save_prompt_cache,
@@ -93,6 +100,27 @@ def stock_mask(indexer, x, cache):
     return (keep[..., :kv_len] | own)[:, None]
 
 
+def index_cache(keys, blocks):
+    """The indexer's legacy caches of keys and block keys, as it reads them."""
+    return key_cache_handle(keys), key_cache_handle(blocks)
+
+
+def transient_index_cache(indexer, x):
+    """The indexer's caches for a forward of ``x`` without a cache."""
+    caches = tuple(
+        KeyCache(
+            num_heads=1,
+            key_dim=indexer.head_dim,
+            dtype=x.dtype,
+            token_storage=TransientTokenStorage,
+        )
+        for _ in range(2)
+    )
+    cache = ModelCache([caches])
+    cache.allocate_sequence()
+    return cache.allocate_tokens(num_tokens=x.shape[1])[0]
+
+
 @contextmanager
 def count_paths():
     """Count the attention calls past the budget: (picked keys only, dense mask)."""
@@ -130,8 +158,9 @@ class TestQSASparse(unittest.TestCase):
     def test_selection_matches_stock(self):
         # The indexer picks the keys of the stock indexer: chunks across block edges,
         # few key blocks per top-k step (1: fewer than k), trims to a block edge and
-        # into a block, and a call without a cache. Its cache holds the stock block
-        # keys (on the CPU, the float32 RMSNorm result changes with the row count).
+        # into a block, and a call without a cache. Its block-key cache holds the
+        # stock block keys (on the CPU, the float32 RMSNorm result changes with the
+        # row count).
         # Chunk sizes; "trim n" trims n tokens; "keys" checks the block keys.
         steps = [7, 1, 5, 3, 1, 1, 1, 22, 2, 1, 1, 17, "keys", "trim 6", 9, 1, 1, 1]
         steps += ["keys", "trim 7", 2, 1, 6, "keys"]
@@ -140,18 +169,18 @@ class TestQSASparse(unittest.TestCase):
         ):
             mx.set_default_device(device)
             indexer = model_for(dtype).layers[3].self_attn.indexer
-            stock, cache = KVCache(), KVCache()
+            stock, keys, blocks = KVCache(), KVCache(), KVCache()
             for i, n in enumerate(steps):
                 if isinstance(n, str) and n.startswith("trim"):
-                    stock.trim(int(n[5:]))
-                    cache.trim(int(n[5:]))
+                    for c in (stock, keys, blocks):
+                        c.trim(int(n[5:]))
                     continue
                 if n == "keys":
-                    n_blocks = cache.offset // 4
-                    raw = cache.keys[:, 0, : n_blocks * 4].reshape(1, n_blocks, 4, -1)
+                    n_blocks = keys.offset // 4
+                    raw = keys.keys[:, 0, : n_blocks * 4].reshape(1, n_blocks, 4, -1)
                     ref = raw.astype(mx.float32).mean(axis=2).astype(raw.dtype)
                     ref = indexer.block_rope(indexer.k_layernorm(ref))
-                    out = cache.values[:, 0, 3 : n_blocks * 4 : 4]
+                    out = blocks.keys[:, 0, 3 : n_blocks * 4 : 4]
                     if device == mx.gpu:
                         self.assertTrue(mx.array_equal(out, ref), (dtype, i))
                     elif dtype == mx.float32:
@@ -160,17 +189,17 @@ class TestQSASparse(unittest.TestCase):
                 x = mx.random.normal((1, n, 64), key=mx.random.key(i)).astype(dtype)
                 ref = stock_mask(indexer, x, stock)
                 with patch.object(layers, "_TOPK_KEY_BLOCK", key_block):
-                    out = indexer(x, cache)
+                    out = indexer(x, cache=index_cache(keys, blocks))
                 if ref is None:
                     self.assertIsNone(out)
                     continue
                 # The positions stay in the keys (the own block can run past them).
-                self.assertTrue((out[0] < cache.offset).all().item())
-                mask = layers._key_mask(*out, cache.offset)
+                self.assertTrue((out[0] < keys.offset).all().item())
+                mask = layers._key_mask(*out, keys.offset)
                 self.assertTrue(mx.array_equal(mask, ref), (device, dtype, i))
             # Without a cache.
             x = mx.random.normal((1, 22, 64), key=mx.random.key(99)).astype(dtype)
-            out = indexer(x, None)
+            out = indexer(x, cache=transient_index_cache(indexer, x))
             self.assertTrue((out[0] < x.shape[1]).all().item())
             ref = stock_mask(indexer, x, KVCache())
             self.assertTrue(mx.array_equal(layers._key_mask(*out, x.shape[1]), ref))
@@ -353,7 +382,7 @@ class TestQSASparse(unittest.TestCase):
                 )
                 cache = [
                     (
-                        CacheList(QuantizedKVCache(group_size=32), c[1])
+                        CacheList(QuantizedKVCache(group_size=32), c[1], c[2])
                         if isinstance(c, CacheList)
                         else c
                     )
@@ -367,6 +396,33 @@ class TestQSASparse(unittest.TestCase):
                 self.assertEqual(counts(), (0, 5), device)
                 outs.append(mx.concatenate(out, axis=1))
             self.assertTrue(mx.array_equal(*outs), device)
+
+    def test_model_caches_match_legacy(self):
+        # The model's own caches pick and read the keys the legacy ones do: prefill
+        # chunks across block edges and the budget on the sparse path, then decode.
+        model = model_for(mx.float32, sparse_prefill_min_context=0)
+        ids = mx.random.randint(2, 256, (1, 40), key=mx.random.key(6))
+        legacy = make_prompt_cache(model)
+        cache = model.create_cache()
+        cache.allocate_sequence()
+        chunks = [(0, 9), (9, 10), (10, 23)] + [(i, i + 1) for i in range(23, 40)]
+        for s, e in chunks:
+            x = ids[:, s:e]
+            with count_paths() as counts:
+                a = model(x, cache=cache.allocate_tokens(num_tokens=e - s))
+            self.assertEqual(counts(), (int(e > 8), 0), s)
+            b = model(x, cache=legacy)
+            self.assertTrue(mx.allclose(a, b, atol=1e-5), s)
+
+        # Quantized keys and values take the masked path.
+        model = model_for(mx.float32, indexer_head_dim=32, sparse_prefill_min_context=0)
+        token_storage = make_token_storage(bits=8, group_size=32)
+        cache = model.create_cache(token_storage=token_storage)
+        cache.allocate_sequence()
+        with count_paths() as counts:
+            for s, e in chunks:
+                model(ids[:, s:e], cache=cache.allocate_tokens(num_tokens=e - s))
+        self.assertEqual(counts(), (0, len(chunks)))
 
     def test_padded_rows_match_alone(self):
         # A padded row of a batch matches the same row alone: left padding (a fresh

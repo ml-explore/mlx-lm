@@ -314,6 +314,35 @@ class TestModels(unittest.TestCase):
         mx.eval(x)
         self.assertTrue((x == 1).all())
 
+    def test_dynamic_ntk_rope(self):
+        rope = rope_layers.DynamicNTKScalingRoPE(
+            dims=8,
+            max_position_embeddings=4,
+            traditional=False,
+            base=10000.0,
+            factor=2.0,
+        )
+        x = mx.random.normal((2, 1, 3, 8))
+        # Past the trained positions, the base grows with the longest sequence:
+        # here 3 tokens after 5.
+        base = 10000.0 * (2.0 * 8 / 4 - 1.0) ** (8 / 6)
+
+        want = mx.fast.rope(x, 8, traditional=False, base=base, scale=1.0, offset=5)
+        self.assertTrue(mx.allclose(rope(x, offset=5), want, atol=1e-4))
+
+        # Each sequence at its own offset, under the base of the batch's longest.
+        got = rope(x, offset=mx.array([2, 5]))
+        for sequence, offset in enumerate((2, 5)):
+            want = mx.fast.rope(
+                x[sequence : sequence + 1],
+                8,
+                traditional=False,
+                base=base,
+                scale=1.0,
+                offset=offset,
+            )
+            self.assertTrue(mx.allclose(got[sequence : sequence + 1], want, atol=1e-4))
+
     def test_quantized_sdpa(self):
         cache = KVCache()
 
@@ -379,6 +408,34 @@ class TestModels(unittest.TestCase):
         mx.eval(out, qout)
         self.assertEqual(qout.shape, (B, n_q_heads, L, D))
         self.assertTrue(mx.all(mx.isfinite(qout)).item())
+        self.assertTrue(mx.allclose(out, qout, rtol=1e-2, atol=1e-2))
+
+    def test_quantized_sdpa_gqa_per_head_mask(self):
+        # A mask per query head, as minimax_m3_vl's sparse layers make: each
+        # query head's mask must meet its own scores after the GQA reshape.
+        B, n_q_heads, n_kv_heads, L, D = 1, 4, 2, 8, 32
+
+        cache = KVCache()
+        k = 1e-1 * mx.random.normal(shape=(B, n_kv_heads, L, D))
+        v = 1e-1 * mx.random.normal(shape=(B, n_kv_heads, L, D))
+        k_up, v_up = cache.update_and_fetch(k, v)
+        quant_cache = cache.to_quantized(group_size=32, bits=8)
+        qk_up, qv_up = quant_cache.keys_and_values()
+
+        q = 1e-1 * mx.random.normal(shape=(B, n_q_heads, L, D))
+        causal = mx.arange(L)[:, None] >= mx.arange(L)[None]
+        # Head h also hides the keys at positions h and below, except its own.
+        hidden = mx.arange(L)[None, :] <= mx.arange(n_q_heads)[:, None]
+        mask = causal[None] & ~(hidden[:, None, :] & ~mx.eye(L, dtype=mx.bool_))
+        mask = mask[None]
+
+        out = scaled_dot_product_attention(
+            q, k_up, v_up, cache=cache, mask=mask, scale=1.0
+        )
+        qout = scaled_dot_product_attention(
+            q, qk_up, qv_up, cache=quant_cache, mask=mask, scale=1.0
+        )
+        self.assertEqual(qout.shape, (B, n_q_heads, L, D))
         self.assertTrue(mx.allclose(out, qout, rtol=1e-2, atol=1e-2))
 
     def model_test_runner(self, model, model_type, vocab_size, num_layers):
@@ -2039,6 +2096,45 @@ class TestModels(unittest.TestCase):
             ],
         )
 
+    def test_plamo3_fused_decode(self):
+        from mlx_lm.models import plamo3
+
+        if plamo3.layers.qk_norm_rope_kernel is None:
+            self.skipTest("The fused qk-norm and RoPE kernel needs Metal.")
+
+        # The kernel takes evaluation decode steps of 128-dim heads.
+        args = plamo3.ModelArgs(
+            model_type="plamo3",
+            hidden_size=128,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            vocab_size=100,
+            window_size=8,
+            sliding_window_pattern=2,
+        )
+        model = plamo3.Model(args)
+        model.eval()
+
+        def decode_logits():
+            cache = model.create_cache()
+            cache.allocate_sequence()
+            prompt = mx.array([[1, 2, 3, 4, 5]])
+            model(prompt, cache=cache.allocate_tokens(num_tokens=5))
+            return model(mx.array([[6]]), cache=cache.allocate_tokens(num_tokens=1))
+
+        kernel = plamo3.layers.qk_norm_rope_kernel
+        with mock.patch.object(
+            plamo3.layers, "qk_norm_rope_kernel", wraps=kernel
+        ) as fused_kernel:
+            fused = decode_logits()
+        self.assertTrue(fused_kernel.called)
+        with mock.patch.object(plamo3.layers, "qk_norm_rope_kernel", None):
+            unfused = decode_logits()
+        self.assertTrue(mx.allclose(fused, unfused, atol=1e-3, rtol=1e-3))
+
     def test_plamo3_yarn(self):
         from mlx_lm.models import plamo3
 
@@ -3511,6 +3607,44 @@ class TestModels(unittest.TestCase):
         out = model(mx.array([[1, 2, 3]]))
         dummy = out[..., model._dummy_tokenizer_ids]
         self.assertTrue(mx.all(dummy == -float("inf")).item())
+
+    def test_phi3small_left_padding(self):
+        # A left-padded row decodes as it does alone, also past a rotating cache's
+        # wrap: the padding gives no NaN (#2037).
+        import functools
+
+        from mlx_lm.cache import DenseTokenStorage
+        from mlx_lm.models import cache as legacy_cache
+        from tests.tiny_models.full_attention_b import TINY_MODELS
+
+        model = TINY_MODELS["phi3small"]()
+        prompts = mx.random.randint(0, 64, (2, 12), key=mx.random.key(0))
+        steps = mx.random.randint(0, 64, (2, 10), key=mx.random.key(1))
+        # The second row holds 7 tokens after 5 of padding.
+        caches = [
+            (
+                lambda: legacy_cache.BatchKVCache(left_padding=[0, 5]),
+                DenseTokenStorage,
+            ),
+            (
+                lambda: legacy_cache.BatchRotatingKVCache(16, left_padding=[0, 5]),
+                functools.partial(DenseTokenStorage, max_kv_size=16, num_sinks=0),
+            ),
+        ]
+        for make_batch_cache, token_storage in caches:
+            batch = [make_batch_cache() for _ in model.layers]
+            alone = model.create_cache(token_storage=token_storage)
+            alone.allocate_sequence()
+            got = [model(prompts, cache=batch)[1, -1]]
+            handles = alone.allocate_tokens(num_tokens=7)
+            want = [model(prompts[1:, 5:], cache=handles)[0, -1]]
+            for i in range(steps.shape[1]):
+                step = steps[:, i : i + 1]
+                got.append(model(step, cache=batch)[1, -1])
+                handles = alone.allocate_tokens(num_tokens=1)
+                want.append(model(step[1:], cache=handles)[0, -1])
+            close = mx.allclose(mx.stack(got), mx.stack(want), atol=1e-4)
+            self.assertTrue(close.item())
 
     def test_phimoe(self):
         from mlx_lm.models import phimoe

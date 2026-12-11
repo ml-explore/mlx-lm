@@ -10,6 +10,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_map_with_path, tree_unflatten
 from tqdm import tqdm
 
+from mlx_lm.cache import HandleEntry, ModelCache, TransientTokenStorage
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
 from mlx_lm.layers.moe import SwitchLinear
@@ -53,7 +54,7 @@ llama_awq = AWQConfig(
             block="self_attn",
             prev="input_layernorm",
             layers=["q_proj", "k_proj", "v_proj"],
-            kwargs=["mask"],
+            kwargs=["mask", "cache"],
         ),
         ScaleConfig(prev="mlp.up_proj", layers=["mlp.down_proj"]),
         ScaleConfig(
@@ -73,7 +74,7 @@ gemma3_text_awq = AWQConfig(
             block="self_attn",
             prev="input_layernorm",
             layers=["q_proj", "k_proj", "v_proj"],
-            kwargs=["mask"],
+            kwargs=["mask", "cache"],
         ),
         ScaleConfig(prev="mlp.up_proj", layers=["mlp.down_proj"]),
         ScaleConfig(
@@ -95,7 +96,7 @@ deepseek_v2_awq = AWQConfig(
             block="self_attn",
             prev="input_layernorm",
             layers=["q_proj", "kv_a_proj_with_mqa"],
-            kwargs=["mask"],
+            kwargs=["mask", "cache"],
         ),
         ScaleConfig(
             prev="self_attn.kv_a_layernorm",
@@ -163,21 +164,35 @@ def submodule_from_key(module, key):
     return module
 
 
+def _transient_cache(block: nn.Module, inputs: mx.array) -> HandleEntry:
+    """The cache of one forward of ``block``, a transformer block, over ``inputs``
+    [sequences, tokens, ...]: storage for that forward, which keeps nothing."""
+    entry = block.layer_cache(dtype=inputs.dtype, token_storage=TransientTokenStorage)
+    cache = ModelCache([entry])
+    cache.allocate_sequences(num_sequences=inputs.shape[0])
+    (handle,) = cache.allocate_tokens(num_tokens=inputs.shape[1])
+    return handle
+
+
 def run_layer(
     layer: nn.Module,
     x: mx.array,
     indices: mx.array | None = None,
     batch_size: int = 32,
+    cache_block: nn.Module | None = None,
     **kwargs,
 ):
+    """``layer`` on ``x`` in batches. Given ``cache_block``, the transformer block
+    whose cache ``layer`` reads, each batch runs on a cache of its own."""
     y = []
     for i in range(0, x.shape[0], batch_size):
+        batch = x[i : i + batch_size]
+        if cache_block is not None:
+            kwargs["cache"] = _transient_cache(cache_block, batch)
         if indices is not None:
-            y.append(
-                layer(x[i : i + batch_size], indices[i : i + batch_size], **kwargs)
-            )
+            y.append(layer(batch, indices[i : i + batch_size], **kwargs))
         else:
-            y.append(layer(x[i : i + batch_size], **kwargs))
+            y.append(layer(batch, **kwargs))
         mx.eval(y)
     y = mx.concatenate(y, axis=0)
     return y
@@ -198,6 +213,7 @@ def search_best_scale(
     layers: list[nn.Module],
     quantize_func: Callable,
     block: nn.Module | None,
+    cache_block: nn.Module | None,
     layer_kwargs: dict,
     n_grid: int,
 ):
@@ -208,7 +224,10 @@ def search_best_scale(
     x = layers[0].input_feat
 
     block = block or layers[0]
-    out = block(x, **layer_kwargs)
+    if cache_block is None:
+        out = block(x, **layer_kwargs)
+    else:
+        out = block(x, **layer_kwargs, cache=_transient_cache(cache_block, x))
 
     x_max = x.abs().mean(axis=(0, 1))
 
@@ -227,7 +246,7 @@ def search_best_scale(
             if isinstance(layer, (nn.Linear, SwitchLinear)):
                 layer.weight = quantize_func(layer.weight * scales) / scales
 
-        out_q = run_layer(block, x, **layer_kwargs)
+        out_q = run_layer(block, x, cache_block=cache_block, **layer_kwargs)
         loss = mse(out, out_q).sum()
         if group is not None:
             loss = mx.distributed.all_sum(loss) / group.size()
@@ -294,10 +313,13 @@ def scale_block(
         for k in conf.kwargs:
             if hasattr(layers[0], k):
                 local_kwargs[k] = getattr(layers[0], k)
+        # The attention reads the cache of its transformer block.
+        cache_block = block if "cache" in conf.kwargs else None
 
         scales = search_best_scale(
             layers=layers,
             block=local_block,
+            cache_block=cache_block,
             layer_kwargs=local_kwargs,
             quantize_func=quantize_func,
             n_grid=n_grid,
@@ -452,13 +474,13 @@ def awq_quantize(
         orig_leaves = block.leaf_modules()
         capture_leaves = tree_map(capture, orig_leaves, is_leaf=nn.Module.is_module)
         block.update_modules(capture_leaves)
-        outputs = run_layer(block, inputs, mask=mask)
+        outputs = run_layer(block, inputs, cache_block=block, mask=mask)
         block.update_modules(orig_leaves)
         del capture_leaves
 
         # Quantize the block without AWQ to obtain a reference loss
         nn.quantize(block, group_size=group_size, bits=bits)
-        outputs_q = run_layer(block, inputs, mask=mask)
+        outputs_q = run_layer(block, inputs, cache_block=block, mask=mask)
         before_loss = mse(outputs, outputs_q).sum()
         if group is not None:
             before_loss = mx.distributed.all_sum(before_loss) / group.size()
@@ -484,7 +506,7 @@ def awq_quantize(
 
         # Quantize the scaled and clipped block
         nn.quantize(block, group_size=group_size, bits=bits)
-        outputs_q = run_layer(block, inputs, mask=mask)
+        outputs_q = run_layer(block, inputs, cache_block=block, mask=mask)
         after_loss = mse(outputs, outputs_q).sum()
         if group is not None:
             after_loss = mx.distributed.all_sum(after_loss) / group.size()

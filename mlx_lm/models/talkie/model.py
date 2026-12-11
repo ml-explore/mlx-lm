@@ -1,11 +1,11 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.talkie import checkpoint
 from mlx_lm.models.talkie.config import ModelArgs
 from mlx_lm.models.talkie.layers import TransformerBlock, WeightGain, rms_norm
@@ -27,8 +27,9 @@ class TalkieModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
         if input_embeddings is not None:
             h = input_embeddings
@@ -37,18 +38,15 @@ class TalkieModel(nn.Module):
         h = rms_norm(h, self.eps)
         e_x = h
 
-        if cache is None:
-            cache = [None] * len(self.blocks)
-
         mask = create_attention_mask(h, cache[0])
 
         for block, c in zip(self.blocks, cache):
-            h = block(e_x, h, mask, c)
+            h = block(e_x, x=h, mask=mask, cache=c)
 
         return rms_norm(h, self.eps)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -62,10 +60,13 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache=None,
-        input_embeddings: Optional[mx.array] = None,
+        *,
+        cache: ModelCacheHandle | None = None,
+        input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        if cache is None:
+            cache = self.transient_cache(inputs, input_embeddings=input_embeddings)
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         return self.lm_head_gain(out @ self.lm_head.T)
 
     def sanitize(self, weights):

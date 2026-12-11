@@ -1,14 +1,16 @@
 # Copyright © 2026 Apple Inc.
 
 from functools import partial
-from typing import Any, List, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_linear
 
+from mlx_lm.cache import LayerEntry, ModelCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import create_attention_mask
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models import cache as legacy_cache
+from mlx_lm.models.base import BaseModel
 from mlx_lm.models.iquestloopcoder.config import ModelArgs
 from mlx_lm.models.iquestloopcoder.layers import LoopGateProjection, TransformerBlock
 
@@ -43,31 +45,22 @@ class IQuestLoopCoderModel(nn.Module):
         self.loop_num = args.loop_num
         self.loop_window_size = args.loop_window_size
 
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[List[Any]] = None,
-    ):
+    def __call__(self, inputs: mx.array, *, cache: ModelCacheHandle) -> mx.array:
         B, L = inputs.shape[:2]
         h = self.embed_tokens(inputs)
-
-        if cache is None:
-            cache = [None] * (2 * len(self.layers))
 
         mask = create_attention_mask(h, cache[0])
         window_mask = create_attention_mask(
             h, cache[len(self.layers)], window_size=self.loop_window_size
         )
 
+        # The first loop's keys and values, with the handle that holds them.
         loop1_kv = []
         for layer, c in zip(self.layers, cache):
             h_norm = layer.input_layernorm(h)
-            offset = c.offset if c is not None else 0
-            q1, k1, v1 = layer.self_attn.get_qkv(h_norm, offset)
-
-            if c is not None:
-                k1, v1 = c.update_and_fetch(k1, v1)
-            loop1_kv.append((k1, v1))
+            q1, k1, v1 = layer.self_attn.get_qkv(h_norm, c.offset)
+            k1, v1 = c.update_and_fetch(k1, v1)
+            loop1_kv.append((k1, v1, c))
 
             out = layer.self_attn.attention(q1, k1, v1, mask, cache=c)
             r = layer.self_attn.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
@@ -75,17 +68,15 @@ class IQuestLoopCoderModel(nn.Module):
             r = layer.mlp(layer.post_attention_layernorm(h))
             h = h + r
 
-        for layer, gate_proj, c, (k1, v1) in zip(
+        for layer, gate_proj, c, (k1, v1, c1) in zip(
             self.layers, self.gate_projections, cache[len(self.layers) :], loop1_kv
         ):
             h_norm = layer.input_layernorm(h)
-            offset = c.offset if c is not None else 0
-            q2, k2, v2 = layer.self_attn.get_qkv(h_norm, offset)
+            q2, k2, v2 = layer.self_attn.get_qkv(h_norm, c.offset)
             gate = gate_proj(q2)
-            attn_global = layer.self_attn.attention(q2, k1, v1, mask, cache=c)
+            attn_global = layer.self_attn.attention(q2, k1, v1, mask, cache=c1)
 
-            if c is not None:
-                k2, v2 = c.update_and_fetch(k2, v2)
+            k2, v2 = c.update_and_fetch(k2, v2)
             attn_local = layer.self_attn.attention(
                 q2,
                 k2,
@@ -103,7 +94,7 @@ class IQuestLoopCoderModel(nn.Module):
         return self.norm(h)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -113,11 +104,11 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache=None,
-    ):
-        out = self.model(inputs, cache)
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
+    ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
+        out = self.model(inputs, cache=cache)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:
@@ -168,6 +159,26 @@ class Model(nn.Module):
         return self.model.layers
 
     def make_cache(self):
-        return [KVCache() for _ in self.layers] + [
-            RotatingKVCache(max_size=self.args.loop_window_size) for _ in self.layers
+        return [legacy_cache.KVCache() for _ in self.layers] + [
+            legacy_cache.RotatingKVCache(max_size=self.args.loop_window_size)
+            for _ in self.layers
         ]
+
+    def layer_caches(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> list[LayerEntry]:
+        """The layers run twice; the second loop keeps a window."""
+        window = self.model.loop_window_size
+
+        first_loop: list[LayerEntry] = []
+        second_loop: list[LayerEntry] = []
+        for layer in self.layers:
+            first_loop.append(
+                layer.layer_cache(dtype=dtype, token_storage=token_storage)
+            )
+            second_loop.append(
+                layer.layer_cache(
+                    dtype=dtype, token_storage=token_storage, window=window
+                )
+            )
+        return first_loop + second_loop
