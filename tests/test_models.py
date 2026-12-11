@@ -2456,6 +2456,59 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_falcon_h1_key_multiplier(self):
+        from mlx_lm.models import falcon_h1
+        from mlx_lm.models.falcon_h1.layers import FalconH1Attention
+
+        mx.random.seed(0)
+        km = 0.390625
+        base_kwargs = dict(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            vocab_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            mamba_d_ssm=32,
+            mamba_n_heads=2,
+            mamba_d_head=16,
+            mamba_d_state=8,
+            attention_in_multiplier=1.5,
+        )
+        attn_runtime = FalconH1Attention(
+            falcon_h1.ModelArgs(**base_kwargs, key_multiplier=km)
+        )
+        attn_folded = FalconH1Attention(
+            falcon_h1.ModelArgs(**base_kwargs, key_multiplier=1.0)
+        )
+        attn_folded.update(attn_runtime.parameters())
+        attn_folded.k_proj.weight = attn_runtime.k_proj.weight * km
+
+        x = mx.random.normal((1, 5, 32))
+        out_runtime = attn_runtime(x)
+        out_folded = attn_folded(x)
+        mx.eval(out_runtime, out_folded)
+        self.assertTrue(mx.allclose(out_runtime, out_folded, atol=1e-5))
+
+        # Verify sanitize applies only attention_in_multiplier to k_proj.weight
+        # (key_multiplier is applied at runtime, avoiding double-scaling and
+        # keeping compatibility with already-converted checkpoints).
+        model = falcon_h1.Model(falcon_h1.ModelArgs(**base_kwargs, key_multiplier=km))
+        k_orig = mx.ones((16, 32))
+        weights = {
+            "model.layers.0.mamba.conv1d.weight": mx.zeros((64, 1, 4)),
+            "model.layers.0.self_attn.k_proj.weight": k_orig * 1.0,
+        }
+        sanitized = model.sanitize(weights)
+        self.assertTrue(
+            mx.allclose(
+                sanitized["model.layers.0.self_attn.k_proj.weight"],
+                k_orig * base_kwargs["attention_in_multiplier"],
+                atol=1e-6,
+            )
+        )
+
     def test_falcon_h1_without_cache(self):
         from mlx_lm.models import falcon_h1
 
