@@ -154,8 +154,11 @@ def run(target, prompts, args):
         print(f"{r:>4} {v:>10.2f} {m:>8.2f} {e:>13.0f} {b / 2**20:>11.1f} {b / (m / 1e3) / 1e9:>9.1f}")
     print(f"\n{'rows':>4} {'same ms':>9} {'distinct ms':>12} {'distinct uniq':>14}  sorted")
     for x in rep:
+        sorted_path = ""
+        if x["sorted_path"]:
+            sorted_path = "yes"
         print(f"{x['rows']:>4} {x['same']['ms']:>9.3f} {x['distinct']['ms']:>12.3f} "
-              f"{x['distinct']['unique_experts']:>14}  {'yes' if x['sorted_path'] else ''}")
+              f"{x['distinct']['unique_experts']:>14}  {sorted_path}")
     common.untag(target)
     if args.fused:
         import fused_moe.fused as fused

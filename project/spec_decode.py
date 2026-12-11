@@ -142,7 +142,7 @@ def main():
     run(target, draft, tok, args)
 
 
-def run(target, draft, tok, args, prompts=None):
+def run(target, draft, tok, args):
     layers = common.tag_moe_layers(target)
     facts = common.moe_facts(target)
     top_k = common.top_k_of(target)
@@ -161,11 +161,12 @@ def run(target, draft, tok, args, prompts=None):
         from trace_format import TraceWriter
 
         writer = TraceWriter(os.path.join(args.out, "trace"))
-        writer.write_model(target, facts, top_k, layers=None if dump_layers is None else sorted(dump_layers))
+        layers = None
+        if dump_layers is not None:
+            layers = sorted(dump_layers)
+        writer.write_model(target, facts, top_k, layers=layers)
 
-    prompts = prompts if prompts is not None else [
-        common.encode_prompt(tok, p, chat=not args.no_chat) for p in common.PROMPTS[: args.prompts]
-    ]
+    prompts = [common.encode_prompt(tok, p, chat=not args.no_chat) for p in common.PROMPTS[:args.prompts]]
 
     routing, offsets = [], [0]
     meta = {key: [] for key in ("prompt_id", "ctx_len", "k", "n_accept", "verify_ms", "draft_ms")}
@@ -213,7 +214,7 @@ def run(target, draft, tok, args, prompts=None):
             msg += f" (greedy {rec['base_tok_per_s']:.1f} tok/s, x{rec['speedup']:.2f}, match={rec['matches_greedy']})"
         print(msg)
 
-    K = max(len(r) for r in dprob_rows) if dprob_rows else 0
+    K = max(len(r) for r in dprob_rows)
     dprobs = np.full((len(dprob_rows), K), np.nan, np.float32)
     for i, r in enumerate(dprob_rows):
         dprobs[i, : len(r)] = r

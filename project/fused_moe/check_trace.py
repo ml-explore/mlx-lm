@@ -39,10 +39,10 @@ def load_proj(root, layer, name, bits, group):
 
 
 def main():
-    root = sys.argv[1] if len(sys.argv) > 1 else "runs/granite/trace"
+    root = sys.argv[1]
     meta = read_meta(root)
-    pb = kv(meta["proj_bits"]) if "proj_bits" in meta else {n: int(meta["bits"]) for n in ("gate", "up", "down")}
-    pg = kv(meta["proj_group"]) if "proj_group" in meta else {n: int(meta["group_size"]) for n in ("gate", "up", "down")}
+    pb = kv(meta["proj_bits"])
+    pg = kv(meta["proj_group"])
     layers = [int(l) for l in meta["layers"].split()]
     rounds = [tuple(int(v) for v in t.split(":")) for t in meta["rounds"].split()]
     print(f"{root}: {meta['num_experts']} experts, top-{meta['top_k']}, hidden {meta['hidden']}, "
@@ -65,10 +65,13 @@ def main():
                 ok = srel <= TOLERANCE.get(v, 1e-4)
                 n += 1
                 fails += not ok
+                status = "FAIL"
+                if ok:
+                    status = "ok"
                 print(f"{l:>5} {v:>3} {r:>5} {rows:>4} {len(np.unique(np.array(idx))):>8}  {srel:>10.2e}  "
-                      f"{vrel:>10.2e} {cos:>9.6f}  {'ok' if ok else 'FAIL'}")
+                      f"{vrel:>10.2e} {cos:>9.6f}  {status}")
     print(f"\n{n - fails}/{n} checks pass (rel err vs MLX float32: <= 1e-4, v11 <= 5e-3)")
-    sys.exit(1 if fails else 0)
+    sys.exit(int(fails > 0))
 
 
 if __name__ == "__main__":

@@ -102,9 +102,11 @@ def main():
     print(f"\nstock top-1 minus top-2 logit gap: median {statistics.median(gaps_all):.3f} over all positions")
     for v in variants:
         d = gaps_dis[v]
-        med = f"{statistics.median(d):.3f}" if d else "-"
-        mx_ = f"{max(d):.3f}" if d else "-"
-        print(f"  where {v} disagrees with stock: {len(d)} positions, gap median {med}, max {mx_};"
+        if not d:
+            print(f"  {v} never disagrees with stock")
+            continue
+        print(f"  where {v} disagrees with stock: {len(d)} positions, gap median {statistics.median(d):.3f}, "
+              f"max {max(d):.3f};"
               f" max |logit diff| per row: median {statistics.median(maxdiff[v]):.3f}")
 
 

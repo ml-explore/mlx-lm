@@ -38,7 +38,9 @@ class TraceWriter:
         from common import find_moe_layers
 
         all_layers = find_moe_layers(model)
-        chosen = list(range(len(all_layers))) if layers is None else list(layers)
+        chosen = list(range(len(all_layers)))
+        if layers is not None:
+            chosen = list(layers)
         for l in chosen:
             _, _, mod = all_layers[l]
             for pname in ("gate", "up", "down"):

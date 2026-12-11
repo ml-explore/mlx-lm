@@ -6,7 +6,7 @@ import mlx.core as mx
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 
 
-def _read(name):
+def read_kernel(name):
     with open(os.path.join(KERNEL_DIR, name)) as f:
         return f.read()
 
@@ -19,12 +19,12 @@ _PRECISION = {
 
 def _sources(variant):
     tile_type, _ = _PRECISION[variant]
-    header = _read("moe.h") + f"#define MT {tile_type}\n#define CT float\n"
+    header = read_kernel("moe.h") + f"#define MT {tile_type}\n#define CT float\n"
     return {
         "header": header,
-        "prep": _read("prep.metal"),
-        "gate_up": _read("gate_up.metal"),
-        "down": _read("down.metal"),
+        "prep": read_kernel("prep.metal"),
+        "gate_up": read_kernel("gate_up.metal"),
+        "down": read_kernel("down.metal"),
     }
 
 

@@ -101,7 +101,10 @@ def main():
         ok = sim_v9(work, 8, 12, np_, resident, rng)
         expect = np_ <= resident
         assert ok == expect, (np_, resident, ok)
-        print(f"v9: NP={np_:3d} resident={resident:3d} -> {'finished' if ok else 'DEADLOCK (bounded spin trips)'}")
+        outcome = "DEADLOCK (bounded spin trips)"
+        if ok:
+            outcome = "finished"
+        print(f"v9: NP={np_:3d} resident={resident:3d} -> {outcome}")
 
 
 if __name__ == "__main__":

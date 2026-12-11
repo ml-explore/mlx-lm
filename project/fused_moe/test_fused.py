@@ -53,11 +53,14 @@ def main():
                     vrel, vcos = compare(got, stock)
                     ok = srel <= TOLERANCE.get(v, 1e-4)
                     fails += not ok
+                    status = "FAIL"
+                    if ok:
+                        status = "ok"
                     n += 1
                     print(f"{name:15s} {v:4s} {R:>4} {kind:8s} {len(np.unique(idx)):>8}  {srel:>10.2e}  "
-                          f"{vrel:>10.2e} {vcos:>9.6f}  {'ok' if ok else 'FAIL'}")
+                          f"{vrel:>10.2e} {vcos:>9.6f}  {status}")
     print(f"\n{n - fails}/{n} cases pass (rel err vs MLX float32: <= 1e-4, v11 <= 5e-3)")
-    sys.exit(1 if fails else 0)
+    sys.exit(int(fails > 0))
 
 
 if __name__ == "__main__":

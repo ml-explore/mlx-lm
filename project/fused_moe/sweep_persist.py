@@ -1,8 +1,6 @@
 import argparse
 import os
-import statistics
 import sys
-import time
 
 import mlx.core as mx
 import numpy as np
@@ -39,13 +37,7 @@ def main():
     mx.eval(ref)
 
     def t(fn):
-        mx.eval(fn())
-        ts = []
-        for _ in range(args.reps):
-            t0 = time.perf_counter()
-            mx.eval(fn())
-            ts.append(time.perf_counter() - t0)
-        return statistics.median(ts) * 1e3
+        return common.median_ms(fn, args.reps, warmup=1)
 
     print(f"{args.target}: one MoE layer, {args.rows} rows (single call incl. launch, median ms)\n")
     print(f"v7 (3 dispatches): {t(lambda: fused.distinct_switch_glu(mod, x, idx, variant='v7')):.3f} ms")
@@ -56,8 +48,16 @@ def main():
         mx.eval(got)
         tripped = sd.timed_out("v9")
         rel = float(np.abs(np.array(got) - np.array(ref)).max() / np.abs(np.array(ref)).max())
-        ms = float("nan") if tripped else t(lambda: sd.switch_glu(mod, x, idx, "v9", persist=n))
-        print(f"{n:>5} {'TRIPPED' if tripped else 'ok':>15} {'yes' if rel < 1e-4 else 'NO':>11} {ms:>8.3f}")
+        status = "ok"
+        ms = float("nan")
+        if tripped:
+            status = "TRIPPED"
+        else:
+            ms = t(lambda: sd.switch_glu(mod, x, idx, "v9", persist=n))
+        matches = "NO"
+        if rel < 1e-4:
+            matches = "yes"
+        print(f"{n:>5} {status:>15} {matches:>11} {ms:>8.3f}")
     print("\nTRIPPED = some threadgroup spun past the limit: not all NP were resident, so a real barrier"
           " would deadlock. Use the fastest NP below the first TRIPPED for v9 (FUSED_PERSIST=...).")
 

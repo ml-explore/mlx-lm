@@ -3,19 +3,13 @@ import os
 
 import mlx.core as mx
 
+from fused_moe.fused import read_kernel
+
 NSG = 4
 TG = 32 * NSG
 N_CTR = 68
 PERSIST = int(os.environ.get("FUSED_PERSIST", "80"))
 LAST_CTR = {}
-
-KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
-
-
-def _read(name):
-    with open(os.path.join(KERNEL_DIR, name)) as f:
-        return f.read()
-
 
 _kernel = {}
 
@@ -27,8 +21,8 @@ def _get():
             input_names=["x", "idx", "ctr_in", "wq_g", "s_g", "b_g", "wq_u", "s_u", "b_u",
                          "wq_d", "s_d", "b_d", "dims"],
             output_names=["y", "hg", "xa", "tbl"],
-            source=_read("single_dispatch.metal"),
-            header=_read("single_dispatch.h"),
+            source=read_kernel("single_dispatch.metal"),
+            header=read_kernel("single_dispatch.h"),
         )
     return _kernel["k"]
 
@@ -46,7 +40,9 @@ def switch_glu(mod, x, indices, variant="v8", out_dtype=None, persist=None):
     nprep = math.ceil(8 * H / TG)
     n_items = nprep + slots * (I // 8) + slots * (H // 8)
     np_ = persist or PERSIST
-    n_tg = np_ if variant == "v9" else n_items
+    n_tg = n_items
+    if variant == "v9":
+        n_tg = np_
     out_dtype = out_dtype or x.dtype
     ctr = mx.zeros((N_CTR,), mx.int32)
     LAST_CTR[variant] = ctr
