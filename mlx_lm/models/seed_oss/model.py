@@ -58,7 +58,7 @@ class Model(nn.Module):
     ):
         h = self.model(inputs, cache=cache)
         if self.tie_word_embeddings:
-            return h @ self.model.embed_tokens.weight.T
+            return self.model.embed_tokens.as_linear(h)
         else:
             return self.lm_head(h)
 
