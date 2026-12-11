@@ -229,6 +229,22 @@ class TestSampleUtils(unittest.TestCase):
         self.assertAlmostEqual(logits[0, 2].item(), 0.0, places=4)
         self.assertAlmostEqual(logits[0, 3].item(), -0.5, places=4)
 
+    def test_penalties_with_zero_context_size(self):
+        tokens = mx.array([0, 0, 0, 1, 1])
+        logits = mx.array([[1.0, 0.5, 0.0, -0.5]])
+        processors = make_logits_processors(
+            repetition_penalty=1.5,
+            repetition_context_size=0,
+            presence_penalty=0.5,
+            presence_context_size=0,
+            frequency_penalty=0.25,
+            frequency_context_size=0,
+        )
+        for processor in processors:
+            logits = processor(tokens, logits)
+        # A context of zero tokens penalizes no token.
+        self.assertEqual(logits.tolist(), [[1.0, 0.5, 0.0, -0.5]])
+
     def test_sampler_prng_across_threads(self):
         sampler = make_sampler(temp=1.0)
         logits = mx.random.normal((1, 128))

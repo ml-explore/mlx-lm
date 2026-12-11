@@ -292,7 +292,7 @@ def make_repetition_penalty(penalty: float, context_size: int = 20):
         raise ValueError(f"penalty must be a non-negative float, got {penalty}")
 
     def repetition_penalty_processor(tokens, logits):
-        if len(tokens) > 0:
+        if len(tokens) > 0 and context_size > 0:
             tokens = tokens[-context_size:]
             selected_logits = logits[:, tokens]
             selected_logits = mx.where(
@@ -324,7 +324,7 @@ def make_presence_penalty(penalty: float, context_size: int = 20):
     """
 
     def presence_penalty_processor(tokens, logits):
-        if len(tokens) > 0:
+        if len(tokens) > 0 and context_size > 0:
             tokens = tokens[-context_size:]
             logits[:, tokens] -= penalty
         return logits
@@ -353,7 +353,7 @@ def make_frequency_penalty(penalty: float, context_size: int = 20):
     """
 
     def frequency_penalty_processor(tokens, logits):
-        if len(tokens) > 0:
+        if len(tokens) > 0 and context_size > 0:
             tokens = tokens[-context_size:]
             logits = logits.at[:, tokens].subtract(penalty)
         return logits
