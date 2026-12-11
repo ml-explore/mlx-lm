@@ -29,6 +29,7 @@
     device atomic_int* err = ctr + CTR_ERROR;
 
     if (VARIANT == 0) {
+        // v8: claim items from a queue, gate/up waits for prep, down waits for its expert's gate/up tiles
         if (tid == 0) item_sh = atomic_fetch_add_explicit(ctr + CTR_QUEUE, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int item = item_sh;
@@ -55,6 +56,7 @@
             }
         }
     } else if (VARIANT == 2) {
+        // v10: same queue, but each expert's down tiles come right after its gate/up tiles
         if (tid == 0) item_sh = atomic_fetch_add_explicit(ctr + CTR_QUEUE, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int item = item_sh;
@@ -64,6 +66,7 @@
         } else if (item < N3) {
             int kind, slot, tile;
             const int r = item - N1;
+            // Map the item to expert g's gate/up tiles followed by expert g - 1's down tiles
             const int G = NT1 + NT2;
             if (r < NT1) { kind = 0; slot = 0; tile = r; }
             else {
@@ -89,6 +92,7 @@
             }
         }
     } else {
+        // v9: persistent threadgroups loop over each phase and meet at a grid-wide barrier
         for (int item = (int)tg; item < N1; item += NP) {
             sd_prep(item, x, idx, R, H, P, xa, tbl, t_e, t_first, slot_e, tid, TGS);
         }

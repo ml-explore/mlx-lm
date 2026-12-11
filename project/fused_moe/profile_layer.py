@@ -18,6 +18,7 @@ def expert_bytes(lin):
 
 
 def record_layers(model, cache, rows_all, rows):
+    # Run one stock pass and keep each MoE layer's module and inputs
     calls = []
     stock_call = common._ORIG_SWITCHGLU_CALL
 

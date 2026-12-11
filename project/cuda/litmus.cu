@@ -43,7 +43,8 @@ template <int T, int V>
 __device__ __forceinline__ void st(int* p, bool second) {
   if (V == PLAIN) { *p = 1; return; }
   cuda::memory_order o = cuda::memory_order_relaxed;
-  if (V == ORDERED) o = (T == SB) ? cuda::memory_order_seq_cst : (second ? cuda::memory_order_release : cuda::memory_order_relaxed);
+  if (V == ORDERED && T == SB) o = cuda::memory_order_seq_cst;
+  if (V == ORDERED && T != SB && second) o = cuda::memory_order_release;
   Ref(*p).store(1, o);
 }
 
@@ -51,7 +52,8 @@ template <int T, int V>
 __device__ __forceinline__ int ld(int* p, bool first) {
   if (V == PLAIN) { cbar(); int v = *p; cbar(); return v; }
   cuda::memory_order o = cuda::memory_order_relaxed;
-  if (V == ORDERED) o = (T == SB) ? cuda::memory_order_seq_cst : (first ? cuda::memory_order_acquire : cuda::memory_order_relaxed);
+  if (V == ORDERED && T == SB) o = cuda::memory_order_seq_cst;
+  if (V == ORDERED && T != SB && first) o = cuda::memory_order_acquire;
   return Ref(*p).load(o);
 }
 
@@ -59,6 +61,7 @@ template <int T, int V>
 __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* invalid, int n, int* stress,
                        int stress_words, unsigned seed) {
   int b = blockIdx.x;
+  // Blocks past the first 2n only generate memory traffic to stress the caches
   if (b >= 2 * n) {
     unsigned h = seed ^ (b * 0x9E3779B9u) ^ (threadIdx.x * 0x85EBCA6Bu);
     for (int i = 0; i < 256; i++) {
@@ -76,10 +79,12 @@ __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* inva
   int warm = 0;
   if (V == PLAIN) {
     if (T == MP && role == 1) warm = *x;
-    if (T == SB) warm = role == 0 ? *y : *x;
+    if (T == SB && role == 0) warm = *y;
+    if (T == SB && role == 1) warm = *x;
     cbar();
   }
 
+  // Wait until both blocks of this instance are running so the test is concurrent
   Ref s(sync[inst]);
   s.fetch_add(1, cuda::memory_order_relaxed);
   long spins = 0;
@@ -94,7 +99,13 @@ __global__ void litmus(int* loc, const int* perm, int* sync, int* res, int* inva
 
   if (T == MP) {
     if (role == 0) { st<T, V>(x, false); mid_fence<V>(); st<T, V>(y, true); }
-    else { int r0 = load(y, true); mid_fence<V>(); int r1 = load(x, false); res[2 * inst] = r0; res[2 * inst + 1] = r1; }
+    else {
+      int r0 = load(y, true);
+      mid_fence<V>();
+      int r1 = load(x, false);
+      res[2 * inst] = r0;
+      res[2 * inst + 1] = r1;
+    }
   } else if (T == SB) {
     if (role == 0) { st<T, V>(x, false); mid_fence<V>(); res[2 * inst] = load(y, true); }
     else { st<T, V>(y, false); mid_fence<V>(); res[2 * inst + 1] = load(x, true); }
@@ -118,7 +129,15 @@ Kernel pick(int v) {
   }
 }
 
-Kernel kernel_for(int t, int v) { return t == MP ? pick<MP>(v) : t == SB ? pick<SB>(v) : pick<LB>(v); }
+Kernel kernel_for(int t, int v) {
+  if (t == MP) {
+    return pick<MP>(v);
+  }
+  if (t == SB) {
+    return pick<SB>(v);
+  }
+  return pick<LB>(v);
+}
 
 bool model_forbids(int v) { return v == FENCE_DEVICE || v == ORDERED; }
 
@@ -156,6 +175,7 @@ int main(int argc, char** argv) {
   std::printf("\n%-4s %-13s %10s %8s %10s %10s %10s %10s %10s  %s\n", "test", "variant", "valid", "invalid",
               "(0,0)", "(0,1)", "(1,0)", "(1,1)", "weak", "verdict");
   int violations = 0;
+  // Run every test and variant, counting how often the weak outcome appears
   for (int t = 0; t < 3; t++)
     for (int v = 0; v < 5; v++) {
       long long cnt[4] = {0, 0, 0, 0}, inval = 0, other = 0;
@@ -179,20 +199,25 @@ int main(int argc, char** argv) {
         }
       }
       long long valid = cnt[0] + cnt[1] + cnt[2] + cnt[3];
-      long long weak = t == MP ? cnt[2] : t == SB ? cnt[0] : cnt[3];
+      long long weak = cnt[3];
+      if (t == MP) {
+        weak = cnt[2];
+      } else if (t == SB) {
+        weak = cnt[0];
+      }
       bool forbids = model_forbids(v);
       bool viol = forbids && weak > 0;
       violations += viol;
-      const char* verdict = viol ? "VIOLATION (model forbids this)" : forbids ? "ok (forbidden, not seen)"
-                                  : weak ? "allowed, observed" : "allowed, not observed";
+      const char* verdict = "ok";
+      if (viol) {
+        verdict = "VIOLATION";
+      }
       std::printf("%-4s %-13s %10lld %8lld %10lld %10lld %10lld %10lld %10lld  %s\n", TEST_NAMES[t], VAR_NAMES[v],
                   valid, inval + other, cnt[0], cnt[1], cnt[2], cnt[3], weak, verdict);
       std::fprintf(out, "%s,%s,%s,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%.3e,%d\n", prop.name, TEST_NAMES[t],
                    VAR_NAMES[v], valid, inval + other, cnt[0], cnt[1], cnt[2], cnt[3], weak,
-                   valid ? (double)weak / valid : 0.0, forbids);
+                   (double)weak / valid, forbids);
     }
   std::fclose(out);
-  std::printf("\nweak = MP (1,0), SB (0,0), LB (1,1). invalid = partner block never arrived within the spin limit.\n");
-  std::printf("results -> %s%s\n", csv.c_str(), violations ? "   ** model violations observed **" : "");
-  return violations ? 1 : 0;
+  return violations > 0;
 }

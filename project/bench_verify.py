@@ -28,6 +28,7 @@ def verify_latency(target, contexts, max_rows, reps, L, top_k):
             common.sync_time(fwd(r))
             common.trim(cache, r)
         times = {r: [] for r in range(1, max_rows + 1)}
+        # Time every row count in shuffled order so drift spreads evenly
         order = [r for r in range(1, max_rows + 1) for _ in range(reps)]
         random.Random(cid).shuffle(order)
         for r in order:
@@ -91,14 +92,13 @@ def repeated_expert_test(target, layer, max_rows, top_k, reps, bytes_per_expert)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
-    ap.add_argument("--contexts", type=int, default=6, help="prompts to use as contexts")
+    ap.add_argument("--contexts", type=int, default=6)
     ap.add_argument("--max-rows", type=int, default=8)
     ap.add_argument("--reps", type=int, default=15)
-    ap.add_argument("--micro-layer", type=int, default=0, help="MoE layer for the repeated-expert test")
+    ap.add_argument("--micro-layer", type=int, default=0)
     ap.add_argument("--no-chat", action="store_true")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fused", action="store_true",
-                    help="run the MoE layers through fused_moe's distinct-expert Metal kernel")
+    ap.add_argument("--fused", action="store_true")
     args = ap.parse_args()
     if args.fused:
         import fused_moe.fused as fused
@@ -130,7 +130,7 @@ def run(target, prompts, args):
     print(f"timing full verify pass, rows 1..{args.max_rows}, {len(contexts)} contexts x {args.reps} reps")
     recs = verify_latency(target, contexts, args.max_rows, args.reps, L, top_k)
 
-    print("timing MoE-only (expert matmuls of all layers)")
+    print("timing MoE layers")
     for rec in recs:
         rec["moe_ms_median"] = moe_only_time(target, rec.pop("_calls"), args.reps) * 1e3
         rec["experts_read_total"] = sum(rec["unique_experts_per_layer"])

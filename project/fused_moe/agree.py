@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--target", required=True)
     ap.add_argument("--variants", default="v7,v11")
     ap.add_argument("--rows", type=int, default=8)
-    ap.add_argument("--tokens", type=int, default=256, help="greedy tokens per prompt")
+    ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--prompts", type=int, default=len(common.PROMPTS))
     args = ap.parse_args()
 
@@ -56,7 +56,6 @@ def main():
     agree_greedy = {m: 0 for m in modes}
     gaps_dis = {v: [] for v in variants}
     gaps_all = []
-    maxdiff = {v: [] for v in variants}
 
     for pid, text in enumerate(common.PROMPTS[: args.prompts]):
         ids = common.encode_prompt(tok, text)
@@ -64,6 +63,7 @@ def main():
         cache = common.new_cache(model)
         y = common.prefill(model, cache, ids)
         seq = [int(y.item())] + cont
+        # Run each mode on the same 8-row windows and compare next-token choices with stock
         for w in range(0, len(cont) - R + 1, R):
             rows = mx.array(seq[w: w + R], mx.uint32)[None]
             target = np.array(seq[w + 1: w + R + 1])
@@ -88,28 +88,17 @@ def main():
                 same = a == s_arg
                 agree[v] += int(same.sum())
                 gaps_dis[v].extend(gap[~same].tolist())
-                maxdiff[v].extend(np.abs(logits[v] - s).max(-1).tolist())
         print(f"prompt {pid}: {n_pos} positions so far", flush=True)
     fused.uninstall()
 
-    print(f"\n{args.target}: {n_pos} positions "
-          f"({args.prompts} prompts x {args.tokens} tokens, {R}-row verify passes)\n")
-    print(f"{'comparison':38s} {'same token':>11s}")
-    print(f"{'stock 8-row vs 1-row greedy':38s} {100 * agree_greedy['stock'] / n_pos:>10.2f}%")
+    print(f"\n{args.target}: {n_pos} positions\n")
+    print(f"stock {R}-row vs 1-row: {100 * agree_greedy['stock'] / n_pos:.2f}% same token")
     for v in variants:
-        print(f"{v + ' vs stock 8-row':38s} {100 * agree[v] / n_pos:>10.2f}%")
+        print(f"{v} vs stock: {100 * agree[v] / n_pos:.2f}% same token")
+    print(f"\nlogit gap (top-1 minus top-2), median over all positions: {statistics.median(gaps_all):.3f}")
     for v in variants:
-        print(f"{v + ' vs 1-row greedy':38s} {100 * agree_greedy[v] / n_pos:>10.2f}%")
-    print(f"\nstock top-1 minus top-2 logit gap: median {statistics.median(gaps_all):.3f} over all positions")
-    for v in variants:
-        d = gaps_dis[v]
-        if not d:
-            print(f"  {v} never disagrees with stock")
-            continue
-        print(f"  where {v} disagrees with stock: {len(d)} positions, gap median {statistics.median(d):.3f}, "
-              f"max {max(d):.3f};"
-              f" max |logit diff| per row: median {statistics.median(maxdiff[v]):.3f}")
-
+        if gaps_dis[v]:
+            print(f"median gap where {v} disagrees with stock: {statistics.median(gaps_dis[v]):.3f}")
 
 if __name__ == "__main__":
     main()

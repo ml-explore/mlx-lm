@@ -10,6 +10,7 @@
 
     threadgroup float probe[NSG][64];
 
+    // Each threadgroup handles one (distinct expert, 8-output tile)
     const int slot = (int)tg / NT;
     const int o0 = ((int)tg % NT) * 8;
     if (slot >= tbl[0] || o0 >= OUT) return;
@@ -19,6 +20,7 @@
     int pr[8];
     for (int i = 0; i < 8; i++) pr[i] = (i < cnt) ? tbl[129 + slot * 8 + i] : 0;
 
+    // Find which 8x8 tile elements this lane holds by loading a matrix of known values
     probe[sg][lane] = (float)lane;
     probe[sg][lane + 32] = (float)(lane + 32);
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -54,6 +56,7 @@
     uint ng0[WPE], ng1[WPE], nu0[WPE], nu1[WPE];
     MT nsg0 = 0, nbg0 = 0, nsg1 = 0, nbg1 = 0, nsu0 = 0, nbu0 = 0, nsu1 = 0, nbu1 = 0;
 
+    // Split-K: simdgroup sg takes 64-column blocks sg, sg + NSG, ..., starting with a prefetch of the first
     int b = (int)sg;
     if (b < NB) {
         const int c0 = b * 64 + 8 * k0;
@@ -74,6 +77,7 @@
         const MT sg0 = nsg0, bg0 = nbg0, sg1 = nsg1, bg1 = nbg1;
         const MT su0 = nsu0, bu0 = nbu0, su1 = nsu1, bu1 = nbu1;
 
+        // Load the next block's weights while this block is multiplied
         const int bn = b + NSG;
         if (bn < NB) {
             const int c0 = bn * 64 + 8 * k0;
@@ -87,6 +91,7 @@
             nsu0 = static_cast<MT>(s_u[row0 * GPR + c0 / GS]); nbu0 = static_cast<MT>(b_u[row0 * GPR + c0 / GS]);
             nsu1 = static_cast<MT>(s_u[row1 * GPR + c1 / GS]); nbu1 = static_cast<MT>(b_u[row1 * GPR + c1 / GS]);
         }
+        // Dequantize weights straight into tile registers and multiply-accumulate 8x8 tiles
         for (int t = 0; t < 8; t++) {
             const int wi = t / PER;
             const int sh = (t % PER) * BITS;
@@ -103,6 +108,7 @@
     simdgroup_store(Cu, &Cs[sg][1][0], 8);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Sum the simdgroups' partial results, apply SiLU(gate) * up and write each routed row
     if (tid < 64) {
         float g = 0.0f, u = 0.0f;
         for (int s = 0; s < NSG; s++) { g += Cs[s][0][tid]; u += Cs[s][1][tid]; }
@@ -111,7 +117,8 @@
         const int op = (o & ~63) + (o & 7) * 8 + ((o & 63) >> 3);
         for (int i = 0; i < 8; i++) {
             if (i < cnt && pr[i] / K == r) {
-                hg[((size_t)slot * 8 + (size_t)i) * (size_t)OUT + (size_t)op] = static_cast<MT>((g / (1.0f + metal::exp(-g))) * u);
+                const size_t dst = ((size_t)slot * 8 + (size_t)i) * (size_t)OUT + (size_t)op;
+                hg[dst] = static_cast<MT>((g / (1.0f + metal::exp(-g))) * u);
             }
         }
     }

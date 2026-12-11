@@ -15,6 +15,7 @@ import fused_moe.profile_layer as pl
 
 
 def routing(rows, D, k, n_experts, rng):
+    # Rows take consecutive windows of a repeated list of D experts, so they use exactly D distinct experts
     pool = rng.sample(range(n_experts), D)
     repeats = (rows * k) // D + 2
     seq = (pool * repeats)[:rows * k]
@@ -77,7 +78,7 @@ def main():
     print(f"{args.target}: {L} MoE layers in one batch, top-{k} of {E} experts, "
           f"{bytes_expert / 2**20:.2f} MiB per expert, {args.reps} reps, medians")
     print()
-    print("Sweep 1: 8 rows (64 pairs), vary distinct experts D")
+    print("8 rows, varying distinct experts D")
     print(f"{'D':>4} {'stock ms':>9} {'v11 ms':>8} {'v11 faster':>11}")
     Ds = list(range(8, E + 1, 4))
     stock_times = []
@@ -105,7 +106,7 @@ def main():
           f"fixed {fixed_gap:+.3f} ms + per-expert {per_expert_gap:+.3f} ms")
 
     print()
-    print("Sweep 2: D = 16 distinct experts, vary rows (pairs = rows x 8)")
+    print("D = 16, varying rows")
     print(f"{'rows':>4} {'pairs':>6} {'stock ms':>9} {'v11 ms':>8}")
     for rows in (2, 3, 4, 6, 8):
         ts, tv = measure(rows, 16)

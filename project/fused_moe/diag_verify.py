@@ -67,7 +67,6 @@ def main():
             cells.append(f"{'':>7} {b:>5.2f} {t:>6.2f} {t - b:>6.2f}")
         print(f"{r:>4} | " + " | ".join(cells))
     fused.uninstall()
-    print("\nbuild = host time to construct the graph; gpu = total - build (approximately GPU time)")
 
 
 if __name__ == "__main__":

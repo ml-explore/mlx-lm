@@ -2,12 +2,14 @@
 #include <metal_atomic>
 using namespace metal;
 
+// Offsets into the shared counter array
 #define CTR_QUEUE   0
 #define CTR_PREP    1
 #define CTR_READY   2
 #define CTR_BARRIER 66
 #define CTR_ERROR   67
 
+// Find which 8x8 tile elements this lane holds
 inline void sd_lane_coords(threadgroup float* probe, uint lane,
                            thread int& k0, thread int& n0, thread int& k1, thread int& n1) {
     probe[lane] = (float)lane;
@@ -21,12 +23,14 @@ inline void sd_lane_coords(threadgroup float* probe, uint lane,
     k1 = pe1 >> 3; n1 = pe1 & 7;
 }
 
+// Make this threadgroup's writes visible device-wide, then increment the counter
 inline void sd_publish(device atomic_int* c, uint tid) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) atomic_fetch_add_explicit(c, 1, memory_order_relaxed);
 }
 
+// Spin until the counter reaches target (setting the error flag past the spin limit), then fence
 inline void sd_wait(device atomic_int* c, int target, device atomic_int* err, uint tid) {
     if (tid == 0) {
         uint spins = 0;
@@ -38,6 +42,7 @@ inline void sd_wait(device atomic_int* c, int target, device atomic_int* err, ui
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 }
 
+// Same work as prep.metal, for one work item
 template <typename XT, typename IT>
 inline void sd_prep(int item, const device XT* x, const device IT* idx, int R, int H, int P,
                     device float* xa, device int* tbl,
@@ -81,6 +86,7 @@ inline void sd_prep(int item, const device XT* x, const device IT* idx, int R, i
     }
 }
 
+// One (expert, 8-output tile): gate/up when MODE is 0, down when MODE is 1
 template <int MODE, int BITS, int GS, int NSG, typename ST, typename OT>
 inline void sd_tile(int slot, int o0, const device int* tbl, int K, int IN, int OUT,
                     const device float* A_base,
@@ -161,7 +167,8 @@ inline void sd_tile(int slot, int o0, const device int* tbl, int K, int IN, int 
             const int op = (o & ~63) + (o & 7) * 8 + ((o & 63) >> 3);
             for (int i = 0; i < 8; i++) {
                 if (i < cnt && pr[i] / K == r) {
-                    hg[((size_t)slot * 8 + (size_t)i) * (size_t)OUT + (size_t)op] = (v0 / (1.0f + metal::exp(-v0))) * v1;
+                    const size_t dst = ((size_t)slot * 8 + (size_t)i) * (size_t)OUT + (size_t)op;
+                    hg[dst] = (v0 / (1.0f + metal::exp(-v0))) * v1;
                 }
             }
         } else if (r < cnt) {

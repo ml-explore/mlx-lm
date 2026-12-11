@@ -39,27 +39,25 @@ def main():
     def t(fn):
         return common.median_ms(fn, args.reps, warmup=1)
 
-    print(f"{args.target}: one MoE layer, {args.rows} rows (single call incl. launch, median ms)\n")
-    print(f"v7 (3 dispatches): {t(lambda: fused.distinct_switch_glu(mod, x, idx, variant='v7')):.3f} ms")
-    print(f"v8 (ready flags):  {t(lambda: sd.switch_glu(mod, x, idx, 'v8')):.3f} ms\n")
-    print(f"{'NP':>5} {'deadlock guard':>15} {'matches v7':>11} {'v9 ms':>8}")
+    print(f"{args.target}: one MoE layer, {args.rows} rows, median ms\n")
+    print(f"v7: {t(lambda: fused.distinct_switch_glu(mod, x, idx, variant='v7')):.3f} ms")
+    print(f"v8: {t(lambda: sd.switch_glu(mod, x, idx, 'v8')):.3f} ms\n")
+    for variant in ("v8", "v10"):
+        got = sd.switch_glu(mod, x, idx, variant, out_dtype=mx.float32)
+        mx.eval(got)
+        rel = float(np.abs(np.array(got) - np.array(ref)).max() / np.abs(np.array(ref)).max())
+        print(f"{variant}: timed out {sd.timed_out(variant)}, rel err vs v7 {rel:.1e}")
+    print()
+    print(f"{'NP':>5} {'timed out':>10} {'rel err':>9} {'v9 ms':>8}")
     for n in [int(c) for c in args.counts.split(",")]:
         got = sd.switch_glu(mod, x, idx, "v9", out_dtype=mx.float32, persist=n)
         mx.eval(got)
         tripped = sd.timed_out("v9")
         rel = float(np.abs(np.array(got) - np.array(ref)).max() / np.abs(np.array(ref)).max())
-        status = "ok"
         ms = float("nan")
-        if tripped:
-            status = "TRIPPED"
-        else:
+        if not tripped:
             ms = t(lambda: sd.switch_glu(mod, x, idx, "v9", persist=n))
-        matches = "NO"
-        if rel < 1e-4:
-            matches = "yes"
-        print(f"{n:>5} {status:>15} {matches:>11} {ms:>8.3f}")
-    print("\nTRIPPED = some threadgroup spun past the limit: not all NP were resident, so a real barrier"
-          " would deadlock. Use the fastest NP below the first TRIPPED for v9 (FUSED_PERSIST=...).")
+        print(f"{n:>5} {str(tripped):>10} {rel:>9.1e} {ms:>8.3f}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
 import argparse
-import itertools
 import os
 import random
 import statistics
@@ -14,18 +13,6 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import common
 import fused_moe.fused as fused
-
-
-def wilcoxon_greater(x):
-    ranks = np.argsort(np.argsort(np.abs(x))) + 1
-    w = sum(r for r, v in zip(ranks, x) if v > 0)
-    count = 0
-    total = 0
-    for signs in itertools.product((0, 1), repeat=len(x)):
-        total += 1
-        if sum(r for r, s in zip(ranks, signs) if s) >= w:
-            count += 1
-    return count / total
 
 
 def set_mode(mode):
@@ -64,6 +51,7 @@ def time_pairs(model, cache, rows, pairs, rng):
         for _ in range(3):
             one_pass(model, cache, rows)
 
+    # Time stock and v11 back to back in random order so drift cancels within each pair
     savings = []
     for _ in range(pairs):
         order = ["stock", "v11"]
@@ -112,16 +100,15 @@ def main():
     print()
     print(f"{args.target}: interleaved A/B, {args.prompts} prompts x {args.pairs} pairs per row count")
     print()
-    print(f"{'rows':>4}  {'saving':>8}  {'95% CI (prompts)':>18}  {'Wilcoxon p':>10}  {'faster':>8}")
+    print(f"{'rows':>4}  {'saving':>8}  {'95% CI':>18}  {'min':>7}  {'max':>7}  {'faster':>8}")
     for r in row_counts:
         s = np.array(savings[r])
         boots = [np.median(boot_rng.choice(s, len(s))) for _ in range(5000)]
         lo, hi = np.percentile(boots, [2.5, 97.5])
-        p = wilcoxon_greater(s)
         faster = int((s > 0).sum())
         interval = f"{100 * lo:+.2f}% to {100 * hi:+.2f}%"
-        print(f"{r:>4}  {100 * np.median(s):>+7.2f}%  {interval:>18}  {p:>10.2g}  {faster:>3} of {len(s)}")
-
+        print(f"{r:>4}  {100 * np.median(s):>+7.2f}%  {interval:>18}  {100 * s.min():>+6.2f}%  "
+              f"{100 * s.max():>+6.2f}%  {faster:>3} of {len(s)}")
 
 if __name__ == "__main__":
     main()

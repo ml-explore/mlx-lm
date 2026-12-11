@@ -27,6 +27,7 @@ class RoutingRecorder:
 
 
 REC = RoutingRecorder()
+# Wrap mlx-lm's MoE layer so routing can be recorded and fused.install() can swap in the kernel
 _ORIG_SWITCHGLU_CALL = SL.SwitchGLU.__call__
 
 

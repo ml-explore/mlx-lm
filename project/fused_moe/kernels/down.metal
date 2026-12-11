@@ -10,6 +10,7 @@
 
     threadgroup float probe[NSG][64];
 
+    // Each threadgroup handles one (distinct expert, 8-output tile)
     const int slot = (int)tg / NT;
     const int o0 = ((int)tg % NT) * 8;
     if (slot >= tbl[0] || o0 >= OUT) return;
@@ -19,6 +20,7 @@
     int pr[8];
     for (int i = 0; i < 8; i++) pr[i] = (i < cnt) ? tbl[129 + slot * 8 + i] : 0;
 
+    // Find which 8x8 tile elements this lane holds by loading a matrix of known values
     probe[sg][lane] = (float)lane;
     probe[sg][lane + 32] = (float)(lane + 32);
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -51,6 +53,7 @@
     uint nd0[WPE], nd1[WPE];
     MT nsd0 = 0, nbd0 = 0, nsd1 = 0, nbd1 = 0;
 
+    // Split-K: simdgroup sg takes 64-column blocks sg, sg + NSG, ..., starting with a prefetch of the first
     int b = (int)sg;
     if (b < NB) {
         const int c0 = b * 64 + 8 * k0;
@@ -65,6 +68,7 @@
         for (int w = 0; w < WPE; w++) { qd0[w] = nd0[w]; qd1[w] = nd1[w]; }
         const MT sd0 = nsd0, bd0 = nbd0, sd1 = nsd1, bd1 = nbd1;
 
+        // Load the next block's weights while this block is multiplied
         const int bn = b + NSG;
         if (bn < NB) {
             const int c0 = bn * 64 + 8 * k0;
@@ -73,6 +77,7 @@
             nsd0 = static_cast<MT>(s_d[row0 * GPR + c0 / GS]); nbd0 = static_cast<MT>(b_d[row0 * GPR + c0 / GS]);
             nsd1 = static_cast<MT>(s_d[row1 * GPR + c1 / GS]); nbd1 = static_cast<MT>(b_d[row1 * GPR + c1 / GS]);
         }
+        // Dequantize weights straight into tile registers and multiply-accumulate 8x8 tiles
         for (int t = 0; t < 8; t++) {
             const int wi = t / PER;
             const int sh = (t % PER) * BITS;
@@ -85,6 +90,7 @@
     simdgroup_store(C, &Cs[sg][0], 8);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Sum the simdgroups' partial results and write each (row, expert) output
     if (tid < 64) {
         float v = 0.0f;
         for (int s = 0; s < NSG; s++) v += Cs[s][tid];

@@ -8,6 +8,7 @@
     threadgroup int t_first[64];
     threadgroup int slot_e[64];
 
+    // Pad activations to 8 rows and permute columns within each 64-column block to match the tile layout
     if ((int)gid < 8 * H) {
         const int r = (int)gid / H;
         const int c = (int)gid % H;
@@ -15,6 +16,7 @@
         xa[r * H + dst] = (r < R) ? static_cast<MT>(x[r * H + c]) : (MT)0;
     }
 
+    // Threadgroup 0 builds the task table: the distinct experts and the (row, expert) pairs routed to each
     if (tg == 0) {
         if ((int)tid < P) t_e[tid] = (int)idx[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);

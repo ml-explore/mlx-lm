@@ -58,6 +58,7 @@ def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None)
         verify_s = time.perf_counter() - t0
         REC.enabled = False
 
+        # Accept draft tokens up to the first mismatch, plus the target's token at that position
         d = dtok_arr.tolist()
         t = ttoks.tolist()
         n = 0
@@ -82,6 +83,7 @@ def speculative_greedy(target, draft, ids, num_draft, max_tokens, on_round=None)
                 )
             )
 
+        # Drop rejected tokens from both caches
         common.trim(tcache, k - n)
         common.trim(dcache, max(k - n - 1, 0))
         ctx += n + 1
@@ -119,18 +121,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
     ap.add_argument("--draft", required=True)
-    ap.add_argument("--num-draft", type=int, default=7, help="drafts per round (rows = this + 1)")
+    ap.add_argument("--num-draft", type=int, default=7)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--prompts", type=int, default=len(common.PROMPTS))
-    ap.add_argument("--no-chat", action="store_true", help="skip the chat template")
-    ap.add_argument("--baseline", action="store_true", help="also time plain greedy decoding and compare outputs")
-    ap.add_argument("--dump-rounds", type=int, default=0, help="rounds to dump in full for the CUDA replay")
-    ap.add_argument("--dump-layers", default="auto",
-                    help="MoE layers to dump: comma list, 'all', or 'auto' (first, middle, last; "
-                         "all 48 layers of Qwen3-30B-A3B would be ~18 GB of weights)")
+    ap.add_argument("--no-chat", action="store_true")
+    ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--dump-rounds", type=int, default=0)
+    ap.add_argument("--dump-layers", default="auto")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fused", action="store_true",
-                    help="run MoE layers (target and draft) through fused_moe's distinct-expert kernel")
+    ap.add_argument("--fused", action="store_true")
     args = ap.parse_args()
     if args.fused:
         import fused_moe.fused as fused
@@ -239,6 +238,11 @@ def run(target, draft, tok, args):
         layer_index = " ".join(map(str, facts["decoder_layer_index"]))
         writer.close(extra=dict(source=summary["target"], decoder_layer_index=layer_index))
     print(f"{summary['rounds']} verify rounds, mean accepted drafts {summary['mean_accept']:.2f} -> {args.out}")
+    if args.baseline:
+        diverged = [r for r in per_prompt if not r["matches_greedy"]]
+        print(f"{len(per_prompt) - len(diverged)}/{len(per_prompt)} prompts match plain greedy decoding")
+        for r in diverged:
+            print(f"  prompt {r['prompt_id']} diverges at token {r['first_divergence']} of {r['tokens']}")
     common.untag(target)
     return summary
 
