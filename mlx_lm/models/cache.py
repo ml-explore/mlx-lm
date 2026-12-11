@@ -1340,6 +1340,19 @@ class BatchRotatingKVCache(_BaseCache):
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
 
+        # Shift left to reduce shared padding
+        if self.keys is not None and self.left_padding.size > 0:
+            min_left_pad = min(self.left_padding.tolist())
+            if min_left_pad > 0:
+                self._temporal_order()
+                shift = min(min_left_pad, self._idx)
+                if shift > 0:
+                    self.keys = mx.contiguous(self.keys[..., shift : self._idx, :])
+                    self.values = mx.contiguous(self.values[..., shift : self._idx, :])
+                    self._idx -= shift
+                    self._offset = self._idx
+                    self.left_padding = self.left_padding - shift
+
     def extend(self, other):
         """
         In-place extend this cache with the other cache.
