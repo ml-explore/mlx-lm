@@ -17,8 +17,10 @@ from mlx_lm.models.cache import (
     CacheList,
     ChunkedKVCache,
     KVCache,
+    LRUPromptCache,
     QuantizedKVCache,
     RotatingKVCache,
+    can_trim_prompt_cache,
     load_prompt_cache,
     make_prompt_cache,
     save_prompt_cache,
@@ -834,6 +836,56 @@ class TestPromptCache(unittest.TestCase):
         mask = create_attention_mask(h, c, window_size=4)
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
+
+
+class TestChunkedKVCacheTrim(unittest.TestCase):
+    def test_chunked_kv_cache_trimmable_before_front_trim(self):
+        cache = [ChunkedKVCache(chunk_size=16), KVCache()]
+        k = mx.ones((1, 1, 10, 4))
+        for c in cache:
+            c.update_and_fetch(k, k)
+
+        self.assertTrue(can_trim_prompt_cache(cache))
+        trimmed = trim_prompt_cache(cache, 4)
+        self.assertEqual(trimmed, 4)
+        self.assertEqual(cache[0].offset, 6)
+        self.assertEqual(cache[1].offset, 6)
+
+    def test_chunked_kv_cache_not_trimmable_after_front_trim(self):
+        c_chunk = ChunkedKVCache(chunk_size=4)
+        c_global = KVCache()
+        cache = [c_chunk, c_global]
+
+        k = mx.ones((1, 1, 10, 4))
+        c_chunk.update_and_fetch(k, k)
+        c_global.update_and_fetch(k, k)
+        c_chunk.maybe_trim_front()  # start_position=6, offset=10
+
+        self.assertFalse(can_trim_prompt_cache(cache))
+        trimmed = trim_prompt_cache(cache, 7)
+        self.assertEqual(trimmed, 0)
+        self.assertEqual(c_chunk.offset, c_global.offset)
+
+    def test_lru_prompt_cache_preserves_shorter_prefix_and_avoids_desync(self):
+        lru = LRUPromptCache(max_size=10)
+
+        short_cache = [ChunkedKVCache(chunk_size=4), KVCache()]
+        k3 = mx.ones((1, 1, 3, 4))
+        for c in short_cache:
+            c.update_and_fetch(k3, k3)
+        lru.insert_cache("m", [1, 2, 3], short_cache)
+
+        long_cache = [ChunkedKVCache(chunk_size=4), KVCache()]
+        k10 = mx.ones((1, 1, 10, 4))
+        for c in long_cache:
+            c.update_and_fetch(k10, k10)
+        long_cache[0].maybe_trim_front()
+        lru.insert_cache("m", list(range(1, 11)), long_cache)
+
+        fetched, rest = lru.fetch_nearest_cache("m", [1, 2, 3, 99])
+        self.assertEqual(rest, [99])
+        self.assertEqual(fetched[0].offset, 3)
+        self.assertEqual(fetched[1].offset, 3)
 
 
 if __name__ == "__main__":

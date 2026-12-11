@@ -783,7 +783,7 @@ class ChunkedKVCache(_BaseCache):
         self.keys, self.values, self.offset, self.chunk_size, self.start_position = v
 
     def is_trimmable(self):
-        return True
+        return self.start_position == 0
 
     def trim(self, n):
         n = min(self.offset - self.start_position, n)
