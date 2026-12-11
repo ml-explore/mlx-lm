@@ -36,7 +36,7 @@ def greedy_continuation(model, ids, n):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
     ap.add_argument("--variants", default="v7,v11")
     ap.add_argument("--rows", type=int, default=8)
@@ -92,7 +92,8 @@ def main():
         print(f"prompt {pid}: {n_pos} positions so far", flush=True)
     fused.uninstall()
 
-    print(f"\n{args.target}: {n_pos} positions ({args.prompts} prompts x {args.tokens} tokens, {R}-row verify passes)\n")
+    print(f"\n{args.target}: {n_pos} positions "
+          f"({args.prompts} prompts x {args.tokens} tokens, {R}-row verify passes)\n")
     print(f"{'comparison':38s} {'same token':>11s}")
     print(f"{'stock 8-row vs 1-row greedy':38s} {100 * agree_greedy['stock'] / n_pos:>10.2f}%")
     for v in variants:

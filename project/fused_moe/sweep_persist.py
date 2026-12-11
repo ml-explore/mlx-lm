@@ -13,7 +13,7 @@ import fused_moe.single_dispatch as sd
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
     ap.add_argument("--counts", default="8,16,32,64,80,120,160,240,320,480,640,960")
     ap.add_argument("--rows", type=int, default=8)

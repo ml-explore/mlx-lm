@@ -116,7 +116,7 @@ def routing_array(calls, num_layers, top_k):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
     ap.add_argument("--draft", required=True)
     ap.add_argument("--num-draft", type=int, default=7, help="drafts per round (rows = this + 1)")
@@ -209,7 +209,8 @@ def run(target, draft, tok, args):
             rec.update(base_tok_per_s=len(base) / base_s, speedup=(len(out) / wall) / (len(base) / base_s),
                        matches_greedy=first_diff is None, first_divergence=first_diff)
         per_prompt.append(rec)
-        msg = f"prompt {pid}: {len(out)} tokens, {rounds} rounds, {rec['tokens_per_round']:.2f} tok/round, {rec['spec_tok_per_s']:.1f} tok/s"
+        msg = (f"prompt {pid}: {len(out)} tokens, {rounds} rounds, "
+               f"{rec['tokens_per_round']:.2f} tok/round, {rec['spec_tok_per_s']:.1f} tok/s")
         if args.baseline:
             msg += f" (greedy {rec['base_tok_per_s']:.1f} tok/s, x{rec['speedup']:.2f}, match={rec['matches_greedy']})"
         print(msg)
@@ -235,7 +236,8 @@ def run(target, draft, tok, args):
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     if writer is not None:
-        writer.close(extra=dict(source=summary["target"], decoder_layer_index=" ".join(map(str, facts["decoder_layer_index"]))))
+        layer_index = " ".join(map(str, facts["decoder_layer_index"]))
+        writer.close(extra=dict(source=summary["target"], decoder_layer_index=layer_index))
     print(f"{summary['rounds']} verify rounds, mean accepted drafts {summary['mean_accept']:.2f} -> {args.out}")
     common.untag(target)
     return summary

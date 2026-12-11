@@ -34,7 +34,8 @@ def main():
     ]
     fails = 0
     n = 0
-    print(f"{'config':15s} {'var':3s} {'rows':>4} {'routing':8s} {'distinct':>8}  {'strict rel':>10}  {'vs-mlx rel':>10} {'cos':>9}")
+    print(f"{'config':15s} {'var':3s} {'rows':>4} {'routing':8s} {'distinct':>8}  "
+          f"{'strict rel':>10}  {'vs-mlx rel':>10} {'cos':>9}")
     for name, H, I, E, db in configs:
         mod = make_module(H, I, E, db, seed=H + E)
         for R in (1, 2, 4, 8):

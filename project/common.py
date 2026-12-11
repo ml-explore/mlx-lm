@@ -151,8 +151,7 @@ def new_cache(model):
 
 
 def trim(cache, n):
-    if n > 0:
-        trim_prompt_cache(cache, n)
+    trim_prompt_cache(cache, n)
 
 
 def sync_time(fn):

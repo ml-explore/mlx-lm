@@ -69,7 +69,7 @@ def dims(*vals):
     return _dims_cache[vals]
 
 
-def prep(mod, x, indices, variant):
+def prep(x, indices, variant):
     H = x.shape[-1]
     xr = x.reshape(-1, H)
     R = xr.shape[0]
@@ -130,7 +130,7 @@ def down(mod, x, indices, tbl, hg, variant, nsg, out_dtype):
 def fused_moe(mod, x, indices, variant, out_dtype, nsg=None):
     if nsg is None:
         nsg = HOT_NSG
-    tbl, xa = prep(mod, x, indices, variant)
+    tbl, xa = prep(x, indices, variant)
     hg = gate_up(mod, x, indices, tbl, xa, variant, nsg)
     return down(mod, x, indices, tbl, hg, variant, nsg, out_dtype)
 

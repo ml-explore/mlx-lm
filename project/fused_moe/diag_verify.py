@@ -29,13 +29,12 @@ def run_mode(model, cache, rows_all, rows, reps):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
     ap.add_argument("--rows", default="2,4,7,8")
     ap.add_argument("--reps", type=int, default=30)
     ap.add_argument("--variants", default="v7,v8,v10,v9")
-    ap.add_argument("--min-rows", type=int, default=2,
-                    help="fused.MIN_ROWS during the run (2 = always use the fused kernel, to measure the raw crossover)")
+    ap.add_argument("--min-rows", type=int, default=2)
     args = ap.parse_args()
 
     from mlx_lm import load

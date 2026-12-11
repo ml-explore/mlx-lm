@@ -47,7 +47,8 @@ def main():
     rounds = [tuple(int(v) for v in t.split(":")) for t in meta["rounds"].split()]
     print(f"{root}: {meta['num_experts']} experts, top-{meta['top_k']}, hidden {meta['hidden']}, "
           f"intermediate {meta['intermediate']}, bits gate/up/down {pb['gate']}/{pb['up']}/{pb['down']}")
-    print(f"\n{'layer':>5} {'var':>3} {'round':>5} {'rows':>4} {'distinct':>8}  {'strict rel':>10}  {'vs-mlx rel':>10} {'cos':>9}")
+    print(f"\n{'layer':>5} {'var':>3} {'round':>5} {'rows':>4} {'distinct':>8}  "
+          f"{'strict rel':>10}  {'vs-mlx rel':>10} {'cos':>9}")
     n = fails = 0
     for l in layers:
         mod = SimpleNamespace(**{f"{p}_proj": load_proj(root, l, p, pb[p], pg[p]) for p in ("gate", "up", "down")})

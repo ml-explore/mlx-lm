@@ -59,7 +59,7 @@ def main():
 
     preps = []
     for m, x, i in calls:
-        preps.append(fused.prep(m, x, i, "v11"))
+        preps.append(fused.prep(x, i, "v11"))
     mx.eval(preps)
 
     hgs = []
@@ -74,7 +74,7 @@ def main():
         return [fused.fused_moe(m, x, i, "v11", x.dtype) for m, x, i in calls]
 
     def run_prep():
-        return [fused.prep(m, x, i, "v11") for m, x, i in calls]
+        return [fused.prep(x, i, "v11") for m, x, i in calls]
 
     def run_gate_up():
         out = []

@@ -89,7 +89,7 @@ def repeated_expert_test(target, layer, max_rows, top_k, reps, bytes_per_expert)
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
     ap.add_argument("--contexts", type=int, default=6, help="prompts to use as contexts")
     ap.add_argument("--max-rows", type=int, default=8)

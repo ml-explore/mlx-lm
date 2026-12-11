@@ -90,7 +90,8 @@ def main():
     print("v8: finished for every resident limit (1 .. 10000), dependencies respected")
     for nprep, slots, nt1, nt2 in shapes:
         work = items_lagged(nprep, slots, nt1, nt2)
-        assert sorted(map(str, work)) == sorted(map(str, items(nprep, slots, nt1, nt2))), "v10 order is not a permutation"
+        expected = sorted(map(str, items(nprep, slots, nt1, nt2)))
+        assert sorted(map(str, work)) == expected, "v10 order is not a permutation"
         for resident in (1, 2, 7, 64, 10_000):
             ok, order_ok = sim_v8(work, nprep, nt1, resident, rng)
             assert ok and order_ok, f"v10 failed: resident {resident}"
