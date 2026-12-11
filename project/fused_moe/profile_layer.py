@@ -2,7 +2,6 @@ import argparse
 import os
 import statistics
 import sys
-import time
 
 import mlx.core as mx
 import numpy as np
@@ -12,19 +11,6 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import common
 import fused_moe.fused as fused
-
-
-def timed(fn, reps):
-    for _ in range(3):
-        mx.eval(fn())
-    times = []
-    for _ in range(reps):
-        mx.synchronize()
-        t0 = time.perf_counter()
-        mx.eval(fn())
-        mx.synchronize()
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times) * 1e3
 
 
 def expert_bytes(lin):
@@ -102,11 +88,11 @@ def main():
             out.append(fused.down(m, x, i, tbl, hg, "v11", fused.HOT_NSG, x.dtype))
         return out
 
-    t_stock = timed(run_stock, args.reps)
-    t_v11 = timed(run_v11, args.reps)
-    t_prep = timed(run_prep, args.reps)
-    t_gate_up = timed(run_gate_up, args.reps)
-    t_down = timed(run_down, args.reps)
+    t_stock = common.median_ms(run_stock, args.reps)
+    t_v11 = common.median_ms(run_v11, args.reps)
+    t_prep = common.median_ms(run_prep, args.reps)
+    t_gate_up = common.median_ms(run_gate_up, args.reps)
+    t_down = common.median_ms(run_down, args.reps)
 
     bytes_gate_up = 0
     bytes_down = 0

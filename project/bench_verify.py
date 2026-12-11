@@ -11,13 +11,6 @@ import common
 from common import REC
 
 
-def median_time(fn, reps, warmup=2):
-    for _ in range(warmup):
-        common.sync_time(fn)
-    ts = [common.sync_time(fn)[0] for _ in range(reps)]
-    return statistics.median(ts), ts
-
-
 def verify_latency(target, contexts, max_rows, reps, L, top_k):
     records = []
     for cid, (ids, cont) in enumerate(contexts):
@@ -70,8 +63,7 @@ def moe_only_time(target, calls, reps):
     def f():
         return [mods[layer](x, idx) for layer, idx, x, _ in calls]
 
-    t, _ = median_time(f, reps)
-    return t
+    return common.median_ms(f, reps, warmup=2) / 1e3
 
 
 def repeated_expert_test(target, layer, max_rows, top_k, reps, bytes_per_expert):
@@ -87,7 +79,7 @@ def repeated_expert_test(target, layer, max_rows, top_k, reps, bytes_per_expert)
         rec = dict(rows=r, pairs=r * top_k, sorted_path=r * top_k >= 64)
         for name, idx in (("same", same), ("distinct", distinct)):
             idx = mx.array(idx)
-            t, _ = median_time(lambda: mod(x, idx), reps)
+            t = common.median_ms(lambda: mod(x, idx), reps, warmup=2) / 1e3
             u = int(len(np.unique(np.array(idx))))
             rec[name] = dict(ms=t * 1e3, unique_experts=u,
                              unique_GBps=u * bytes_per_expert / t / 1e9,

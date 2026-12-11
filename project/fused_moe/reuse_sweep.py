@@ -71,7 +71,7 @@ def main():
         def run_v11():
             return [fused.fused_moe(m, x, i, "v11", dtype) for m, x, i in zip(mods, xs, idx)]
 
-        return pl.timed(run_stock, args.reps), pl.timed(run_v11, args.reps)
+        return common.median_ms(run_stock, args.reps), common.median_ms(run_v11, args.reps)
 
     print()
     print(f"{args.target}: {L} MoE layers in one batch, top-{k} of {E} experts, "

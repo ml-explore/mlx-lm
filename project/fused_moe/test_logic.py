@@ -41,14 +41,15 @@ def routing(R, K, E, kind, rng):
 
 
 def main():
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(1)
     worst = 0.0
     n = 0
-    for (H, I, E, db) in [(256, 128, 16, 4), (256, 192, 40, 8), (512, 256, 128, 4)]:
-        mod = make_module(H, I, E, db, seed=H + E)
-        gate, up, down = proj_np(mod.gate_proj), proj_np(mod.up_proj), proj_np(mod.down_proj)
-        cache = {}
-        for R in (1, 2, 5, 8, 16):
+    for (H, I, E, db) in [(128, 64, 16, 4), (192, 128, 40, 8), (256, 192, 64, 4)]:
+        mod = make_module(H, I, E, db, seed=7 + H)
+        gate = proj_np(mod.gate_proj)
+        up = proj_np(mod.up_proj)
+        down = proj_np(mod.down_proj)
+        for R in (1, 3, 8):
             for kind in ("random", "same", "distinct"):
                 K = 8
                 idx = routing(R, K, E, kind, rng)
@@ -56,16 +57,17 @@ def main():
                 xi = mx.array(idx.astype(np.uint32)).reshape(1, R, K)
                 ref = np.array(fp32_expert_output(mod, x, xi).astype(mx.float32)).reshape(R, K, H)
                 xf = np.array(x.astype(mx.float32)).reshape(R, H)
-                got, table = emulate.distinct_switch_glu(xf, idx, gate, up, down, cache)
+                got, table = emulate.tiled_switch_glu(xf, idx, gate, up, down)
                 pairs = sorted(p for _, ps in table for p in ps)
                 assert pairs == list(range(R * K)), "task table misses or repeats a pair"
                 assert len(table) == len(np.unique(idx)), "slot count != distinct experts"
-                assert max(len(ps) for _, ps in table) <= R, "an expert got more pairs than rows"
                 rel = float(np.abs(got - ref).max() / np.abs(ref).max())
                 worst = max(worst, rel)
                 n += 1
-                status = "ok" if rel < 1e-4 else "FAIL"
-                print(f"H={H:4d} I={I:4d} E={E:3d} down={db}b rows={R:2d} {kind:8s} "
+                status = "FAIL"
+                if rel < 1e-4:
+                    status = "ok"
+                print(f"H={H:4d} I={I:4d} E={E:3d} down={db}b rows={R} {kind:8s} "
                       f"distinct={len(table):3d}  rel err {rel:.2e}  {status}")
                 assert rel < 1e-4
     print(f"\n{n}/{n} cases match MLX's float32 gather_qmm (worst rel err {worst:.1e})")

@@ -1,4 +1,5 @@
 import re
+import statistics
 import time
 
 import mlx.core as mx
@@ -161,3 +162,10 @@ def sync_time(fn):
     mx.eval(out)
     mx.synchronize()
     return time.perf_counter() - t0, out
+
+
+def median_ms(fn, reps, warmup=3):
+    for _ in range(warmup):
+        sync_time(fn)
+    times = [sync_time(fn)[0] for _ in range(reps)]
+    return statistics.median(times) * 1e3
