@@ -168,8 +168,7 @@ def run(target, prompts, args):
     if getattr(args, "fused", False):
         import fused_moe.fused as fused
 
-        print(f"fused kernel calls: {fused.STATS['fused']}, stock fallbacks: {fused.STATS['fallback']} "
-              f"{fused.STATS['reasons']}")
+        print(f"fused kernel calls: {fused.STATS['fused']}, stock fallbacks: {fused.STATS['fallback']}")
     print(f"-> {os.path.join(args.out, 'bench.json')}")
 
 

@@ -9,10 +9,9 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-sys.path.insert(0, HERE)
 
-import fused
-import single_dispatch as sd
+import fused_moe.fused as fused
+import fused_moe.single_dispatch as sd
 
 
 def main():

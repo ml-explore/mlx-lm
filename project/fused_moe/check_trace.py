@@ -6,9 +6,12 @@ import mlx.core as mx
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
 
-import fused
+import fused_moe.fused as fused
+
+VARIANTS = ["v7", "v8", "v9", "v10", "v11"]
+TOLERANCE = {"v11": 5e-3}
 
 
 def read_meta(root):
@@ -56,17 +59,19 @@ def main():
             idx = mx.array(np.load(base + "_idx.npy"))
             y = np.load(base + "_y.npy")
             y32 = np.load(base + "_y32.npy")
-            for v in ["v0"] + (["v1"] if fused.v1_ok(mod, rows) else []) + (["v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10"] if fused.v2_ok(mod, rows) else []):
-                got = np.array(fused.distinct_switch_glu(mod, x, idx, out_dtype=mx.float32, variant=v))
+            if not fused.supported(mod, rows):
+                continue
+            for v in VARIANTS:
+                got = np.array(fused.distinct_switch_glu(mod, x, idx, v, out_dtype=mx.float32))
                 srel = float(np.abs(got - y32).max() / np.abs(y32).max())
                 vrel = float(np.abs(got - y).max() / np.abs(y).max())
                 cos = float((got.ravel() @ y.ravel()) / (np.linalg.norm(got) * np.linalg.norm(y)))
-                ok = srel <= 1e-4
+                ok = srel <= TOLERANCE.get(v, 1e-4)
                 n += 1
                 fails += not ok
                 print(f"{l:>5} {v:>3} {r:>5} {rows:>4} {len(np.unique(np.array(idx))):>8}  {srel:>10.2e}  "
                       f"{vrel:>10.2e} {cos:>9.6f}  {'ok' if ok else 'FAIL'}")
-    print(f"\n{n - fails}/{n} checks pass strict (rel err <= 1e-4 vs MLX float32 recompute)")
+    print(f"\n{n - fails}/{n} checks pass (rel err vs MLX float32: <= 1e-4, v11 <= 5e-3)")
     sys.exit(1 if fails else 0)
 
 

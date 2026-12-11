@@ -319,13 +319,10 @@ def _get():
 
 
 def ok(mod, rows):
-    try:
-        from .fused import v2_ok
-    except ImportError:
-        from fused import v2_ok
+    from fused_moe.fused import supported
     g, d = mod.gate_proj, mod.down_proj
     same_scale_dtype = g.scales.dtype == d.scales.dtype == mod.up_proj.scales.dtype
-    return v2_ok(mod, rows) and same_scale_dtype
+    return supported(mod, rows) and same_scale_dtype
 
 
 def switch_glu(mod, x, indices, variant="v8", out_dtype=None, persist=None):

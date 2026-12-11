@@ -69,7 +69,7 @@ def main():
             return [stock_call(m, x, i) for m, x, i in zip(mods, xs, idx)]
 
         def run_v11():
-            return [fused._distinct_v67(m, x, i, "v11", dtype) for m, x, i in zip(mods, xs, idx)]
+            return [fused.fused_moe(m, x, i, "v11", dtype) for m, x, i in zip(mods, xs, idx)]
 
         return pl.timed(run_stock, args.reps), pl.timed(run_v11, args.reps)
 

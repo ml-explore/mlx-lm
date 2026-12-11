@@ -1,5 +1,4 @@
 import argparse
-import math
 import os
 import statistics
 import sys
@@ -13,70 +12,6 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import common
 import fused_moe.fused as fused
-
-
-def v11_prep(mod, x, idx):
-    kernels = fused._get_half_kernels("v11")
-    H = x.shape[-1]
-    xr = x.reshape(-1, H)
-    R = xr.shape[0]
-    P = R * idx.shape[-1]
-    grid_x = max(256, math.ceil(8 * H / 256) * 256)
-    return kernels["prep_half"](
-        inputs=[xr, idx.reshape(-1), fused._dims(R, H, P)],
-        grid=(grid_x, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1 + 64 + 64 + 64 * 8,), (8, H)],
-        output_dtypes=[mx.int32, mx.float16],
-    )
-
-
-def v11_gate_up(mod, x, idx, tbl, xa):
-    kernels = fused._get_half_kernels("v11")
-    g = mod.gate_proj
-    u = mod.up_proj
-    H = x.shape[-1]
-    K = idx.shape[-1]
-    P = (x.size // H) * K
-    I = g.output_dims
-    slots = min(P, g.num_experts)
-    nsg = fused.HOT_NSG
-    tiles = math.ceil(I / 8)
-    (hg,) = kernels["gate_up_v11"](
-        inputs=[
-            xa, tbl,
-            g.weight, g.scales, g.biases,
-            u.weight, u.scales, u.biases,
-            fused._dims(H, I, K, P, tiles),
-        ],
-        template=[("BITS", g.bits), ("GS", g.group_size), ("NSG", nsg)],
-        grid=(slots * tiles * 32 * nsg, 1, 1),
-        threadgroup=(32 * nsg, 1, 1),
-        output_shapes=[(slots * 8, I)],
-        output_dtypes=[mx.float16],
-    )
-    return hg
-
-
-def v11_down(mod, x, idx, tbl, hg):
-    kernels = fused._get_half_kernels("v11")
-    d = mod.down_proj
-    H = x.shape[-1]
-    K = idx.shape[-1]
-    P = (x.size // H) * K
-    I = mod.gate_proj.output_dims
-    slots = min(P, mod.gate_proj.num_experts)
-    nsg = fused.HOT_NSG
-    tiles = math.ceil(H / 8)
-    (y,) = kernels["down_v11"](
-        inputs=[hg, tbl, d.weight, d.scales, d.biases, fused._dims(I, H, K, P, tiles)],
-        template=[("BITS", d.bits), ("GS", d.group_size), ("NSG", nsg), ("OT", x.dtype)],
-        grid=(slots * tiles * 32 * nsg, 1, 1),
-        threadgroup=(32 * nsg, 1, 1),
-        output_shapes=[(P, H)],
-        output_dtypes=[x.dtype],
-    )
-    return y
 
 
 def timed(fn, reps):
@@ -138,33 +73,33 @@ def main():
 
     preps = []
     for m, x, i in calls:
-        preps.append(v11_prep(m, x, i))
+        preps.append(fused.prep(m, x, i, "v11"))
     mx.eval(preps)
 
     hgs = []
     for (m, x, i), (tbl, xa) in zip(calls, preps):
-        hgs.append(v11_gate_up(m, x, i, tbl, xa))
+        hgs.append(fused.gate_up(m, x, i, tbl, xa, "v11", fused.HOT_NSG))
     mx.eval(hgs)
 
     def run_stock():
         return [stock_call(m, x, i) for m, x, i in calls]
 
     def run_v11():
-        return [fused._distinct_v67(m, x, i, "v11", x.dtype) for m, x, i in calls]
+        return [fused.fused_moe(m, x, i, "v11", x.dtype) for m, x, i in calls]
 
     def run_prep():
-        return [v11_prep(m, x, i) for m, x, i in calls]
+        return [fused.prep(m, x, i, "v11") for m, x, i in calls]
 
     def run_gate_up():
         out = []
         for (m, x, i), (tbl, xa) in zip(calls, preps):
-            out.append(v11_gate_up(m, x, i, tbl, xa))
+            out.append(fused.gate_up(m, x, i, tbl, xa, "v11", fused.HOT_NSG))
         return out
 
     def run_down():
         out = []
         for (m, x, i), (tbl, _), hg in zip(calls, preps, hgs):
-            out.append(v11_down(m, x, i, tbl, hg))
+            out.append(fused.down(m, x, i, tbl, hg, "v11", fused.HOT_NSG, x.dtype))
         return out
 
     t_stock = timed(run_stock, args.reps)
