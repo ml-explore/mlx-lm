@@ -5708,6 +5708,25 @@ class TestModels(unittest.TestCase):
                     mx.allclose(out_state, out_state_c, atol=1e-4, rtol=1e-4)
                 )
 
+    def test_ssm_state_dim_not_multiple_of_32(self):
+        batch_size, num_heads, head_dim, n_group = 2, 8, 16, 2
+        for state_dim in [16, 48]:
+            hidden_states = mx.random.normal(shape=(batch_size, 1, num_heads, head_dim))
+            B = mx.random.normal(shape=(batch_size, 1, n_group, state_dim))
+            C = mx.random.normal(shape=(batch_size, 1, n_group, state_dim))
+            dt = mx.random.normal(shape=(batch_size, 1, num_heads))
+            dt_bias = mx.random.normal(shape=(num_heads,))
+            A_log = mx.random.normal(shape=(num_heads,))
+            D = mx.random.normal(shape=(num_heads,))
+            state = mx.random.normal(shape=(batch_size, num_heads, head_dim, state_dim))
+
+            out, out_state = ssm_attn(hidden_states, A_log, B, C, D, dt, dt_bias, state)
+            out_c, out_state_c = ssm_update(
+                hidden_states, A_log, B, C, D, dt, dt_bias, state
+            )
+            self.assertTrue(mx.allclose(out, out_c, atol=1e-4, rtol=1e-4))
+            self.assertTrue(mx.allclose(out_state, out_state_c, atol=1e-4, rtol=1e-4))
+
     def test_ssm_masked(self):
         batch_size = 1
         n_group = 1
