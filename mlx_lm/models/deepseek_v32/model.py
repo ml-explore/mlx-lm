@@ -88,6 +88,16 @@ class Model(nn.Module):
         return checkpoint.sanitize(self, weights)
 
     @property
+    def replicated_kv_cache(self) -> bool:
+        """Whether every rank holds the same KV cache.
+
+        The latent is shared by all heads, so tensor parallelism replicates it
+        instead of sharding it by heads. Pipelining splits the layers, so with
+        it the caches differ per rank.
+        """
+        return self.model.pipeline_size == 1
+
+    @property
     def cast_predicate(self):
         def predicate(k):
             return "e_score_correction_bias" not in k
@@ -112,7 +122,9 @@ class Model(nn.Module):
             eh = sh + num_heads
 
             def shard_heads(w):
-                return w[sh:eh]
+                # A slice shares the full weight's buffer: copy the shard, or
+                # every rank pins the full heads for the model's lifetime.
+                return mx.contiguous(w[sh:eh])
 
             layer.self_attn.embed_q.apply(shard_heads)
             layer.self_attn.unembed_out.apply(shard_heads)
