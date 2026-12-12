@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 
-from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.layers.attention import create_attention_mask, create_sliding_window_mask
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gpt_oss import checkpoint
 from mlx_lm.models.gpt_oss.config import ModelArgs
@@ -47,13 +47,15 @@ class GptOssMoeModel(nn.Module):
             cache = [None] * len(self.layers)
 
         full_mask = create_attention_mask(x, cache[self.ga_idx])
-        swa_mask = create_attention_mask(
+        swa_mask, swa_window = create_sliding_window_mask(
             x, cache[self.swa_idx], window_size=self.window_size
         )
 
         for layer, c, layer_type in zip(self.layers, cache, self.layer_types):
-            mask = full_mask if layer_type == "full_attention" else swa_mask
-            x = layer(x, mask, c)
+            if layer_type == "full_attention":
+                x = layer(x, full_mask, c)
+            else:
+                x = layer(x, swa_mask, c, window_size=swa_window)
         x = self.norm(x)
         return x
 

@@ -17,6 +17,7 @@ __all__ = [
     "blocked_topk",
     "create_attention_mask",
     "create_causal_mask",
+    "create_sliding_window_mask",
     "fused_sparse_attention",
     "min_context",
     "quantized_scaled_dot_product_attention",
@@ -33,6 +34,7 @@ def quantized_scaled_dot_product_attention(
     mask: Optional[mx.array],
     group_size: int = 64,
     bits: int = 8,
+    window_size: Optional[int] = None,
 ) -> mx.array:
     B, n_q_heads, L, D = queries.shape
     n_kv_heads = q_keys[0].shape[-3]
@@ -54,6 +56,8 @@ def quantized_scaled_dot_product_attention(
             q_indices = mx.arange(kL - qL, kL)
             k_indices = mx.arange(kL)
             mask = q_indices[:, None] >= k_indices[None]
+            if window_size is not None and window_size > 0:
+                mask = mask & (q_indices[:, None] < k_indices[None] + window_size)
         if n_repeats > 1 and mask.ndim > 3:
             mask = mx.expand_dims(mask, -3)
         if mask.dtype == mx.bool_:
@@ -79,6 +83,7 @@ def scaled_dot_product_attention(
     scale: float,
     mask: Optional[mx.array],
     sinks: Optional[mx.array] = None,
+    window_size: Optional[int] = None,
 ) -> mx.array:
     if hasattr(cache, "bits"):
         if sinks is not None:
@@ -91,8 +96,16 @@ def scaled_dot_product_attention(
             mask=mask,
             group_size=cache.group_size,
             bits=cache.bits,
+            window_size=window_size,
         )
     else:
+        # Drop the window when all keys fit inside it so MLX keeps split/fused
+        # kernels active for short prompts, speculative decode, and backward passes.
+        ws = (
+            window_size
+            if window_size is not None and keys.shape[-2] > window_size
+            else -1
+        )
         return mx.fast.scaled_dot_product_attention(
             queries,
             keys,
@@ -100,6 +113,7 @@ def scaled_dot_product_attention(
             scale=scale,
             mask=mask,
             sinks=sinks,
+            window_size=ws,
         )
 
 
@@ -135,6 +149,44 @@ def create_attention_mask(
     if return_array or (window_size and N > window_size):
         return create_causal_mask(N, window_size=window_size)
     return "causal"
+
+
+def create_sliding_window_mask(
+    h, cache=None, window_size: Optional[int] = None, return_array: bool = False
+):
+    """Return ``(mask, window_size)`` using MLX's native Metal SDPA window when safe."""
+    from mlx_lm.models.cache import (
+        BatchKVCache,
+        BatchRotatingKVCache,
+        KVCache,
+        RotatingKVCache,
+    )
+
+    N = h.shape[1]
+    if (
+        not (mx.metal.is_available() and mx.default_device() == mx.gpu)
+        or return_array
+        or not window_size
+        or N == 1
+        or getattr(cache, "keep", 0) > 0
+    ):
+        return (
+            create_attention_mask(
+                h, cache=cache, window_size=window_size, return_array=return_array
+            ),
+            None,
+        )
+    cache_type = type(cache)
+    if cache_type in (BatchKVCache, BatchRotatingKVCache):
+        return cache.make_mask(N, window_size=window_size), window_size
+    if cache is None or cache_type in (KVCache, RotatingKVCache):
+        return "causal", window_size
+    return (
+        create_attention_mask(
+            h, cache=cache, window_size=window_size, return_array=return_array
+        ),
+        None,
+    )
 
 
 class MultiLinear(nn.Module):
