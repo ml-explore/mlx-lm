@@ -835,6 +835,49 @@ class TestPromptCache(unittest.TestCase):
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
 
+    def test_extracted_cache_does_not_keep_batch_alive(self):
+        """A sequence extracted from a batch cache must own its arrays.
+
+        If it is a view or an unevaluated copy of the batch's arrays, it keeps
+        the whole batch in memory after the batch is deleted.
+        """
+        B = 8
+        shape = (B, 1, 16, 64)
+
+        def kv_batch(cache):
+            """Fill a batch K/V cache with 16 positions per sequence."""
+            kv = mx.zeros(shape)
+            cache.update_and_fetch(kv, kv)
+            return cache
+
+        def arrays_batch():
+            """A batch cache holding a fixed-size state per sequence."""
+            cache = ArraysCache(1)
+            cache[0] = mx.zeros(shape)
+            return cache
+
+        def memory_held_by_extracted(make_batch):
+            """Memory still in use once the batch is deleted and only one
+            extracted sequence is kept, and that sequence's own size."""
+            start = mx.get_active_memory()
+            batch = make_batch()
+            mx.eval(batch.state)  # allocate the batch, as generation does
+            single = batch.extract(0)
+            del batch
+            mx.synchronize()  # the GPU holds its inputs until it is done
+            return mx.get_active_memory() - start, single.nbytes
+
+        batches = {
+            "BatchKVCache": lambda: kv_batch(BatchKVCache([0] * B)),
+            "BatchRotatingKVCache": lambda: kv_batch(BatchRotatingKVCache(16, [0] * B)),
+            "ArraysCache": arrays_batch,
+        }
+        for name, make_batch in batches.items():
+            with self.subTest(name):
+                # Once the batch is deleted, only the extracted sequence should remain
+                held, nbytes = memory_held_by_extracted(make_batch)
+                self.assertLess(held, 2 * nbytes)
+
 
 if __name__ == "__main__":
     unittest.main()
