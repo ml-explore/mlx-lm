@@ -2408,6 +2408,48 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_mamba_padded_batch(self):
+        from mlx_lm.generate import BatchGenerator
+        from mlx_lm.models import mamba
+
+        mx.random.seed(0)
+        args = mamba.ModelArgs(
+            model_type="mamba",
+            vocab_size=100,
+            hidden_size=64,
+            intermediate_size=128,
+            state_size=16,
+            num_hidden_layers=2,
+            conv_kernel=16,
+            use_bias=True,
+            use_conv_bias=True,
+            time_step_rank="auto",
+            tie_word_embeddings=True,
+            use_bcdt_rms=False,
+            mixer_rms_eps=1e-6,
+        )
+        model = mamba.Model(args)
+        # Big values for A and conv highlight the error
+        block = model.layers[0].mixer
+        block.A_log = mx.full(block.A_log.shape, -4.0)
+        block.conv1d.weight = block.conv1d.weight * 30
+
+        def run(prompts):
+            gen = BatchGenerator(model, max_tokens=1)
+            uids = gen.insert(prompts)
+            got = {}
+            while len(got) < len(prompts):
+                for r in gen.next_generated():
+                    got[r.uid] = r.logprobs
+            gen.close()
+            return got[uids[1]]
+
+        padded = run([list(range(1, 13)), [7, 8, 9]])
+        unpadded = run([[1, 2, 3], [7, 8, 9]])
+        err = mx.abs(padded - unpadded).max().item()
+
+        self.assertLess(err, 1e-5)
+
     def test_falcon_mamba_bcdt_normalization(self):
         from mlx_lm.models import mamba
 
