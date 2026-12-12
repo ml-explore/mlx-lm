@@ -3,18 +3,21 @@
 import http
 import io
 import json
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from unittest import mock
 
 import mlx.core as mx
 import requests
+from huggingface_hub.errors import CacheNotFound
 
 from mlx_lm.generate import TextStateMachine
-from mlx_lm.models.cache import KVCache, QuantizedKVCache
+from mlx_lm.models.cache import KVCache, PromptTrie, QuantizedKVCache
 from mlx_lm.server import (
     APIHandler,
     GenerationContext,
@@ -385,6 +388,32 @@ class TestServer(unittest.TestCase):
             json.loads(requests.post(url, json=post_data).text)["choices"][0]["text"],
         )
 
+    def test_handle_completions_logprob_only_when_requested(self):
+        url = f"http://localhost:{self.port}/v1/completions"
+        post_data = {
+            "model": "default_model",
+            "prompt": "Once upon a time",
+            "max_tokens": 4,
+        }
+
+        # Without a seed the request is batched, with a seed it is not.
+        for extra in ({}, {"seed": 0}):
+            with mock.patch("mlx_lm.server.Response", wraps=Response) as response:
+                r = requests.post(url, json={**post_data, **extra})
+            self.assertEqual(r.status_code, 200)
+            logprobs = [c.args[2] for c in response.call_args_list]
+            self.assertTrue(logprobs)
+            self.assertTrue(all(lp is None for lp in logprobs))
+
+            with mock.patch("mlx_lm.server.Response", wraps=Response) as response:
+                r = requests.post(url, json={**post_data, **extra, "logprobs": True})
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            logprobs = [c.args[2] for c in response.call_args_list]
+            self.assertTrue(logprobs)
+            self.assertTrue(all(isinstance(lp, float) for lp in logprobs))
+            self.assertIn("logprobs", body["choices"][0])
+
     def test_handle_chat_completions(self):
         url = f"http://localhost:{self.port}/v1/chat/completions"
         chat_post_data = {
@@ -511,6 +540,32 @@ class TestServer(unittest.TestCase):
         self.assertIn("id", model)
         self.assertEqual(model["object"], "model")
         self.assertIn("created", model)
+
+    def test_handle_models_without_hf_cache(self):
+        # A machine with no Hugging Face cache used to get a 200 with an empty
+        # body: the status was sent before scan_cache_dir() raised.
+        url = f"http://localhost:{self.port}/v1/models"
+        missing = CacheNotFound("no cache", cache_dir="/nonexistent/hub")
+        with mock.patch("mlx_lm.server.scan_cache_dir", side_effect=missing):
+            response = requests.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"object": "list", "data": []})
+
+    def test_handle_models_without_hf_cache_lists_local_model(self):
+        # The model given as a local path is still listed when there is no cache.
+        url = f"http://localhost:{self.port}/v1/models"
+        missing = CacheNotFound("no cache", cache_dir="/nonexistent/hub")
+        cli_args = self.response_generator.model_provider.cli_args
+        with tempfile.TemporaryDirectory() as model_dir:
+            cli_args.model = model_dir
+            try:
+                with mock.patch("mlx_lm.server.scan_cache_dir", side_effect=missing):
+                    response = requests.get(url)
+            finally:
+                cli_args.model = None
+            self.assertEqual(response.status_code, 200)
+            ids = [m["id"] for m in response.json()["data"]]
+            self.assertEqual(ids, [str(Path(model_dir).resolve())])
 
     def test_health_endpoint(self):
         url = f"http://localhost:{self.port}/health"
@@ -948,6 +1003,27 @@ class TestLRUPromptCache(unittest.TestCase):
 
         cache.insert_cache(model, [8], [MockCache("e")], nbytes=4)
         self.assertEqual(cache.nbytes, 10)
+
+
+class TestPromptTrie(unittest.TestCase):
+    def test_search_finds_the_shortest_longer_entry(self):
+        trie = PromptTrie()
+        model = "test"
+        long_tail = list(range(100, 20_100))
+        trie.add(model, [1, 2, 3, 4, 5], "deep")
+        trie.add(model, [1, 2, 6, 7], "shallow")
+        trie.add(model, [1, 2, *long_tail], "long")
+
+        result = trie.search(model, [1, 2, 9])
+        self.assertIsNone(result.exact)
+        self.assertIsNone(result.shorter)
+        self.assertEqual(result.longer, [1, 2, 6, 7])
+        self.assertEqual(result.common_prefix, 2)
+
+        # The only longer entry is at the end of a long chain.
+        result = trie.search(model, [1, 2, 100, 9])
+        self.assertEqual(result.longer, [1, 2, *long_tail])
+        self.assertEqual(result.common_prefix, 3)
 
 
 class TestMakeSampler(unittest.TestCase):
