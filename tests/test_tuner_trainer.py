@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from mlx_lm.tuner.trainer import iterate_batches
+from mlx_lm.tuner.trainer import default_loss, iterate_batches
 
 
 class MockDistributedGroup:
@@ -78,6 +78,21 @@ class TestTunerTrainer(unittest.TestCase):
         loss, gradients = nn.value_and_grad(model, loss_fn)(model, tokens)
         mx.eval(loss, gradients)
         self.assertTrue(mx.isfinite(loss).item())
+
+    def test_default_loss_skips_padding(self):
+        class Uniform(nn.Module):
+            def __call__(self, x):
+                return mx.zeros((*x.shape, 16))
+
+        def ntoks(data):
+            batch, lengths = next(iterate_batches(data, len(data), 64))
+            _, n = default_loss(Uniform(), batch, lengths)
+            return n.item()
+
+        # Targets are tokens 1 to length - 1, never the padding after them.
+        self.assertEqual(ntoks([([5, 6, 7, 8, 9], 0), ([3, 4, 2], 0)]), 6)
+        # With a prompt mask, the targets start at the offset.
+        self.assertEqual(ntoks([([5, 6, 7, 8, 9], 2), ([3, 4, 2], 1)]), 5)
 
     def test_qwen3_moe_backward(self):
         from mlx_lm.models import qwen3_moe
