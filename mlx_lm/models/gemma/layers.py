@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import ZeroCenteredRMSNorm
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.gemma.config import ModelArgs
 
 __all__ = [
@@ -32,10 +33,12 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             head_dim,
-            traditional=args.rope_traditional,
-            base=args.rope_theta,
+            args.rope_theta,
+            args.rope_traditional,
+            args.rope_scaling,
+            args.max_position_embeddings,
         )
 
     def __call__(
