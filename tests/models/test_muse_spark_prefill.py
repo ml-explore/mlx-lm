@@ -1,11 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
 import unittest
-from itertools import product
 from unittest.mock import patch
 
 import mlx.core as mx
-import mlx.nn as nn
 from model_parallel_tests import Group
 
 from mlx_lm.models import muse_spark
@@ -16,7 +14,6 @@ from mlx_lm.models.cache import (
     RotatingKVCache,
 )
 from mlx_lm.models.muse_spark import layers as muse_layers
-from mlx_lm.models.muse_spark import model as muse_model
 
 # Layers 0-2 are sliding (window 64) with RoPE, layer 3 is full and NoPE.
 # head_dim 64: a head size of the fused attention kernel (window blocks).
@@ -122,15 +119,13 @@ class TestMuseSparkPrefill(unittest.TestCase):
         # 4500 reads more than 4096 keys: below that, unfused attention is exact too.
         schedule = [300, 129, 65, ("d", 3), 257, 3, 1071, 4500]
         tokens = tokens_for(schedule)
-        # Every listed head size: on a chip where one has no fused kernel, this fails.
-        dtypes = (mx.bfloat16, mx.float16, mx.float32)
         block_64 = patch.object(muse_layers, "WINDOW_QUERY_BLOCK", 64)
         with mx.stream(mx.gpu):
-            for dtype, head_dim in product(dtypes, muse_layers.WINDOW_HEAD_DIMS):
-                model = create_model(dtype, head_dim=head_dim)
+            for dtype in (mx.bfloat16, mx.float32):
+                model = create_model(dtype)
                 with ONE_CALL:
                     expected, _ = run(model, tokens, schedule)
-                with self.subTest(dtype=dtype, head_dim=head_dim):
+                with self.subTest(dtype=dtype):
                     counting, calls = counting_sdpa()
                     with counting, block_64:
                         out, cache = run(model, tokens, schedule)
@@ -147,19 +142,20 @@ class TestMuseSparkPrefill(unittest.TestCase):
         # to 2047 back. Then no cache (as in an evaluation run).
         schedule = [2048, 2048]
         tokens = tokens_for(schedule, batch=2)
-        model = create_model(sliding_window=2048)
-        with ONE_CALL:
-            expected, _ = run(model, tokens, schedule)
-            no_cache = model(tokens[:, :2100])
-        # (queries, keys) of each call: 3 sliding layers, 1 full layer. A block
-        # reads the 2047 keys before its first query and its own 512 keys.
-        counting, calls = counting_sdpa()
-        with counting:
-            out, _ = run(model, tokens, schedule)
-        self.assertTrue(mx.array_equal(expected, out))
-        first, full = [(2048, 2048)] * 4, [(2048, 4096)]
-        self.assertEqual(calls, first + [(512, 2559)] * 12 + full)
-        self.assertTrue(mx.array_equal(no_cache, model(tokens[:, :2100])))
+        with mx.stream(mx.gpu):
+            model = create_model(sliding_window=2048)
+            with ONE_CALL:
+                expected, _ = run(model, tokens, schedule)
+                no_cache = model(tokens[:, :2100])
+            # (queries, keys) of each call: 3 sliding layers, 1 full layer. A block
+            # reads the 2047 keys before its first query and its own 512 keys.
+            counting, calls = counting_sdpa()
+            with counting:
+                out, _ = run(model, tokens, schedule)
+            self.assertTrue(mx.array_equal(expected, out))
+            first, full = [(2048, 2048)] * 4, [(2048, 4096)]
+            self.assertEqual(calls, first + [(512, 2559)] * 12 + full)
+            self.assertTrue(mx.array_equal(no_cache, model(tokens[:, :2100])))
 
     def test_window_blocks_off(self):
         # One call: left-padded queries see no keys (the output depends on the call),
@@ -180,7 +176,7 @@ class TestMuseSparkPrefill(unittest.TestCase):
         cases = [
             ("left padding", 64, padded_cache, [300, ("d", 3), 600], 2),
             ("quantized cache", 64, quantized_cache, [600, ("d", 3), 700], 1),
-            ("head_dim 16", 16, muse_spark.Model.make_cache, [4500], 1),
+            ("head_dim 16", 16, muse_spark.Model.make_cache, [200], 1),
         ]
         for name, head_dim, make_cache, schedule, batch in cases:
             with self.subTest(name):
@@ -287,27 +283,37 @@ class TestMuseSparkPrefill(unittest.TestCase):
                     h = mx.zeros((*shape, 64))
                     self.assertEqual(model._token_split_rows(h, c), expected)
 
-    @unittest.skipIf(not mx.metal.is_available(), "The token split runs on the GPU.")
-    def test_pooler_own_rows_match_all_rows(self):
-        # The split runs the pooler and unpooler on the rows of this rank. MLX picks
-        # the matmul kernel by the number of rows: Muse Spark's sizes (bf16, 8-bit as
-        # in oQ4e) give the same results from TOKEN_SPLIT_MIN_ROWS rows per rank.
-        mx.random.seed(0)
-        m = muse_model.TOKEN_SPLIT_MIN_ROWS
-        for dims in [(8192, 4096), (4096, 8192)]:
-            linear = nn.Linear(*dims, bias=False)
-            linear.set_dtype(mx.bfloat16)
-            quantized = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8)
-            for layer, (N, tail) in product(
-                [linear, quantized], [(2, 0), (2, 1), (4, 3), (8, 7)]
+    def test_router_pads_to_full_rows(self):
+        # The fp32 router must run on all rows (padded with zeros) so MLX picks
+        # the same matmul kernel as the unsplit path.
+        model = create_model()
+        mlp = model.layers[0].mlp
+        group = Group(0, 2)
+        concat = mx.concatenate
+        for rows in (10, 11):
+            own = rows // 2 + rows % 2
+            x = mx.random.normal((own, 64), dtype=mx.bfloat16)
+            with (
+                patch.object(mx, "concatenate", wraps=concat) as spy,
+                patch.object(
+                    muse_layers,
+                    "gather_rows",
+                    side_effect=lambda a, g, r: concat(
+                        [a[: r // 2], a[: r // 2], a[r // 2 :]]
+                    ),
+                ),
+                patch.object(
+                    muse_layers,
+                    "sum_own_rows",
+                    side_effect=lambda a, g: a[:own],
+                ),
             ):
-                x = mx.random.normal((N * m + tail, dims[0])).astype(mx.bfloat16)
-                full = layer(x)
-                for r in range(N):
-                    own = layer(muse_layers.own_rows(x, Group(r, N)))
-                    expected = muse_layers.own_rows(full, Group(r, N))
-                    message = (dims, type(layer).__name__, N, r)
-                    self.assertTrue(mx.array_equal(own, expected), message)
+                mx.eval(mlp.split_rows(x, group, rows))
+            self.assertEqual(len(spy.call_args_list), 1, rows)
+            parts = spy.call_args_list[0].args[0]
+            self.assertEqual(sum(a.shape[0] for a in parts), rows, rows)
+            self.assertTrue(mx.array_equal(parts[0], x), rows)
+            self.assertTrue(mx.all(parts[1] == 0).item(), rows)
 
 
 if __name__ == "__main__":

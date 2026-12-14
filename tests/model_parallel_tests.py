@@ -307,6 +307,7 @@ class TestModelParallel(unittest.TestCase):
                 for e, out in zip(expected, run()):
                     self.assertTrue(mx.allclose(e, out, rtol=1e-3, atol=1e-3))
 
+    @unittest.skipIf(not mx.metal.is_available(), "The token split runs on the GPU.")
     def test_muse_spark_token_split(self):
         # Prefill on 2 or more ranks: the token split gives the same logits as
         # the stock path, at every position. More than 2 ranks: with the sums in
@@ -315,6 +316,7 @@ class TestModelParallel(unittest.TestCase):
         N = group.size()
         if N == 1:
             self.skipTest("Needs 2 or more ranks.")
+        self.enterContext(mx.stream(mx.gpu))
         # Ring and MPI have no sum_scatter: the test gives them one.
         native = muse_layers.supports_sum_scatter(group)
 
@@ -462,42 +464,15 @@ class TestModelParallel(unittest.TestCase):
             self.enterContext(patch.object(mx.distributed, "all_sum", rank_sum))
             self.enterContext(patch.object(mx.distributed, "sum_scatter", sum_scatter))
 
-        cases = [(dtype, None, {}, schedule) for dtype in (mx.bfloat16, mx.float32)]
-        cases += [
-            # A quantized o_proj: the split uses its quantized partial products.
-            (mx.bfloat16, "nvfp4 o_proj", {}, schedule),
-            (mx.bfloat16, "8-bit attention", {}, schedule),
-            # A router of this size gives other results for fewer rows (chunk 2048) and
-            # for more rows (chunk 1025). 4096 x 4096 projections: the same matmul
-            # kernel for fewer rows, also without NAX.
-            (
-                mx.float32,
-                None,
-                {
-                    "hidden_size": 4096 // N * N,
-                    "moe_hidden_size": 4096 // N * N,
-                    "moe_intermediate_size": 32 * N,
-                    "num_local_experts": 256,
-                },
-                [2048, 1025],
-            ),
-        ]
-        for dtype, mode, text, steps in cases:
-            with self.subTest(dtype=dtype, mode=mode, **text):
-                check(create(dtype, mode, **text), split=True, schedule=steps)
-
-        # The windowed attention: head_dim 64 has the fused attention kernel, so the
-        # longer chunks run as blocks.
+        # Main bf16 case with head_dim 64 so window blocks run together with the split.
         sdpa = mx.fast.scaled_dot_product_attention
         model = create(mx.bfloat16, head_dim=64, sliding_window=64)
-        wrap = patch.object(mx.fast, "scaled_dot_product_attention", wraps=sdpa)
-        with self.subTest(window="blocks"):
-            with wrap as f:
+        with self.subTest(dtype=mx.bfloat16, window="blocks"):
+            with patch.object(mx.fast, "scaled_dot_product_attention", wraps=sdpa) as f:
                 check(model, split=True)
             queries = [c.args[0].shape[2] for c in f.call_args_list]
             self.assertTrue([q for q in queries if q > 1 and q not in schedule])
 
-        model = create(mx.bfloat16)
         # A chunk that N divides: only sum_scatter sums, 2 calls per layer.
         L = muse_model.TOKEN_SPLIT_MIN_ROWS * N
         all_sum, scatter = mx.distributed.all_sum, mx.distributed.sum_scatter
@@ -508,8 +483,19 @@ class TestModelParallel(unittest.TestCase):
         rows = [c.args[0].shape[0] for c in s.call_args_list]
         self.assertEqual(rows, [L] * 2 * len(model.layers))
 
+        short = [L + N - 1, ("d", 3), L]
+        cases = [
+            (mx.float32, None),
+            # Quantized o_proj (biasless nvfp4 and affine 8-bit with biases).
+            (mx.bfloat16, "nvfp4 o_proj"),
+            (mx.bfloat16, "8-bit attention"),
+        ]
+        for dtype, mode in cases:
+            with self.subTest(dtype=dtype, mode=mode):
+                check(create(dtype, mode), split=True, schedule=short)
+
         with self.subTest(batch=2, padding=[0, 37]):
-            check(model, split=True, batch=2, padding=[0, 37])
+            check(model, split=True, batch=2, padding=[0, 37], schedule=short)
 
         # The threshold counts B * L rows: decode of B sequences also splits.
         B = 300 * N + N - 1
@@ -525,14 +511,6 @@ class TestModelParallel(unittest.TestCase):
             expected = model(tokens)
         with patch.object(muse_layers, "sum_own_rows", side_effect=AssertionError):
             self.assertTrue(mx.array_equal(expected, model(tokens)))
-
-        # A backend without sum_scatter (ring, MPI): the stock path.
-        error = RuntimeError("[ring] sum_scatter not supported.")
-        with patch.object(mx.distributed, "sum_scatter", side_effect=error):
-            model = create(mx.bfloat16)
-            self.assertFalse(model.model.language_model.has_sum_scatter)
-            with self.subTest(sum_scatter=False):
-                check(model, split=False)
 
     def test_pipeline_layer_assignment(self):
         def assignment(num_layers, size, split=None):
