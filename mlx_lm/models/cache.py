@@ -1101,7 +1101,11 @@ class BatchKVCache(_BaseCache):
 class BatchRotatingKVCache(_BaseCache):
     step = 256
 
-    def __init__(self, max_size, left_padding: List[int]):
+    def __init__(self, max_size, left_padding: List[int], keep=0):
+        if not 0 <= keep < max_size:
+            raise ValueError("keep must be nonnegative and smaller than max_size")
+        self.keep = keep
+        self._aligned = not any(left_padding) if keep else False
         self.keys = None
         self.values = None
 
@@ -1119,18 +1123,47 @@ class BatchRotatingKVCache(_BaseCache):
 
     def _trim(self, trim_size, v, append=None):
         if trim_size > 0:
-            v = v[..., trim_size:, :]
+            if self.keep:
+                # Remove padding first, then evict just after the sink tokens.
+                start = mx.clip(self.left_padding, 0, trim_size)
+                indices = start[:, None, None, None] + mx.arange(self.keep)[:, None]
+                prefix = mx.take_along_axis(v, indices, axis=2)
+                v = mx.concatenate([prefix, v[..., trim_size + self.keep :, :]], axis=2)
+            else:
+                v = v[..., trim_size:, :]
         if append is not None:
             return mx.concatenate([v, append], axis=2)
         return v
+
+    def _order(self, cursor, padding):
+        # The first real token of a row never moves. Once padding is
+        # exhausted, only its trailing max_size - keep slots rotate.
+        start = cursor + padding[:, None]
+        pos = mx.arange(self.max_size)
+        tail = self.max_size - self.keep
+        slots = mx.where(
+            pos < self.keep,
+            pos,
+            self.keep + (pos - self.keep - padding[:, None]) % tail,
+        )
+        indices = mx.where(padding[:, None] > 0, cursor + pos, start + slots)
+        return indices % self.max_size
+
+    def _unroll(self, v, padding):
+        if not self.keep:
+            return mx.roll(v, -self._idx, axis=2)
+        indices = self._order(self._idx, padding)
+        return mx.take_along_axis(v, indices[:, None, :, None], axis=2)
 
     def _temporal_order(self):
         """
         Rearrange the cache into temporal order.
         """
         if self.rotated:
-            self.keys = mx.roll(self.keys, -self._idx, axis=2)
-            self.values = mx.roll(self.values, -self._idx, axis=2)
+            self.keys = self._unroll(self.keys, self.left_padding)
+            self.values = self._unroll(self.values, self.left_padding)
+            if self.keep:
+                self.left_padding = mx.maximum(0, self.left_padding)
             self._idx = self.keys.shape[2]
             self.rotated = False
 
@@ -1160,10 +1193,12 @@ class BatchRotatingKVCache(_BaseCache):
             # The largest size is self.max_size + S - 1 to ensure
             # every token gets at least self.max_size context
             trim_size = self._idx - self.max_size + 1
-            if trim_size > 0:
-                self.left_padding -= trim_size
             self.keys = self._trim(trim_size, self.keys, keys)
             self.values = self._trim(trim_size, self.values, values)
+            if trim_size > 0:
+                self.left_padding -= trim_size
+                if self.keep:
+                    self.left_padding = mx.maximum(0, self.left_padding)
         self.offset = self.offset + keys.shape[2]
         self._offset += keys.shape[2]
         self._idx = self.keys.shape[2]
@@ -1206,17 +1241,34 @@ class BatchRotatingKVCache(_BaseCache):
             self.values = self._trim(trim_size, self.values)
             self._idx = self.max_size
             self.left_padding -= trim_size
+            if self.keep:
+                self.left_padding = mx.maximum(0, self.left_padding)
 
-        # Rotate
-        if self._idx == self.max_size:
+        if self._idx == self.max_size and not (self.keep and self.rotated):
             self.rotated = True
             self._idx = 0
+
+        if self.keep and self.rotated and not self._aligned:
+            # Rows rotate at different times. Positive padding counts free
+            # slots; negative padding counts evictions from the unpinned tail.
+            tail = self.max_size - self.keep
+            start = self._idx + self.left_padding
+            slot = mx.where(
+                self.left_padding > 0,
+                self._idx,
+                start + self.keep + (-self.left_padding) % tail,
+            )
+            slot = (slot % self.max_size)[:, None, None, None]
+            self.keys = mx.put_along_axis(self.keys, slot, keys, axis=2)
+            self.values = mx.put_along_axis(self.values, slot, values, axis=2)
+        else:
+            slot = self._idx
+            if self.keep and self.rotated:
+                slot = self.keep + slot % (self.max_size - self.keep)
+            self.keys[..., slot : slot + S, :] = keys
+            self.values[..., slot : slot + S, :] = values
         if self.rotated:
             self.left_padding -= S
-
-        # Assign
-        self.keys[..., self._idx : self._idx + S, :] = keys
-        self.values[..., self._idx : self._idx + S, :] = values
         self._offset += S
         self.offset = self.offset + S
         self._idx += S
@@ -1246,11 +1298,13 @@ class BatchRotatingKVCache(_BaseCache):
                 raise ValueError(
                     "Left padding can only be added to an empty BatchRotatingKVCache"
                 )
+            self._aligned = False
             left_padding = mx.array(left_padding)
             self.left_padding += left_padding
             self.offset = self.offset - left_padding
 
         if right_padding is not None and max(right_padding) > 0:
+            self._aligned = False
             self._lengths = mx.array(lengths) + self.offset
 
     def finalize(self):
@@ -1273,6 +1327,7 @@ class BatchRotatingKVCache(_BaseCache):
             self._offset,
             self._idx,
             self.rotated,
+            self.keep,
         )
 
     @state.setter
@@ -1286,7 +1341,11 @@ class BatchRotatingKVCache(_BaseCache):
             self._offset,
             self._idx,
             self.rotated,
+            *keep,
         ) = v
+        self.keep = keep[0] if keep else 0
+        self._aligned = False
+        self._lengths = None
 
     def is_trimmable(self):
         return self._offset < self.max_size
@@ -1307,21 +1366,54 @@ class BatchRotatingKVCache(_BaseCache):
         left_padding = self.left_padding
         window_size = window_size or self.max_size
         offset = min(self.max_size - 1, self._offset)
+        if self.keep and N == 1 and window_size >= self.max_size:
+            if self._aligned:
+                return mx.ones((self.offset.shape[0], 1, 1, offset + 1), dtype=mx.bool_)
+            mask = mx.arange(offset + 1) >= (offset - self.offset)[:, None, None, None]
+            if self.rotated or self._idx >= self.max_size:
+                # A row with padding still advances as one ring.
+                cursor = self._idx if self.rotated else 0
+                mask = mx.roll(mask, shift=(cursor + 1) % self.max_size, axis=-1)
+            return mask
         rinds = mx.arange(offset + N)
         linds = mx.arange(offset, offset + N) if offset else rinds
         linds = linds[:, None]
         rinds = rinds[None]
         mask = linds >= rinds
+        rotated = N == 1 and (self.rotated or self._idx >= self.max_size)
+        if self.keep:
+            left_padding = mx.maximum(0, offset - self.offset)[:, None, None, None]
+            if window_size >= self.max_size:
+                mask = mask & (
+                    (rinds < left_padding + self.keep)
+                    | (linds < rinds + self.max_size - self.keep)
+                )
+            else:
+                # A narrower local window uses actual token distances.
+                query = self.offset[:, None, None, None] + mx.arange(N)[:, None]
+                mask = mask & mx.where(
+                    rinds < left_padding + self.keep,
+                    query < rinds - left_padding + window_size,
+                    linds < rinds + min(window_size, self.max_size - self.keep),
+                )
+            mask = mask & (rinds >= left_padding)
+            if rotated:
+                cursor = self._idx if self.rotated else 0
+                after = (
+                    self.left_padding - 1
+                    if self.rotated
+                    else mx.maximum(-1, offset - self.offset)
+                )
+                order = self._order(cursor + 1, after)
+                mask = mx.put_along_axis(mask, order[:, None, None, :], mask, axis=-1)
+            return mask
+
         mask &= linds < rinds + window_size
         if (trim_size := self._idx - self.max_size + int(N > 1)) > 0:
             left_padding = left_padding - trim_size
-
-        rotated = N == 1 and (self.rotated or self._idx >= self.max_size)
         if rotated:
             left_padding = left_padding - 1
-
         mask = mask & (rinds >= mx.expand_dims(left_padding, (1, 2, 3)))
-
         if rotated:
             idx = self._idx
             if idx >= self.max_size:
@@ -1344,6 +1436,14 @@ class BatchRotatingKVCache(_BaseCache):
         """
         In-place extend this cache with the other cache.
         """
+        if self.keep != other.keep or self.max_size != other.max_size:
+            raise ValueError("Rotating caches must have the same max_size and keep")
+        self._aligned = (
+            self._aligned
+            and other._aligned
+            and self._idx == other._idx
+            and self.rotated == other.rotated
+        )
         if self.keys is None and other.keys is None:
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
             self.offset = mx.concatenate([self.offset, other.offset])
@@ -1391,15 +1491,16 @@ class BatchRotatingKVCache(_BaseCache):
 
     def extract(self, idx):
         mx.eval(self.left_padding, self.offset)
-        cache = RotatingKVCache(self.max_size)
+        cache = RotatingKVCache(self.max_size, keep=self.keep)
         padding = max(0, self.left_padding.tolist()[idx])
         offset = self.offset.tolist()[idx]
         cache.keys = self.keys[idx : idx + 1]
         cache.values = self.values[idx : idx + 1]
         cache._idx = self._idx
         if self.rotated:
-            cache.keys = mx.roll(cache.keys, -self._idx, axis=2)
-            cache.values = mx.roll(cache.values, -self._idx, axis=2)
+            pad = self.left_padding[idx : idx + 1]
+            cache.keys = self._unroll(cache.keys, pad)
+            cache.values = self._unroll(cache.values, pad)
             cache._idx = self.max_size
         cache.keys = mx.contiguous(cache.keys[:, :, padding : cache._idx])
         cache.values = mx.contiguous(cache.values[:, :, padding : cache._idx])
@@ -1413,6 +1514,9 @@ class BatchRotatingKVCache(_BaseCache):
             raise ValueError(
                 "BatchRotatingKVCache can only merge caches with the same maximum size"
             )
+        keep = caches[0].keep
+        if not all(c.keep == keep for c in caches):
+            raise ValueError("Rotating caches must have the same keep")
 
         offsets = [c.offset for c in caches]
         lengths = [c.size() for c in caches]
@@ -1420,7 +1524,7 @@ class BatchRotatingKVCache(_BaseCache):
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return cls(caches[0].max_size, [0] * len(caches))
+            return cls(caches[0].max_size, [0] * len(caches), keep=keep)
 
         padding = [max_length - l for l in lengths]
         B = len(caches)
@@ -1432,12 +1536,15 @@ class BatchRotatingKVCache(_BaseCache):
         keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
         values = mx.zeros((B, H, max_length, Dv), dtype=dt)
         for i, (p, l, c) in enumerate(zip(padding, lengths, caches)):
-            if c.keys is None:
+            if not l:
                 continue
-            keys[i : i + 1, :, p : p + l] = c._temporal_order(c.keys)[..., -l:, :]
-            values[i : i + 1, :, p : p + l] = c._temporal_order(c.values)[..., -l:, :]
+            for dest, src in ((keys, c.keys), (values, c.values)):
+                ordered = c._temporal_order(src)
+                if ordered.shape[2] > l:
+                    ordered = c._trim(ordered.shape[2] - l, ordered)
+                dest[i : i + 1, :, p : p + l] = ordered
 
-        cache = cls(caches[0].max_size, padding)
+        cache = cls(caches[0].max_size, padding, keep=keep)
         cache.keys = keys
         cache.values = values
         cache.offset = mx.array(offsets)

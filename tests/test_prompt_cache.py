@@ -29,8 +29,44 @@ from mlx_lm.utils import load
 HF_MODEL_PATH = "mlx-community/Qwen1.5-0.5B-Chat-4bit"
 
 
-class TestPromptCache(unittest.TestCase):
+class TestBatchedSinks(unittest.TestCase):
+    def test_keep_across_batching(self):
+        def update(cache, rows):
+            keys = mx.array(rows)[:, None, :, None]
+            return cache.update_and_fetch(keys, keys + 100)
 
+        full, short = [RotatingKVCache(6, keep=2) for _ in range(2)]
+        update(full, [list(range(9))])
+        update(short, [[10]])
+        batch = BatchRotatingKVCache.merge([full, short])
+        for i in range(9):
+            update(batch, [[9 + i], [11 + i]])
+        batch.filter([1, 0])
+        for i, row in enumerate(([10, 11, 16, 17, 18, 19], [0, 1, 14, 15, 16, 17])):
+            cache = batch.extract(i)
+            self.assertEqual(cache.keep, 2)
+            self.assertEqual(cache.keys.flatten().tolist(), row)
+            self.assertEqual(cache.values.flatten().tolist(), [x + 100 for x in row])
+            update(cache, [[20]])
+            self.assertEqual(cache.keys.flatten().tolist()[:2], row[:2])
+
+    def test_keep_prefill_mask(self):
+        batch = BatchRotatingKVCache.merge([RotatingKVCache(5, keep=2)])
+        mask = batch.make_mask(7)
+        self.assertEqual(mask[0, 0, 0].tolist(), [True] + [False] * 6)
+        self.assertEqual(
+            mask[0, 0, 6].tolist(), [True, True, False, False, True, True, True]
+        )
+
+    def test_mixed_keep(self):
+        a, b = [RotatingKVCache(6, keep=k) for k in (0, 2)]
+        with self.assertRaisesRegex(ValueError, "keep"):
+            BatchRotatingKVCache.merge([a, b])
+        with self.assertRaisesRegex(ValueError, "keep"):
+            BatchRotatingKVCache.merge([a]).extend(BatchRotatingKVCache.merge([b]))
+
+
+class TestPromptCache(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.test_dir_fid = tempfile.TemporaryDirectory()
