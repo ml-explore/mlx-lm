@@ -24,4 +24,4 @@ class ModelArgs(BaseModelArgs):
     rope_theta: float = 10000
     rope_traditional: bool = False
     rope_scaling: Optional[Dict[str, Union[float, str]]] = None
-    max_position_embeddings: Optional[int] = None
+    max_position_embeddings: int = 8192

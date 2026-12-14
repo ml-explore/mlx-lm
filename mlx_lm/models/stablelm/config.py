@@ -25,5 +25,5 @@ class ModelArgs(BaseModelArgs):
     layer_norm_eps: float
     use_parallel_residual: bool = False
     qk_layernorm: bool = False
-    max_position_embeddings: Optional[int] = None
+    max_position_embeddings: int = 4096
     rope_scaling: Optional[Dict[str, Union[float, str]]] = None

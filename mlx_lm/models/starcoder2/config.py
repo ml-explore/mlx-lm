@@ -22,5 +22,5 @@ class ModelArgs(BaseModelArgs):
     vocab_size: int = 49152
     rope_theta: float = 100000
     rope_scaling: Optional[Dict[str, Union[float, str]]] = None
-    max_position_embeddings: Optional[int] = None
+    max_position_embeddings: int = 4096
     tie_word_embeddings: bool = True
