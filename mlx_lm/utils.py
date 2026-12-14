@@ -10,6 +10,7 @@ import os
 import re
 import resource
 import shutil
+import warnings
 from decimal import Decimal
 from pathlib import Path
 from textwrap import dedent
@@ -632,21 +633,42 @@ _EAGER_CLASSES = {}
 _EAGER_MODEL_CLASSES = {}
 
 
+# The model and its layers share this object.
+# It stores the step counter and warning flags.
+class _EagerState:
+    __slots__ = ("step", "check_done", "send_skipped", "layer_called")
+
+    def __init__(self):
+        self.step = 0
+        self.check_done = False
+        self.send_skipped = False
+        self.layer_called = False
+
+
+def _first_array(args, kwargs):
+    if args:
+        return args[0]
+    return next((v for v in kwargs.values() if isinstance(v, mx.array)), None)
+
+
+def _is_small(x, max_tokens: int) -> bool:
+    return (
+        isinstance(x, mx.array) and x.ndim > 1 and x.shape[0] * x.shape[1] <= max_tokens
+    )
+
+
 def _eager_class(cls: type, max_tokens: int) -> type:
     if (cls, max_tokens) not in _EAGER_CLASSES:
 
         def __call__(self, *args, **kwargs):
-            x = args[0] if args else None
             # Eager dispatch only for small steps: B x L of the input <= max_tokens.
-            small = (
-                isinstance(x, mx.array)
-                and x.ndim > 1
-                and x.shape[0] * x.shape[1] <= max_tokens
-            )
+            small = _is_small(_first_array(args, kwargs), max_tokens)
             # Each layer keeps its last output and the link to the layer it waits for
             # in its own __dict__: an array attribute would become a parameter.
-            clock = self.__dict__.get("_eager_clock")
-            step = None if clock is None else clock[0]
+            state = self.__dict__.get("_eager_state")
+            step = None if state is None else state.step
+            if state is not None:
+                state.layer_called = True
             prev = self.__dict__.pop("_eager_prev", None)
             made = self.__dict__.get("_eager_made")
             nxt = self.__dict__.get("_eager_next")
@@ -683,7 +705,8 @@ def _eager_class(cls: type, max_tokens: int) -> type:
                         self.__dict__["_eager_made"] = step
                 except ValueError:
                     # mx.compile, grad and vmap do not allow async_eval: skip the send.
-                    pass
+                    if state is not None:
+                        state.send_skipped = True
             return out
 
         _EAGER_CLASSES[cls, max_tokens] = type(
@@ -699,8 +722,20 @@ def _eager_model_class(cls: type, max_tokens: int) -> type:
     if (cls, max_tokens) not in _EAGER_MODEL_CLASSES:
 
         def __call__(self, *args, **kwargs):
-            self.__dict__["_eager_clock"][0] += 1
-            return cls.__call__(self, *args, **kwargs)
+            state = self.__dict__["_eager_state"]
+            state.step += 1
+            state.send_skipped = state.layer_called = False
+            out = cls.__call__(self, *args, **kwargs)
+            small = _is_small(_first_array(args, kwargs), max_tokens)
+            if not state.check_done and not state.send_skipped and small:
+                state.check_done = True
+                if not state.layer_called:
+                    warnings.warn(
+                        f"Eager dispatch is on, but {cls.__name__} does not call "
+                        "its layers, so it runs without eager dispatch.",
+                        stacklevel=2,
+                    )
+            return out
 
         __call__.__wrapped__ = cls.__call__
 
@@ -732,21 +767,21 @@ def set_eager_dispatch(
         return
     base = getattr(type(model), "_eager_base", type(model))
     model.__class__ = _eager_model_class(base, max_tokens) if enabled else base
-    clock = [0]
-    model.__dict__["_eager_clock"] = clock
+    state = _EagerState()
+    model.__dict__["_eager_state"] = state
     last = len(layers) - 1
     for i, layer in enumerate(layers):
         base = getattr(type(layer), "_eager_base", type(layer))
         layer.__class__ = _eager_class(base, max_tokens) if enabled else base
         # Saved outputs and links of an earlier setting are not used again.
-        for key in ("_eager_prev", "_eager_made", "_eager_next", "_eager_clock"):
+        for key in ("_eager_prev", "_eager_made", "_eager_next", "_eager_state"):
             layer.__dict__.pop(key, None)
         if enabled:
-            layer.__dict__["_eager_clock"] = clock
+            layer.__dict__["_eager_state"] = state
             if i < last:
                 layer.__dict__["_eager_next"] = layers[min(i + 2, last)]
     if not enabled:
-        model.__dict__.pop("_eager_clock", None)
+        model.__dict__.pop("_eager_state", None)
 
 
 def get_eager_dispatch(model: nn.Module) -> bool:
