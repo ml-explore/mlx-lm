@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 from mlx_lm.models.base import BaseModelArgs
 
@@ -22,3 +23,5 @@ class ModelArgs(BaseModelArgs):
     num_key_value_heads: int
     rope_theta: float = 10000
     rope_traditional: bool = False
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
+    max_position_embeddings: Optional[int] = None

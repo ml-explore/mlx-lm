@@ -1293,6 +1293,70 @@ class TestModels(unittest.TestCase):
         with self.assertRaises(ValueError):
             qwen3.ModelArgs.from_dict(config)
 
+    def test_rope_scaling_reaches_rope_layer(self):
+        # Regression test: these model types built nn.RoPE directly, so
+        # rope_scaling in the config had no effect.
+        llama3 = {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 16,
+        }
+        linear = {"rope_type": "linear", "factor": 4.0}
+        common = {
+            "vocab_size": 100,
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+        }
+        # model_type -> (extra config, rotary dims, traditional)
+        cases = {
+            "stablelm": (
+                {
+                    "rope_theta": 10000,
+                    "use_qkv_bias": False,
+                    "partial_rotary_factor": 0.25,
+                    "layer_norm_eps": 1e-5,
+                },
+                4,
+                False,
+            ),
+            "phi": ({"partial_rotary_factor": 0.5}, 8, False),
+            "mixtral": ({"num_local_experts": 4, "num_experts_per_tok": 2}, 16, False),
+            "starcoder2": ({}, 16, False),
+            "gemma": ({"head_dim": 16, "rms_norm_eps": 1e-5}, 16, False),
+            "cohere": ({}, 16, True),
+        }
+
+        def rope_of(module, config):
+            args = module.ModelArgs.from_dict(config)
+            return module.Model(args).layers[0].self_attn.rope
+
+        for model_type, (extra, dims, traditional) in cases.items():
+            with self.subTest(model_type=model_type):
+                module = importlib.import_module(f"mlx_lm.models.{model_type}")
+                config = {"model_type": model_type, **common, **extra}
+
+                rope = rope_of(module, {**config, "rope_scaling": llama3})
+                self.assertIsInstance(rope, rope_layers.Llama3RoPE)
+                self.assertEqual(rope.dims, dims)
+                self.assertEqual(rope.traditional, traditional)
+
+                rope = rope_of(module, {**config, "rope_scaling": linear})
+                self.assertIsInstance(rope, nn.RoPE)
+                self.assertEqual(rope.scale, 0.25)
+                self.assertEqual(rope.dims, dims)
+
+                # Without rope_scaling the rotary is unchanged.
+                rope = rope_of(module, config)
+                self.assertIsInstance(rope, nn.RoPE)
+                self.assertEqual(rope.scale, 1.0)
+                self.assertEqual(rope.dims, dims)
+                self.assertEqual(rope.traditional, traditional)
+
     def test_qwen3_5_family_sanitize(self):
         text_config = {
             "hidden_size": 8,

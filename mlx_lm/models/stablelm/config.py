@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 from mlx_lm.models.base import BaseModelArgs
 
@@ -24,3 +25,5 @@ class ModelArgs(BaseModelArgs):
     layer_norm_eps: float
     use_parallel_residual: bool = False
     qk_layernorm: bool = False
+    max_position_embeddings: Optional[int] = None
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
