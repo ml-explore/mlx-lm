@@ -397,6 +397,17 @@ class TestToolParsing(unittest.TestCase):
         self.assertEqual(tool_call["arguments"]["action"], "create")
         self.assertIn("{", tool_call["arguments"]["content"])
 
+        # Whitespace around bare keys
+        test_case = (
+            "call:configure{ a:1, b :2,\n  settings:{ enabled:true,\n"
+            '    name:<|"|>x, y:z<|"|> } }'
+        )
+        tool_call = gemma4.parse_tool_call(test_case, None)
+        self.assertEqual(
+            tool_call["arguments"],
+            {"a": 1, "b": 2, "settings": {"enabled": True, "name": "x, y:z"}},
+        )
+
     def test_mistral(self):
         # Single call with trailing natural-language text.
         test_case = 'get_weather[ARGS]{"city": "Paris"}\n\nLet me check that.'
