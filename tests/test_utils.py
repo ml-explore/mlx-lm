@@ -168,6 +168,40 @@ class TestUtils(unittest.TestCase):
         finally:
             TransformerBlock.__call__ = original
 
+        # 10. Verifying the model still accepts input_embeddings with eager dispatch on.
+        utils.set_eager_dispatch(model, True)
+        self.assertTrue(utils.does_model_support_input_embeddings(model))
+        utils.set_eager_dispatch(model, False)
+
+        # 11. Counting the waits on a small looped model.
+        #     A layer in a loop after the first should not wait
+        #     for an output of an earlier loop in the same step.
+        #     We count the #waits.
+        class Looped(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            @property
+            def layers(self):
+                return self.inner.layers
+
+            def __call__(self, x):
+                h = self.inner.model.embed_tokens(x)
+                for _ in range(2):
+                    for layer in self.layers:
+                        h = layer(h, mask=None, cache=None)
+                return h
+
+        looped = Looped(model)
+        utils.set_eager_dispatch(looped, True)
+        with unittest.mock.patch("mlx.core.eval") as wait:
+            looped(x[:, :1])
+            looped(x[:, :1])
+            self.assertEqual(wait.call_count, len(model.layers))
+        utils.set_eager_dispatch(looped, False)
+        self.assertIs(type(looped), Looped)
+
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid
         # JSON for every parser; the tag has to be undone on the way back in.

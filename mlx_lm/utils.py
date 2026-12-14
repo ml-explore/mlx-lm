@@ -629,6 +629,7 @@ EAGER_DISPATCH_HELP = (
     f"Default: {'on' if EAGER_DISPATCH_ON_START else 'off'}."
 )
 _EAGER_CLASSES = {}
+_EAGER_MODEL_CLASSES = {}
 
 
 def _eager_class(cls: type, max_tokens: int) -> type:
@@ -644,13 +645,17 @@ def _eager_class(cls: type, max_tokens: int) -> type:
             )
             # Each layer keeps its last output and the link to the layer it waits for
             # in its own __dict__: an array attribute would become a parameter.
+            clock = self.__dict__.get("_eager_clock")
+            step = None if clock is None else clock[0]
             prev = self.__dict__.pop("_eager_prev", None)
+            made = self.__dict__.get("_eager_made")
             nxt = self.__dict__.get("_eager_next")
             if nxt is not None:
                 prev = nxt.__dict__.get("_eager_prev")
+                made = nxt.__dict__.get("_eager_made")
 
             # We check if we wait.
-            if small and prev is not None:
+            if small and prev is not None and (step is None or made != step):
                 try:
                     # Wait for layer i+2 of the step before, so the update of
                     # this layer's KV cache writes in place instead of copying.
@@ -675,6 +680,7 @@ def _eager_class(cls: type, max_tokens: int) -> type:
                         )
                     if hidden is not None:
                         self.__dict__["_eager_prev"] = hidden
+                        self.__dict__["_eager_made"] = step
                 except ValueError:
                     # mx.compile, grad and vmap do not allow async_eval: skip the send.
                     pass
@@ -684,6 +690,24 @@ def _eager_class(cls: type, max_tokens: int) -> type:
             cls.__name__, (cls,), {"__call__": __call__, "_eager_base": cls}
         )
     return _EAGER_CLASSES[cls, max_tokens]
+
+
+# This class counts the steps. It adds 1 for each model call.
+# In case of looped models, we can tell the output of this step
+# from the output of the step before.
+def _eager_model_class(cls: type, max_tokens: int) -> type:
+    if (cls, max_tokens) not in _EAGER_MODEL_CLASSES:
+
+        def __call__(self, *args, **kwargs):
+            self.__dict__["_eager_clock"][0] += 1
+            return cls.__call__(self, *args, **kwargs)
+
+        __call__.__wrapped__ = cls.__call__
+
+        _EAGER_MODEL_CLASSES[cls, max_tokens] = type(
+            cls.__name__, (cls,), {"__call__": __call__, "_eager_base": cls}
+        )
+    return _EAGER_MODEL_CLASSES[cls, max_tokens]
 
 
 def set_eager_dispatch(
@@ -696,20 +720,33 @@ def set_eager_dispatch(
     verify steps and small batches; prefill runs as before. Before a layer
     sends again, it waits for the output of the layer two places after it in
     the step before (the last layer, for the last two layers), so the update
-    of its KV cache writes in place. Off: the layers get their original classes
-    back. Calling it again with the same value changes nothing.
+    of its KV cache writes in place. Off: the model and its layers get their
+    original classes back. Calling it again with the same value changes nothing.
+
+    The steps are counted in ``model.__call__``: call the model itself, not an
+    inner module such as ``model.model``, or the layers do not wait.
     """
     # Models without a list of layers run as stock.
     layers = getattr(model, "layers", None) or []
+    if not layers:
+        return
+    base = getattr(type(model), "_eager_base", type(model))
+    model.__class__ = _eager_model_class(base, max_tokens) if enabled else base
+    clock = [0]
+    model.__dict__["_eager_clock"] = clock
     last = len(layers) - 1
     for i, layer in enumerate(layers):
         base = getattr(type(layer), "_eager_base", type(layer))
         layer.__class__ = _eager_class(base, max_tokens) if enabled else base
         # Saved outputs and links of an earlier setting are not used again.
-        layer.__dict__.pop("_eager_prev", None)
-        layer.__dict__.pop("_eager_next", None)
-        if enabled and i < last:
-            layer.__dict__["_eager_next"] = layers[min(i + 2, last)]
+        for key in ("_eager_prev", "_eager_made", "_eager_next", "_eager_clock"):
+            layer.__dict__.pop(key, None)
+        if enabled:
+            layer.__dict__["_eager_clock"] = clock
+            if i < last:
+                layer.__dict__["_eager_next"] = layers[min(i + 2, last)]
+    if not enabled:
+        model.__dict__.pop("_eager_clock", None)
 
 
 def get_eager_dispatch(model: nn.Module) -> bool:
