@@ -350,6 +350,47 @@ class TestServer(unittest.TestCase):
         cls.server_thread.join()
         cls.response_generator.stop_and_join()
 
+    def test_stream_options_include_usage(self):
+        url = f"http://localhost:{self.port}/v1/completions"
+        body = {"prompt": "Hi", "max_tokens": 1, "stream": True}
+        for options, expect_usage in (
+            ({}, False),
+            ({"include_obfuscation": False}, False),
+            ({"include_usage": False}, False),
+            ({"include_usage": True}, True),
+        ):
+            with self.subTest(options=options):
+                ctx = GenerationContext(
+                    has_tool_calling=False,
+                    has_thinking=False,
+                    tool_parser=None,
+                    text_sm=TextStateMachine({}),
+                    initial_state="normal",
+                    prompt=[1],
+                )
+                result = (ctx, iter([Response("A", 65, None, "length", ())]))
+                with mock.patch.object(
+                    self.response_generator, "generate", return_value=result
+                ):
+                    response = requests.post(
+                        url, json={**body, "stream_options": options}, timeout=30
+                    )
+                self.assertEqual(response.status_code, 200)
+                events = [
+                    line[6:]
+                    for line in response.iter_lines()
+                    if line.startswith(b"data: ")
+                ]
+                self.assertTrue(events)
+                self.assertEqual(events[-1], b"[DONE]")
+                chunks = [json.loads(event) for event in events[:-1]]
+                if expect_usage:
+                    usage = chunks.pop()
+                    self.assertEqual(usage["choices"], [])
+                    self.assertEqual(usage["usage"]["completion_tokens"], 1)
+                self.assertIsNotNone(chunks[-1]["choices"][0]["finish_reason"])
+                self.assertTrue(all(chunk.get("usage") is None for chunk in chunks))
+
     def test_max_tokens_zero_is_rejected(self):
         url = f"http://localhost:{self.port}/v1/completions"
         response = requests.post(url, json={"prompt": "hi", "max_tokens": 0})
