@@ -28,7 +28,10 @@ def grad_checkpoint(layer):
     """
     Update all instances of type(layer) to use gradient checkpointing.
     """
-    fn = type(layer).__call__
+    # grad_checkpoint reads _eager_base to find the real class
+    # and writes __call__ on that real class.
+    cls = getattr(type(layer), "_eager_base", type(layer))
+    fn = cls.__call__
 
     def checkpointed_fn(model, *args, **kwargs):
         def inner_fn(params, *args, **kwargs):
@@ -37,7 +40,7 @@ def grad_checkpoint(layer):
 
         return mx.checkpoint(inner_fn)(model.trainable_parameters(), *args, **kwargs)
 
-    type(layer).__call__ = checkpointed_fn
+    cls.__call__ = checkpointed_fn
 
 
 @dataclass

@@ -49,6 +49,8 @@ class TestUtils(unittest.TestCase):
 
         from mlx_lm.models import qwen2
         from mlx_lm.models.cache import make_prompt_cache
+        from mlx_lm.models.qwen2.layers import TransformerBlock
+        from mlx_lm.tuner.trainer import grad_checkpoint
 
         args = qwen2.ModelArgs(
             model_type="qwen2",
@@ -151,6 +153,20 @@ class TestUtils(unittest.TestCase):
             tuple_layer(h)
             self.assertEqual(wait.call_count, 1)
             self.assertIs(wait.call_args.args[0], first[0])
+
+        # 9. When eager dispatch is on the grad_checkpoint modifies the
+        #    layer's own class, so the checkpoint stays when eager
+        #    dispatch is toggled off.
+        original = TransformerBlock.__call__
+        try:
+            # Eager dispatch is on (starting from check 1).
+            grad_checkpoint(model.layers[0])
+            self.assertIsNot(TransformerBlock.__call__, original)
+            # Eager dispatch is off.
+            utils.set_eager_dispatch(model, False)
+            self.assertIsNot(type(model.layers[0]).__call__, original)
+        finally:
+            TransformerBlock.__call__ = original
 
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid
