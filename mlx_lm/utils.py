@@ -634,12 +634,13 @@ _EAGER_MODEL_CLASSES = {}
 
 
 # The model and its layers share this object.
-# It stores the step counter and warning flags.
+# It stores the step counter, step size (small) and warning flags.
 class _EagerState:
-    __slots__ = ("step", "check_done", "send_skipped", "layer_called")
+    __slots__ = ("step", "small", "check_done", "send_skipped", "layer_called")
 
     def __init__(self):
         self.step = 0
+        self.small = False
         self.check_done = False
         self.send_skipped = False
         self.layer_called = False
@@ -649,6 +650,14 @@ def _first_array(args, kwargs):
     if args:
         return args[0]
     return next((v for v in kwargs.values() if isinstance(v, mx.array)), None)
+
+
+# The input of the model: input_embedding if given, otherwise the first array.
+def _model_input(args, kwargs):
+    embeddings = kwargs.get("input_embeddings")
+    if isinstance(embeddings, mx.array):
+        return embeddings
+    return _first_array(args, kwargs)
 
 
 def _is_small(x, max_tokens: int) -> bool:
@@ -661,11 +670,14 @@ def _eager_class(cls: type, max_tokens: int) -> type:
     if (cls, max_tokens) not in _EAGER_CLASSES:
 
         def __call__(self, *args, **kwargs):
+            state = self.__dict__.get("_eager_state")
             # Eager dispatch only for small steps: B x L of the input <= max_tokens.
-            small = _is_small(_first_array(args, kwargs), max_tokens)
+            if state is not None:
+                small = state.small
+            else:
+                small = _is_small(_first_array(args, kwargs), max_tokens)
             # Each layer keeps its last output and the link to the layer it waits for
             # in its own __dict__: an array attribute would become a parameter.
-            state = self.__dict__.get("_eager_state")
             step = None if state is None else state.step
             if state is not None:
                 state.layer_called = True
@@ -725,9 +737,9 @@ def _eager_model_class(cls: type, max_tokens: int) -> type:
             state = self.__dict__["_eager_state"]
             state.step += 1
             state.send_skipped = state.layer_called = False
+            state.small = _is_small(_model_input(args, kwargs), max_tokens)
             out = cls.__call__(self, *args, **kwargs)
-            small = _is_small(_first_array(args, kwargs), max_tokens)
-            if not state.check_done and not state.send_skipped and small:
+            if not state.check_done and not state.send_skipped and state.small:
                 state.check_done = True
                 if not state.layer_called:
                     warnings.warn(
@@ -758,8 +770,9 @@ def set_eager_dispatch(
     of its KV cache writes in place. Off: the model and its layers get their
     original classes back. Calling it again with the same value changes nothing.
 
-    The steps are counted in ``model.__call__``: call the model itself, not an
-    inner module such as ``model.model``, or the layers do not wait.
+    The steps are counted in ``model.__call__``, and the size of a step (B x L) is
+    taken from the model's input there: call the model itself, not an inner module
+    such as ``model.model``, or the layers do not wait.
     """
     # Models without a list of layers run as stock.
     layers = getattr(model, "layers", None) or []

@@ -202,6 +202,31 @@ class TestUtils(unittest.TestCase):
         utils.set_eager_dispatch(looped, False)
         self.assertIs(type(looped), Looped)
 
+        # 12. Step size comes from the model's input, not from a layer's input:
+        #     For example, gemma3n gives its layers (4, B, L, D)
+        #     hidden states (4 AltUp streams).
+        class AltUpLayer(nn.Module):
+            def __call__(self, h, mask=None, cache=None):
+                return h * 2
+
+        class AltUpModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = [AltUpLayer() for _ in range(4)]
+
+            def __call__(self, inputs):
+                h = mx.ones((4, *inputs.shape, 8))
+                for layer in self.layers:
+                    h = layer(h)
+                return h
+
+        altup = AltUpModel()
+        utils.set_eager_dispatch(altup, True)
+        for shape, sends in (((1, 64), 0), ((1, 1), 4), ((9, 1), 4)):
+            with unittest.mock.patch("mlx.core.async_eval") as send:
+                altup(mx.zeros(shape, dtype=mx.int32))
+                self.assertEqual(send.call_count, sends)
+
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid
         # JSON for every parser; the tag has to be undone on the way back in.
