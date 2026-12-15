@@ -7,7 +7,7 @@ import mlx.core as mx
 
 from mlx_lm import batch_generate, load, stream_generate
 from mlx_lm.generate import DEFAULT_MODEL
-from mlx_lm.utils import EAGER_DISPATCH_HELP, sharded_load
+from mlx_lm.utils import add_eager_dispatch_argument, sharded_load
 
 
 def setup_arg_parser():
@@ -78,12 +78,7 @@ def setup_arg_parser():
         action="store_true",
         help="Enable trusting remote code for tokenizer/model loading.",
     )
-    parser.add_argument(
-        "--eager-dispatch",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=EAGER_DISPATCH_HELP,
-    )
+    add_eager_dispatch_argument(parser)
     return parser
 
 

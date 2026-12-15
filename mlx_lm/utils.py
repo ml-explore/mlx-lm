@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import argparse
 import copy
 import glob
 import importlib
@@ -629,6 +630,17 @@ EAGER_DISPATCH_HELP = (
     "waits for the output of the layer two places after it in the step before. "
     f"Default: {'on' if EAGER_DISPATCH_ON_START else 'off'}."
 )
+
+
+def add_eager_dispatch_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--eager-dispatch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=EAGER_DISPATCH_HELP,
+    )
+
+
 _EAGER_CLASSES = {}
 _EAGER_MODEL_CLASSES = {}
 

@@ -112,12 +112,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Comma-separated origins for CORS (default: none)",
     )
 
-    parser.add_argument(
-        "--eager-dispatch",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=utils.EAGER_DISPATCH_HELP,
-    )
+    utils.add_eager_dispatch_argument(parser)
     parser.add_argument(
         "--trust-remote-code",
         action="store_true",

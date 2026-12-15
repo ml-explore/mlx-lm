@@ -41,7 +41,7 @@ from .processors import load_processor
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
-    EAGER_DISPATCH_HELP,
+    add_eager_dispatch_argument,
     does_model_support_input_embeddings,
     load,
     maybe_set_recommended_wired_limit,
@@ -202,12 +202,7 @@ def setup_arg_parser():
         default=None,
         help="A file containing saved KV caches to avoid recomputing them",
     )
-    parser.add_argument(
-        "--eager-dispatch",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=EAGER_DISPATCH_HELP,
-    )
+    add_eager_dispatch_argument(parser)
     parser.add_argument(
         "--quantize-activations",
         "-qa",

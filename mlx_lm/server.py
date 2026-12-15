@@ -49,8 +49,8 @@ from .models.cache import LRUPromptCache, make_prompt_cache
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
-    EAGER_DISPATCH_HELP,
     _parse_size,
+    add_eager_dispatch_argument,
     load,
     maybe_set_recommended_wired_limit,
     sharded_load,
@@ -1971,12 +1971,7 @@ def main():
         help="Number of tokens to draft when using speculative decoding.",
         default=3,
     )
-    parser.add_argument(
-        "--eager-dispatch",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=EAGER_DISPATCH_HELP,
-    )
+    add_eager_dispatch_argument(parser)
     parser.add_argument(
         "--trust-remote-code",
         action="store_true",
