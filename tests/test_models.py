@@ -4292,6 +4292,8 @@ class TestModels(unittest.TestCase):
     def test_apertus1p5(self):
         from mlx_lm.models import apertus, apertus1p5
 
+        self.assertEqual(model_package({"model_type": "apertus1p5_text"}), "apertus")
+
         rope_parameters = {
             "rope_type": "llama3",
             "rope_theta": 4000000,
@@ -4305,24 +4307,29 @@ class TestModels(unittest.TestCase):
             "hidden_size": 128,
             "num_hidden_layers": 4,
             "intermediate_size": 256,
-            "mlp_bias": False,
             "num_attention_heads": 8,
-            "attention_bias": False,
             "rms_norm_eps": 1e-5,
             "vocab_size": 1000,
             "output_vocab_size": 600,
             "num_key_value_heads": 4,
             "max_position_embeddings": 2048,
             "rope_parameters": rope_parameters,
-            "post_norm": False,
-            "qk_norm": True,
-            "tie_word_embeddings": False,
         }
+        args = apertus1p5.ModelArgs.from_dict(
+            {
+                "model_type": "apertus1p5",
+                "text_config": text_config,
+                "tie_word_embeddings": True,
+            }
+        )
+        self.assertTrue(args.text.tie_word_embeddings)
+
         args = apertus1p5.ModelArgs.from_dict(
             {"model_type": "apertus1p5", "text_config": text_config}
         )
         self.assertEqual(args.text.rope_theta, 4000000)
         self.assertEqual(args.text.rope_scaling, rope_parameters)
+        self.assertFalse(args.text.tie_word_embeddings)
 
         model = apertus1p5.Model(args)
         # Image and audio codes can be read but only text tokens are generated.

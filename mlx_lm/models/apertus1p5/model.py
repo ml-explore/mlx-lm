@@ -24,11 +24,7 @@ class Apertus1p5Model(nn.Module):
 
 
 class Model(nn.Module):
-    """The text part of Apertus 1.5: text in, text out.
-
-    The input embedding covers the whole vocabulary, image and audio codes
-    included, but the output layer covers only the text tokens.
-    """
+    model_args = ModelArgs
 
     def __init__(self, args: ModelArgs):
         super().__init__()

@@ -14,8 +14,14 @@ __all__ = [
 class ModelArgs(BaseModelArgs):
     model_type: str
     text_config: dict
+    tie_word_embeddings: bool = False
 
     def __post_init__(self):
+        # HF checkpoints can keep tie_word_embeddings at the top level
         self.text = TextModelArgs.from_dict(
-            {"model_type": self.model_type, **self.text_config}
+            {
+                "model_type": self.model_type,
+                "tie_word_embeddings": self.tie_word_embeddings,
+                **self.text_config,
+            }
         )
