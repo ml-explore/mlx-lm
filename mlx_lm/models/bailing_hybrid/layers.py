@@ -436,7 +436,7 @@ class Gate(nn.Module):
         inds = mx.argpartition(-scores, kth=self.top_k - 1, axis=-1)[..., : self.top_k]
         inds = mx.stop_gradient(inds)
         scores = mx.take_along_axis(orig_scores, inds, axis=-1)
-        if self.top_k > 1 and self.norm_topk_prob:
+        if self.norm_topk_prob:
             scores = scores / (scores.sum(axis=-1, keepdims=True) + 1e-20)
         scores = scores * self.routed_scaling_factor
         return inds, scores.astype(in_type)

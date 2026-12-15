@@ -136,7 +136,7 @@ def group_expert_select(
     inds = mx.argpartition(-scores, kth=k - 1, axis=-1)[..., :k]
     inds = mx.stop_gradient(inds)
     scores = mx.take_along_axis(orig_scores, inds, axis=-1)
-    if top_k > 1 and norm_topk_prob:
+    if norm_topk_prob:
         denominator = scores.sum(axis=-1, keepdims=True)
         scores = scores / denominator
     scores = scores * routed_scaling_factor

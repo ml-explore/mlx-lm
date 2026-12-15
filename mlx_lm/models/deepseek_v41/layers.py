@@ -500,7 +500,7 @@ class Router(nn.Module):
         biased = scores + self.e_score_correction_bias
         chosen = mx.argpartition(-biased, self.top_k - 1, axis=-1)[..., : self.top_k]
         weights = mx.take_along_axis(scores, chosen, axis=-1)
-        if self.norm_topk_prob and self.top_k > 1:
+        if self.norm_topk_prob:
             weights = weights / (mx.sum(weights, axis=-1, keepdims=True) + 1e-20)
         return chosen, weights * self.route_scale
 

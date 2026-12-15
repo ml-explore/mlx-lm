@@ -6384,5 +6384,30 @@ class TestVLSanitize(unittest.TestCase):
         self.assertEqual(args.text.num_key_value_heads, 8)
 
 
+class TestMoENormTopkProbTop1(unittest.TestCase):
+    def test_top1_normalizes_when_norm_topk_prob_enabled(self):
+        from mlx_lm.models.deepseek_v3.layers import (
+            group_expert_select as dsv3_select,
+        )
+        from mlx_lm.models.dots1.layers import group_expert_select as dots1_select
+        from mlx_lm.models.glm4_moe.layers import (
+            group_expert_select as glm4_select,
+        )
+
+        gates = mx.array([[0.1, 0.4, 0.2, 0.3]])
+        bias = mx.zeros((4,))
+        for fn in (dsv3_select, dots1_select, glm4_select):
+            _, scores = fn(
+                gates=gates,
+                e_score_correction_bias=bias,
+                top_k=1,
+                n_group=1,
+                topk_group=1,
+                routed_scaling_factor=1.0,
+                norm_topk_prob=True,
+            )
+            self.assertTrue(mx.allclose(scores, mx.array([[1.0]]), atol=1e-6))
+
+
 if __name__ == "__main__":
     unittest.main()
