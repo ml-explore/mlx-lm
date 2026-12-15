@@ -45,7 +45,12 @@ from .generate import (
     TextStateMachine,
     stream_generate,
 )
-from .models.cache import LRUPromptCache, make_prompt_cache
+from .models.cache import (
+    LRUPromptCache,
+    can_trim_prompt_cache,
+    make_prompt_cache,
+    trim_prompt_cache,
+)
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
@@ -72,6 +77,20 @@ def _apply_stop_words(
     if reader.stopped:
         finish_reason = "stop"
     return delta.content, finish_reason
+
+
+def _fetch_nearest_cache(prompt_cache, model_key, tokens):
+    """Return the nearest cache, and keep at least one token to process."""
+    cache, rest = prompt_cache.fetch_nearest_cache(model_key, tokens)
+    if cache is None or len(rest) > 0 or len(tokens) == 0:
+        return cache, rest
+
+    # An exact hit leaves no token to compute the first logits from.
+    if can_trim_prompt_cache(cache):
+        trim_prompt_cache(cache, 1)
+        return cache, list(tokens[-1:])
+    cache, rest = prompt_cache.fetch_nearest_cache(model_key, tokens[:-1])
+    return cache, list(rest) + list(tokens[-1:])
 
 
 class ToolCallFormatter:
@@ -837,8 +856,8 @@ class ResponseGenerator:
                     text_sm = TextStateMachine.from_tokenizer(current_tokenizer)
 
                     self._log_cache_stats()
-                    cache, rest = self.prompt_cache.fetch_nearest_cache(
-                        current_model_key, prompt
+                    cache, rest = _fetch_nearest_cache(
+                        self.prompt_cache, current_model_key, prompt
                     )
                     prompt_cache_count = len(prompt) - len(rest)
                     N = prompt_cache_count
@@ -1091,8 +1110,8 @@ class ResponseGenerator:
             # Load the KV cache
             self._log_cache_stats()
             cache_key = vision.cache_key if vision is not None else prompt[:]
-            cache, rest = self.prompt_cache.fetch_nearest_cache(
-                self.model_provider.model_key, cache_key
+            cache, rest = _fetch_nearest_cache(
+                self.prompt_cache, self.model_provider.model_key, cache_key
             )
             ctx.prompt_cache_count = len(prompt) - len(rest)
             rest = prompt[ctx.prompt_cache_count :]

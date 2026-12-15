@@ -27,6 +27,7 @@ from mlx_lm.server import (
     SamplingArguments,
     ToolCallFormatter,
     _apply_stop_words,
+    _fetch_nearest_cache,
     _make_sampler,
 )
 from mlx_lm.tool_parsers import json_tools, pythonic
@@ -578,6 +579,74 @@ class TestServer(unittest.TestCase):
         response = requests.get(url)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"status": "unavailable"})
+
+
+class TestServerExactCacheHit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.response_generator = ResponseGenerator(
+            DummyModelProvider(), LRUPromptCache()
+        )
+        cls.httpd = http.server.HTTPServer(
+            ("localhost", 0),
+            lambda *args, **kwargs: APIHandler(cls.response_generator, *args, **kwargs),
+        )
+        cls.port = cls.httpd.server_port
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join()
+        cls.response_generator.stop_and_join()
+
+    def _continue_cut_off_reply(self, prompt, extra):
+        # The second prompt is the cached prompt and reply: an exact cache hit.
+        url = f"http://localhost:{self.port}/v1/completions"
+        post_data = {"prompt": prompt, "max_tokens": 8, "temperature": 0.0, **extra}
+        first = requests.post(url, json=post_data)
+        self.assertEqual(first.status_code, 200)
+        text = first.json()["choices"][0]["text"]
+
+        second = requests.post(url, json={**post_data, "prompt": prompt + text})
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(second.json()["choices"][0]["text"])
+
+        # The server still answers after the exact hit.
+        third = requests.post(url, json={**post_data, "prompt": "Hello"})
+        self.assertEqual(third.status_code, 200)
+
+    def test_exact_cache_hit_batched(self):
+        self._continue_cut_off_reply("Once upon a time", {})
+
+    def test_exact_cache_hit_not_batched(self):
+        self._continue_cut_off_reply("In a small village", {"seed": 0})
+
+    def test_exact_cache_hit_keeps_last_token(self):
+        model = ("test", None, None)
+        cache = LRUPromptCache(max_size=10)
+        cache.insert_cache(model, [1, 2, 3], [MockCache("abc")])
+        c, rest = _fetch_nearest_cache(cache, model, [1, 2, 3])
+        self.assertEqual(c, [MockCache("abc")])
+        self.assertEqual(rest, [3])
+
+        # A cache that cannot be trimmed falls back to the shorter prompt.
+        cache = LRUPromptCache(max_size=10)
+        cache.insert_cache(model, [1, 2], [MockCache("ab", False)])
+        cache.insert_cache(model, [1, 2, 3], [MockCache("abc", False)])
+        c, rest = _fetch_nearest_cache(cache, model, [1, 2, 3])
+        self.assertEqual(c, [MockCache("ab", False)])
+        self.assertEqual(rest, [3])
+
+        # With no shorter cache the whole prompt is processed.
+        cache = LRUPromptCache(max_size=10)
+        cache.insert_cache(model, [1, 2, 3], [MockCache("abc", False)])
+        c, rest = _fetch_nearest_cache(cache, model, [1, 2, 3])
+        self.assertIsNone(c)
+        self.assertEqual(rest, [1, 2, 3])
 
 
 class TestServerWithDraftModel(unittest.TestCase):
