@@ -3925,6 +3925,34 @@ class TestModels(unittest.TestCase):
             model, "smollm3", args.vocab_size, args.num_hidden_layers
         )
 
+    def test_domynedge(self):
+        from mlx_lm.models import domynedge
+
+        args = domynedge.ModelArgs(
+            model_type="domynedge",
+            hidden_size=128,
+            num_hidden_layers=4,
+            intermediate_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=1000,
+            head_sizes=[64, 16, 16, 64],
+            layer_types=[
+                "full_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            position_layers=["nope", "rope", "rope", "nope"],
+            sliding_window=8,
+            rope_parameters={"rope_theta": 10000.0},
+        )
+        model = domynedge.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
     def test_gpt_oss(self):
         from mlx_lm.models import gpt_oss
 
