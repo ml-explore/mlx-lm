@@ -448,7 +448,7 @@ class ModelProvider:
                 return_config=True,
                 tokenizer_config=self._tokenizer_config,
                 trust_remote_code=self.cli_args.trust_remote_code,
-                eager_dispatch=getattr(self.cli_args, "eager_dispatch", None),
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
         else:
             model, tokenizer, config = load(
@@ -457,7 +457,7 @@ class ModelProvider:
                 tokenizer_config=self._tokenizer_config,
                 return_config=True,
                 trust_remote_code=self.cli_args.trust_remote_code,
-                eager_dispatch=getattr(self.cli_args, "eager_dispatch", None),
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
 
         # Use the default chat template if needed
@@ -470,7 +470,7 @@ class ModelProvider:
         if draft_model_path is not None:
             draft_model, draft_tokenizer = load(
                 draft_model_path,
-                eager_dispatch=getattr(self.cli_args, "eager_dispatch", None),
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
             if draft_tokenizer.vocab_size != tokenizer.vocab_size:
                 logging.warning(

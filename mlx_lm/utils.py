@@ -813,19 +813,6 @@ def set_eager_dispatch(
         model.__dict__.pop("_eager_state", None)
 
 
-def get_eager_dispatch(model: nn.Module) -> bool:
-    """Return ``True`` if eager dispatch is on for ``model``."""
-    layers = getattr(model, "layers", None) or []
-    return any(hasattr(type(layer), "_eager_base") for layer in layers)
-
-
-def enable_eager_dispatch(
-    model: nn.Module, max_tokens: int = EAGER_DISPATCH_MAX_TOKENS
-) -> None:
-    """Turn eager dispatch on: ``set_eager_dispatch(model, True, max_tokens)``."""
-    set_eager_dispatch(model, True, max_tokens)
-
-
 def load_adapters(model: nn.Module, adapter_path: str) -> nn.Module:
     from .tuner.utils import load_adapters as _load_adapters
 

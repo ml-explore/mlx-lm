@@ -77,7 +77,7 @@ class TestUtils(unittest.TestCase):
         ref_loss, ref_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
 
         # Running with eager dispatch on.
-        utils.enable_eager_dispatch(model)
+        utils.set_eager_dispatch(model, True)
         eager_run = run()
 
         # 1. Comparing the reference output to the eager dispatch on output.

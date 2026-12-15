@@ -298,7 +298,7 @@ def _load(
             adapter_path=args.adapter_path,
             return_config=True,
             trust_remote_code=args.trust_remote_code,
-            eager_dispatch=getattr(args, "eager_dispatch", None),
+            eager_dispatch=args.eager_dispatch,
         )
         return model, tokenizer, config, model_path
 
@@ -309,7 +309,7 @@ def _load(
         return_config=True,
         tokenizer_config=tokenizer_config,
         trust_remote_code=args.trust_remote_code,
-        eager_dispatch=getattr(args, "eager_dispatch", None),
+        eager_dispatch=args.eager_dispatch,
     )
     # The rank downloads only its weights; the configs are all there.
     model_path = utils._download(args.model, allow_patterns=["*.json"])

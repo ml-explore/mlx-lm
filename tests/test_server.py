@@ -52,6 +52,7 @@ class DummyModelProvider:
                 "chat_template": None,
                 "use_default_chat_template": False,
                 "trust_remote_code": False,
+                "eager_dispatch": None,
                 "draft_model": None,
                 "num_draft_tokens": 3,
                 "temp": 0.0,
@@ -1048,6 +1049,7 @@ class TestModelSwapClearsCache(unittest.TestCase):
             model="model-a",
             pipeline=False,
             trust_remote_code=False,
+            eager_dispatch=None,
             use_default_chat_template=False,
         )
         tokenizer = mock.Mock()
