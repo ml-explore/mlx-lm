@@ -21,6 +21,7 @@ from mlx_lm.models.cache import (
     ArraysCache,
     CacheList,
     KVCache,
+    PromptTrie,
     QuantizedKVCache,
     RotatingKVCache,
     extract_state_snapshot,
@@ -1011,6 +1012,114 @@ class TestLRUPromptCache(unittest.TestCase):
         cache.insert_cache(model, [8], [MockCache("e")], nbytes=4)
         self.assertEqual(cache.nbytes, 10)
 
+    def test_anchors_use_only_spare_bytes(self):
+        def state(nbytes):
+            c = ArraysCache(size=1)
+            c[0] = mx.zeros((nbytes,), dtype=mx.uint8)
+            return [c]
+
+        for limit in (100, 110, 119, 120):
+            with self.subTest(limit=limit):
+                store = LRUPromptCache(max_bytes=limit)
+                store.insert_cache(None, [1, 2, 3], state(100))
+                store.insert_anchor(None, [1, 2], state(20))
+                self.assertEqual(len(store), 1)
+                self.assertEqual(store.nbytes, 120 if limit == 120 else 100)
+                self.assertEqual(store.fetch_nearest_cache(None, [1, 2, 3])[1], [])
+                rest = store.fetch_nearest_cache(None, [1, 2, 4])[1]
+                self.assertEqual(rest, [4] if limit == 120 else [1, 2, 4])
+
+        # A replacement that does not fit must leave the old anchor intact.
+        store = LRUPromptCache(max_bytes=120)
+        store.insert_cache(None, [1, 2, 3], state(100))
+        store.insert_anchor(None, [1, 2], state(20))
+        store.insert_anchor(None, [1, 2], state(21))
+        self.assertEqual(store.nbytes, 120)
+        self.assertEqual(store.fetch_nearest_cache(None, [1, 2, 4])[1], [4])
+        store.insert_anchor(None, [1, 2], state(16))
+        self.assertEqual(store.nbytes, 116)
+        store.trim_to(n_bytes=100)
+        self.assertEqual((len(store), store.nbytes), (1, 100))
+        store.insert_anchor(None, [1, 2], state(20))
+        store.insert_cache(None, [5, 6], state(20))
+        self.assertEqual((len(store), store.nbytes), (2, 120))
+        self.assertEqual(store.fetch_nearest_cache(None, [1, 2, 3])[1], [])
+        store.trim_to(n_sequences=0)
+        self.assertEqual(store.nbytes, 0)
+
+    def test_staged_anchors_follow_the_surviving_path(self):
+        def state(tag):
+            c = ArraysCache(size=1)
+            c[0] = mx.array([tag], dtype=mx.int32)
+            return [c]
+
+        tokens = list(range(40))
+        anchors = [(pos, state(pos), 4) for pos in (8, 16, 24, 32, 40)]
+        for limit in (3, 12, 20):
+            store = LRUPromptCache(max_bytes=limit)
+            with mock.patch.object(store._trie, "get_node", side_effect=AssertionError):
+                store.insert_cache(None, tokens, state(40), anchors=anchors)
+            self.assertEqual(store.nbytes, 0 if limit == 3 else limit)
+            if limit >= 4:
+                branch = tokens[:33] + [100]
+                expected = 16 if limit == 12 else 32
+                cache, rest = store.fetch_nearest_cache(None, branch)
+                self.assertEqual(cache[0][0].item(), expected)
+                self.assertEqual(rest, branch[expected:])
+            store.trim_to(n_sequences=0)
+            self.assertFalse(store._anchors)
+            self.assertEqual(store.nbytes, 0)
+
+    def test_quantized_hybrid_prefix_survives_eviction(self):
+        def hybrid(n):
+            data = mx.arange(n * 64, dtype=mx.float32).reshape(1, 1, n, 64)
+            kv = KVCache()
+            kv.update_and_fetch(data, data + 1)
+            state = ArraysCache(size=1)
+            state[0] = mx.array([n])
+            return [CacheList(kv.to_quantized(bits=4), state)]
+
+        store = LRUPromptCache()
+        prefix = hybrid(300)
+        kv = prefix[0].caches[0]
+        expected = kv.keys_and_values()
+        store.insert_cache(None, [1] * 300, prefix, cache_type="user")
+        store.insert_cache(None, [1] * 600, hybrid(600))
+        self.assertEqual(kv.nbytes, 0)
+        for remaining in (2, 1):
+            store.trim_to(n_sequences=remaining)
+            fetched, rest = store.fetch_nearest_cache(None, [1] * 300)
+            self.assertEqual(rest, [])
+            restored, state = fetched[0].caches
+            self.assertEqual(state[0].item(), 300)
+            self.assertEqual((restored.bits, restored.offset), (4, 300))
+            for actual, original in zip(restored.keys_and_values(), expected):
+                for x, y in zip(actual, original):
+                    self.assertTrue(mx.array_equal(x, y).item())
+        self.assertEqual(store.nbytes, prefix[0].nbytes)
+
+    def test_hybrid_restore_preserves_unpadded_allocation(self):
+        def hybrid(n):
+            # An entry extracted from a batch has no step padding.
+            kv = KVCache()
+            kv.keys = mx.arange(n).reshape(1, 1, n, 1)
+            kv.values = kv.keys + 1
+            kv.offset = n
+            state = ArraysCache(size=1)
+            state[0] = mx.array([n])
+            return [kv, state]
+
+        store = LRUPromptCache()
+        short = hybrid(300)
+        store.insert_cache(None, [1] * 300, short, cache_type="user")
+        size = store.nbytes
+        store.insert_cache(None, [1] * 600, hybrid(600))
+        self.assertIsNone(short[0].keys)
+        store.trim_to(n_sequences=1)
+        self.assertEqual(store.nbytes, size)
+        self.assertEqual(sum(c.nbytes for c in short), store.nbytes)
+        self.assertEqual(short[0].keys.shape[2], 300)
+
     def test_trimmable_branch_compact_kv_allocation(self):
         cache = LRUPromptCache(max_size=10)
         model = ("test", None, None)
@@ -1076,6 +1185,12 @@ class TestLRUPromptCache(unittest.TestCase):
         # Only 1 leaf KV copy + 3 top-level states + 1 anchor state.
         self.assertEqual(len(store), 3)
         self.assertEqual(store.nbytes, leaf_kv_bytes + 4 * state_bytes)
+
+        # The engine already reserved the last token for decoding.
+        at_anchor, rest = store.fetch_nearest_cache(model, tokens_a[:256])
+        self.assertEqual(rest, [])
+        self.assertEqual(at_anchor[1].offset, 256)
+        self.assertTrue(mx.array_equal(at_anchor[0][1], anchor_256[0][1]).item())
 
         # Divergent query sharing 400 tokens hits the 256-token block anchor.
         divergent = tokens_a[:400] + [9000 + i for i in range(25)]
@@ -1268,6 +1383,27 @@ class TestLRUPromptCache(unittest.TestCase):
         store.trim_to(n_sequences=0)
         verify_trie_invariants()
         self.assertEqual(store.nbytes, 0)
+
+
+class TestPromptTrie(unittest.TestCase):
+    def test_search_finds_the_shortest_longer_entry(self):
+        trie = PromptTrie()
+        model = "test"
+        long_tail = list(range(100, 20_100))
+        trie.add(model, [1, 2, 3, 4, 5], "deep")
+        trie.add(model, [1, 2, 6, 7], "shallow")
+        trie.add(model, [1, 2, *long_tail], "long")
+
+        result = trie.search(model, [1, 2, 9])
+        self.assertIsNone(result.exact)
+        self.assertIsNone(result.shorter)
+        self.assertEqual(result.longer, [1, 2, 6, 7])
+        self.assertEqual(result.common_prefix, 2)
+
+        # The only longer entry is at the end of a long chain.
+        result = trie.search(model, [1, 2, 100, 9])
+        self.assertEqual(result.longer, [1, 2, *long_tail])
+        self.assertEqual(result.common_prefix, 3)
 
 
 class TestMakeSampler(unittest.TestCase):

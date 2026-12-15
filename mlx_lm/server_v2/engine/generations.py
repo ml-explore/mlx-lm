@@ -33,6 +33,7 @@ class Generation:
     # Set when the prefill starts, and cleared when the decode batch takes it.
     prompt_cache: list[Any] | None = None
     anchors: list[tuple[int, list[Any], int]] = dataclasses.field(default_factory=list)
+    anchor_bytes: int = 0
     num_prefilled: int = 0
     num_cached: int = 0
 

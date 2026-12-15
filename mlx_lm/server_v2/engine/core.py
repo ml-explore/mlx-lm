@@ -506,8 +506,11 @@ class _Worker:
             return
 
         if generation is self._prefilling and generation.num_computed > 0:
-            self._store_cache(generation.prompt_cache, generation.prefilled_tokens)
-            self._commit_anchors(generation)
+            self._store_cache(
+                generation.prompt_cache,
+                generation.prefilled_tokens,
+                anchors=generation.anchors,
+            )
 
         event = protocol.FinishedEvent(
             reason=protocol.FinishReason.CANCELLED, usage=generation.usage
@@ -518,8 +521,7 @@ class _Worker:
         """One step: remove the ended rows, prefill, then decode one token each."""
         # First: it frees memory, and stores the caches the prefill looks up.
         for prompt_cache, all_tokens, anchors in self._decoding.remove_dropped():
-            self._store_cache(prompt_cache, all_tokens)
-            self._commit_anchor_list(anchors, all_tokens)
+            self._store_cache(prompt_cache, all_tokens, anchors=anchors)
 
         self._prefill_step()
 
@@ -589,6 +591,8 @@ class _Worker:
                 num_cached=generation.num_cached,
             )
             if not self._trimmable
+            and self._config.prompt_cache_size
+            and self._config.prompt_cache_bytes
             else None
         )
 
@@ -619,42 +623,27 @@ class _Worker:
 
     def _stage_anchor(self, generation: generations.Generation) -> None:
         """Snapshot non-trimmable state at a block boundary without copying KV."""
-        state_cache = cache.extract_state_snapshot(generation.prompt_cache)
         _, state_bytes = cache.split_prompt_cache_nbytes(generation.prompt_cache)
         state_bytes = distributed.all_max(self._group, state_bytes)
-        generation.anchors.append((generation.num_prefilled, state_cache, state_bytes))
-
-    def _commit_anchor_list(
-        self,
-        anchors: list[tuple[int, list[Any], int]],
-        tokens: Sequence[int],
-    ) -> None:
-        for pos, state_cache, state_bytes in anchors:
-            if pos < len(tokens):
-                self._cache_store.insert_anchor(
-                    model=None,
-                    tokens=list(tokens[:pos]),
-                    state_cache=state_cache,
-                    nbytes=state_bytes,
-                )
-
-    def _commit_anchors(self, generation: generations.Generation) -> None:
-        """Attach staged state anchors under a stored descendant cache entry."""
-        if not generation.anchors:
+        if generation.anchor_bytes + state_bytes > self._config.prompt_cache_bytes:
             return
-        ready = [a for a in generation.anchors if a[0] < generation.num_prefilled]
-        generation.anchors = [
-            a for a in generation.anchors if a[0] >= generation.num_prefilled
-        ]
-        self._commit_anchor_list(ready, generation.prefilled_tokens)
+        state_cache = cache.extract_state_snapshot(generation.prompt_cache)
+        generation.anchors.append((generation.num_prefilled, state_cache, state_bytes))
+        generation.anchor_bytes += state_bytes
 
     def _store_checkpoint(
         self, generation: generations.Generation, kind: protocol.CheckpointKind
     ) -> None:
         """Store a copy of the prompt cache at the current prefill position."""
         checkpoint = copy.deepcopy(generation.prompt_cache)
-        self._store_cache(checkpoint, generation.prefilled_tokens, cache_type=kind)
-        self._commit_anchors(generation)
+        self._store_cache(
+            checkpoint,
+            generation.prefilled_tokens,
+            cache_type=kind,
+            anchors=generation.anchors,
+        )
+        generation.anchors = []
+        generation.anchor_bytes = 0
 
     def _store_cache(
         self,
@@ -662,6 +651,7 @@ class _Worker:
         tokens: list[int],
         *,
         cache_type: str = "assistant",
+        anchors: Sequence[tuple[int, list[Any], int]] = (),
     ) -> None:
         """Keep a cache in the cache store, at the same size on every rank."""
         # A pipeline rank holds only its layers: every rank counts the largest.
@@ -669,6 +659,10 @@ class _Worker:
             kv_bytes, state_bytes = cache.split_prompt_cache_nbytes(prompt_cache)
             kv_bytes = distributed.all_max(self._group, kv_bytes)
             state_bytes = distributed.all_max(self._group, state_bytes)
+            # One rank's rotating cache can still trim when another's cannot.
+            can_trim = distributed.all_min(
+                self._group, cache.can_trim_prompt_cache(prompt_cache)
+            )
             nbytes = kv_bytes + state_bytes
             self._cache_store.insert_cache(
                 model=None,
@@ -677,7 +671,9 @@ class _Worker:
                 cache_type=cache_type,
                 nbytes=nbytes,
                 kv_nbytes=kv_bytes,
+                can_trim=bool(can_trim),
                 can_share_kv=self._share_kv,
+                anchors=anchors,
             )
             return
 

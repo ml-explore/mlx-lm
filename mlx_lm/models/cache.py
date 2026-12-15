@@ -1,9 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
 import copy
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -333,6 +333,8 @@ class QuantizedKVCache(_BaseCache):
 
     @property
     def nbytes(self):
+        if self.keys is None:
+            return 0
         return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
 
 
@@ -1552,13 +1554,19 @@ def extract_state_snapshot(prompt_cache: List[Any]) -> List[Any]:
     return out
 
 
-def _slice_unbounded_kv_leaf(c: Any, target_offset: int) -> Any:
+def _slice_unbounded_kv_leaf(
+    c: Any, target_offset: int, *, capacity: Optional[int] = None
+) -> Any:
     target = max(0, min(target_offset, c.offset))
     if type(c) is KVCache:
         out = KVCache()
         if target > 0 and c.keys is not None:
             n_steps = (c.step + target - 1) // c.step
-            alloc = min(n_steps * c.step, c.keys.shape[2])
+            alloc = (
+                capacity
+                if capacity is not None
+                else min(n_steps * c.step, c.keys.shape[2])
+            )
             if alloc > target:
                 out.keys = mx.zeros(
                     (*c.keys.shape[:2], alloc, c.keys.shape[3]), dtype=c.keys.dtype
@@ -1579,7 +1587,11 @@ def _slice_unbounded_kv_leaf(c: Any, target_offset: int) -> Any:
         out = QuantizedKVCache(group_size=c.group_size, bits=c.bits)
         if target > 0 and c.keys is not None:
             n_steps = (c.step + target - 1) // c.step
-            alloc = min(n_steps * c.step, c.keys[0].shape[-2])
+            alloc = (
+                capacity
+                if capacity is not None
+                else min(n_steps * c.step, c.keys[0].shape[-2])
+            )
 
             def _slice_quant(tup):
                 if alloc > target:
@@ -1664,12 +1676,18 @@ def _reconstruct_hybrid_tree(
     return out
 
 
-def _dehydrate_unbounded_kv_in_place(prompt_cache: List[Any]) -> None:
-    """Release unbounded KV buffers while preserving layer ``offset`` metadata."""
+def _dehydrate_unbounded_kv_in_place(prompt_cache: List[Any]) -> tuple[int, ...]:
+    """Keep the allocation sizes. Entries extracted from a batch have no padding."""
+    capacities = []
     for c in _cache_leaves(prompt_cache):
         if _is_unbounded_kv(c):
+            keys = c.keys
+            if type(c) is QuantizedKVCache and keys is not None:
+                keys = keys[0]
+            capacities.append(keys.shape[-2] if keys is not None else 0)
             c.keys = None
             c.values = None
+    return tuple(capacities)
 
 
 def _rehydrate_unbounded_kv_in_place(
@@ -1677,15 +1695,25 @@ def _rehydrate_unbounded_kv_in_place(
     target_len: int,
     source_cache: List[Any],
     source_len: int,
+    capacities: tuple[int, ...],
 ) -> None:
     """Materialize sliced unbounded KV buffers back onto a dehydrated ancestor."""
     trim_amount = max(0, source_len - target_len)
+    sizes = iter(capacities)
+    buffers = []
     for t_c, s_c in zip(_cache_leaves(target_cache), _cache_leaves(source_cache)):
         if _is_unbounded_kv(t_c):
-            sliced = _slice_unbounded_kv_leaf(s_c, s_c.offset - trim_amount)
+            sliced = _slice_unbounded_kv_leaf(
+                s_c, s_c.offset - trim_amount, capacity=next(sizes)
+            )
             t_c.keys = sliced.keys
             t_c.values = sliced.values
             t_c.offset = sliced.offset
+            if t_c.keys is not None:
+                buffers.append((t_c.keys, t_c.values))
+    # Lazy slices keep the evicted entry alive until they run.
+    if buffers:
+        mx.async_eval(buffers)
 
 
 def _has_strict_value_descendant(node: Dict[Any, Any]) -> bool:
@@ -1707,6 +1735,7 @@ class PromptTrieResult:
     shorter: Optional[List[int]]  # Longest prefix with a value
     longer: Optional[List[int]]  # Shortest value that extends beyond tokens
     common_prefix: int  # Length of common prefix with any path
+    anchor: tuple[int, Any] = (0, None)  # Deepest state on the matched path
 
 
 class PromptTrie:
@@ -1780,25 +1809,6 @@ class PromptTrie:
             current = current[tok]
         return values
 
-    def search_anchor(
-        self, model: Any, tokens: List[int], max_prefix: int
-    ) -> tuple[int, Any]:
-        if model not in self._trie or max_prefix <= 0:
-            return 0, None
-        current = self._trie[model]
-        best_len = 0
-        best_anchor = None
-        limit = min(len(tokens), max_prefix)
-        for i in range(limit):
-            tok = tokens[i]
-            if tok not in current:
-                break
-            current = current[tok]
-            if _TRIE_ANCHOR in current:
-                best_len = i + 1
-                best_anchor = current[_TRIE_ANCHOR]
-        return best_len, best_anchor
-
     def find_kv_descendant(
         self, model: Any, prefix_tokens: List[int]
     ) -> Optional[tuple[int, Any]]:
@@ -1828,11 +1838,14 @@ class PromptTrie:
 
         # Walk the tokens as far as we can
         last_index = -1
+        anchor = (0, None)
         index = 0
         while index < len(tokens) and tokens[index] in current:
             current = current[tokens[index]]
             if _TRIE_VALUE in current:
                 last_index = index
+            elif _TRIE_ANCHOR in current:
+                anchor = (index + 1, current[_TRIE_ANCHOR])
             index += 1
 
         # Got an exact match
@@ -1849,19 +1862,25 @@ class PromptTrie:
         common_prefix = index
         if index > 0:
             best = None
-            stack = [(current, [])]
+            # The tokens from the stop to the node: one list, cut back at each pop.
+            path = []
+            stack = [(current, 0, None)]
             while stack:
-                curr, extra = stack.pop()
-                if _TRIE_VALUE in curr:
-                    if best is None or len(extra) < len(best):
-                        best = extra
-                elif best is None or len(extra) < len(best):
-                    for tok in curr:
-                        if tok not in _TRIE_META_KEYS:
-                            stack.append((curr[tok], extra + [tok]))
+                node, depth, tok = stack.pop()
+                if depth:
+                    del path[depth - 1 :]
+                    path.append(tok)
+
+                if _TRIE_VALUE in node:
+                    if best is None or depth < len(best):
+                        best = list(path)
+                elif best is None or depth + 1 < len(best):
+                    for child in node:
+                        if child not in _TRIE_META_KEYS:
+                            stack.append((node[child], depth + 1, child))
             if best is not None:
                 longer = tokens[:index] + best
-        return PromptTrieResult(model, None, shorter, longer, common_prefix)
+        return PromptTrieResult(model, None, shorter, longer, common_prefix, anchor)
 
 
 class LRUPromptCache:
@@ -1870,11 +1889,13 @@ class LRUPromptCache:
         prompt_cache: List[Any]
         nbytes: int
         cache_type: str
+        can_trim: bool
         can_share_kv: bool = False
         has_kv: bool = True
         orig_kv_nbytes: int = 0
+        kv_capacities: tuple[int, ...] = ()
 
-    @dataclass
+    @dataclass(eq=False)
     class AnchorEntry:
         state_cache: List[Any]
         nbytes: int
@@ -1915,6 +1936,7 @@ class LRUPromptCache:
         self.max_bytes = max_bytes
         self._trie = PromptTrie()
         self._lru = LRUPromptCache.CacheOrder()
+        self._anchors = OrderedDict()
         self._n_bytes = 0
         self._n_bytes_by_type = {k: 0 for k in self._lru._ordering}
 
@@ -1968,20 +1990,18 @@ class LRUPromptCache:
             return self._materialize_entry(result.model, result.exact, cache_entry), []
 
         short_length = len(result.shorter) if result.shorter is not None else 0
-        max_prefix = min(len(tokens) - 1, result.common_prefix) if tokens else 0
 
         if result.longer is not None and result.common_prefix > short_length:
             cache_entry = self._trie.get(result.model, result.longer)
-            if can_trim_prompt_cache(cache_entry.prompt_cache):
-                prefix = max_prefix
+            anchor_len, anchor = result.anchor
+            # An exact anchor, like a full hit, needs no token held back.
+            if cache_entry.can_trim and anchor_len < len(tokens):
+                prefix = min(len(tokens) - 1, result.common_prefix)
                 cache = self._materialize_entry(
                     result.model, result.longer, cache_entry, target_len=prefix
                 )
                 return cache, tokens[prefix:]
 
-            anchor_len, anchor = self._trie.search_anchor(
-                result.model, tokens, max_prefix
-            )
             if anchor is not None and anchor_len > short_length:
                 desc = self._trie.find_kv_descendant(result.model, tokens[:anchor_len])
                 if desc is not None:
@@ -2005,7 +2025,7 @@ class LRUPromptCache:
 
     def _dehydrate_entry(self, entry: "LRUPromptCache.CacheEntry") -> None:
         if entry.can_share_kv and entry.has_kv:
-            _dehydrate_unbounded_kv_in_place(entry.prompt_cache)
+            entry.kv_capacities = _dehydrate_unbounded_kv_in_place(entry.prompt_cache)
             entry.has_kv = False
             entry.nbytes -= entry.orig_kv_nbytes
             self._n_bytes -= entry.orig_kv_nbytes
@@ -2028,6 +2048,7 @@ class LRUPromptCache:
         self._n_bytes -= entry.nbytes
         self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
         for anc in removed_anchors:
+            del self._anchors[anc]
             self._n_bytes -= anc.nbytes
 
         if rehydrate_idx is not None:
@@ -2043,8 +2064,10 @@ class LRUPromptCache:
                     rehydrate_idx,
                     evicted.prompt_cache,
                     len(ev_tokens),
+                    anc_entry.kv_capacities,
                 )
                 anc_entry.has_kv = True
+                anc_entry.kv_capacities = ()
                 anc_entry.nbytes += anc_entry.orig_kv_nbytes
                 self._n_bytes += anc_entry.orig_kv_nbytes
                 self._n_bytes_by_type[anc_entry.cache_type] += anc_entry.orig_kv_nbytes
@@ -2068,13 +2091,20 @@ class LRUPromptCache:
             return
         if nbytes is None:
             nbytes = sum(c.nbytes for c in _cache_leaves(state_cache) if c is not None)
-        prev = node.pop(_TRIE_ANCHOR, None)
+        self._admit_anchor(node, state_cache, nbytes)
+
+    def _admit_anchor(self, node, state_cache, nbytes):
+        # A snapshot is useful only while its backing entry survives.
+        prev = node.get(_TRIE_ANCHOR)
+        delta = nbytes - (prev.nbytes if prev is not None else 0)
+        if self._n_bytes + delta > self.max_bytes:
+            return
         if prev is not None:
-            self._n_bytes -= prev.nbytes
-        node[_TRIE_ANCHOR] = LRUPromptCache.AnchorEntry(state_cache, nbytes)
-        self._n_bytes += nbytes
-        while self._n_bytes > self.max_bytes and len(self._lru) > 0:
-            self._evict_one()
+            del self._anchors[prev]
+        anchor = LRUPromptCache.AnchorEntry(state_cache, nbytes)
+        node[_TRIE_ANCHOR] = anchor
+        self._anchors[anchor] = node
+        self._n_bytes += delta
 
     def insert_cache(
         self,
@@ -2085,18 +2115,21 @@ class LRUPromptCache:
         cache_type: str = "assistant",
         nbytes: Optional[int] = None,
         kv_nbytes: Optional[int] = None,
+        can_trim: Optional[bool] = None,
         can_share_kv: Optional[bool] = None,
+        anchors: Sequence[tuple[int, List[Any], int]] = (),
     ):
-        # The caller can give the size, e.g. the same one on all ranks.
-        local_kv, _ = split_prompt_cache_nbytes(prompt_cache)
+        # A distributed caller supplies the same sizes and decisions on every rank.
         if nbytes is None:
             nbytes = sum(c.nbytes for c in prompt_cache)
+        if can_trim is None:
+            can_trim = can_trim_prompt_cache(prompt_cache)
         if can_share_kv is None:
             can_share_kv = _has_shared_kv_and_state(prompt_cache)
         if can_share_kv:
-            orig_kv_nbytes = (
-                min(nbytes, local_kv) if kv_nbytes is None else min(nbytes, kv_nbytes)
-            )
+            if kv_nbytes is None:
+                kv_nbytes, _ = split_prompt_cache_nbytes(prompt_cache)
+            orig_kv_nbytes = min(nbytes, kv_nbytes)
         else:
             orig_kv_nbytes = 0
 
@@ -2104,6 +2137,7 @@ class LRUPromptCache:
             prompt_cache=prompt_cache,
             nbytes=nbytes,
             cache_type=cache_type,
+            can_trim=can_trim,
             can_share_kv=can_share_kv,
             has_kv=True,
             orig_kv_nbytes=orig_kv_nbytes,
@@ -2124,11 +2158,11 @@ class LRUPromptCache:
         # A full entry at this node supersedes an intermediate state anchor here.
         if _TRIE_ANCHOR in target_node:
             old_anchor = target_node.pop(_TRIE_ANCHOR)
+            del self._anchors[old_anchor]
             self._n_bytes -= old_anchor.nbytes
 
-        # If it is a trimmable cache remove all prefixes cause they just take
-        # space
-        if can_trim_prompt_cache(prompt_cache) and not can_share_kv:
+        # A trimmable entry can serve its shorter prefixes.
+        if can_trim and not can_share_kv:
             for prefix_len, anc_entry in self._trie.pop_prefixes(model, tokens):
                 self._n_bytes -= anc_entry.nbytes
                 self._n_bytes_by_type[anc_entry.cache_type] -= anc_entry.nbytes
@@ -2143,10 +2177,13 @@ class LRUPromptCache:
                 self._dehydrate_entry(entry)
 
         # Ensure we match the constraints
-        while len(self._lru) > self.max_size and len(self._lru) > 0:
-            self._evict_one()
-        while self._n_bytes > self.max_bytes and len(self._lru) > 0:
-            self._evict_one()
+        self.trim_to(n_sequences=self.max_size, n_bytes=self.max_bytes)
+
+        # Use the path we already walked. The new entry may itself have been evicted.
+        if target_node.get(_TRIE_VALUE) is entry:
+            for pos, state_cache, state_bytes in anchors:
+                if 0 < pos < len(tokens) and _TRIE_VALUE not in path[pos]:
+                    self._admit_anchor(path[pos], state_cache, state_bytes)
 
     def trim_to(
         self, *, n_sequences: Optional[int] = None, n_bytes: Optional[int] = None
@@ -2156,6 +2193,11 @@ class LRUPromptCache:
 
         while len(self._lru) > n_sequences and len(self._lru) > 0:
             self._evict_one()
+        # Discard optional state before evicting a full checkpoint for space.
+        while self._n_bytes > n_bytes and self._anchors:
+            anchor, node = self._anchors.popitem(last=False)
+            del node[_TRIE_ANCHOR]
+            self._n_bytes -= anchor.nbytes
         while self._n_bytes > n_bytes and len(self._lru) > 0:
             self._evict_one()
 

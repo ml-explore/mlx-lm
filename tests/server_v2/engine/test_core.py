@@ -385,6 +385,63 @@ class TestEngine(unittest.IsolatedAsyncioTestCase):
             offsets = [c.kwargs["prompt_cache"][0].offset for c in calls]
             self.assertEqual(offsets, [n for n, _ in stored])
 
+    async def test_skip_anchors_when_caching_is_disabled(self):
+        self.enterContext(mock.patch.object(core, "_ANCHOR_STRIDE", 4))
+        for config in (dict(prompt_cache_size=0), dict(prompt_cache_bytes=0)):
+            engine = await self.engine(prefill_step_size=6, **config)
+            engine._worker._trimmable = False
+            with mock.patch.object(core.cache, "extract_state_snapshot") as snapshot:
+                await self.collect(self.submit(engine, max_tokens=1))
+                snapshot.assert_not_called()
+            self.assertEqual(engine._worker._cache_store.nbytes, 0)
+
+    async def test_staged_snapshots_respect_the_byte_limit(self):
+        engine = await self.engine(start=False, prompt_cache_bytes=12)
+        worker = engine._worker
+        request = protocol.Request(self.prompt)
+        generation = worker._new_generation(
+            core._Submit(handle=0, request=request, max_tokens=1)
+        )
+        state = core.cache.ArraysCache(size=1)
+        state[0] = mx.zeros((2,), dtype=mx.float32)
+        generation.prompt_cache = [state]
+        for pos in (4, 8, 12):
+            generation.num_prefilled = pos
+            worker._stage_anchor(generation)
+        self.assertEqual([a[0] for a in generation.anchors], [4])
+        self.assertEqual(generation.anchor_bytes, 8)
+
+    async def test_hybrid_lookup_uses_the_trim_decision_of_all_ranks(self):
+        engine = await self.engine(start=False)
+        worker = engine._worker
+        worker._share_kv = True
+
+        def layers(n):
+            x = mx.arange(n).reshape(1, 1, n, 1)
+            layers = [core.cache.RotatingKVCache(max_size=16), core.cache.KVCache()]
+            for layer in layers:
+                layer.update_and_fetch(x, x)
+            return layers
+
+        tokens = list(range(8))
+        state = core.cache.extract_state_snapshot(layers(4))
+        anchors = [(4, state, state[0].nbytes)]
+        for all_trim, expected in ((False, 4), (True, 6)):
+            with self.subTest(all_trim=all_trim):
+                worker._cache_store = core.cache.LRUPromptCache()
+                # This rank can trim, but another rank may need the anchor.
+                with mock.patch.object(
+                    core.distributed, "all_min", return_value=all_trim
+                ):
+                    worker._store_cache(layers(8), tokens, anchors=anchors)
+                request = protocol.Request(tokens[:6] + [99, 100])
+                restored, cached = worker._fetch_cache(request)
+                self.assertEqual(cached, expected)
+                self.assertEqual([c.offset for c in restored], [expected, expected])
+                # The engine has already set aside the final token for decoding.
+                _, cached = worker._fetch_cache(protocol.Request(tokens[:4] + [99]))
+                self.assertEqual(cached, 4)
+
     async def test_hybrid_anchor_reuse_matches_cold_prefill(self):
         class BatchStatefulCache(core.cache.BatchKVCache):
             def extract(self, idx):
