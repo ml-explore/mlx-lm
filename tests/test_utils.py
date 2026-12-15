@@ -227,6 +227,22 @@ class TestUtils(unittest.TestCase):
                 altup(mx.zeros(shape, dtype=mx.int32))
                 self.assertEqual(send.call_count, sends)
 
+        # 13. Only a transform error (compile, grad, vmap) makes the code skip the
+        #     wait or the send; any other ValueError from them is raised.
+        utils.set_eager_dispatch(model, True)
+        other = ValueError("other")
+        with unittest.mock.patch("mlx.core.async_eval", side_effect=other):
+            with self.assertRaises(ValueError) as raised:
+                model(x[:, :1])
+        self.assertIs(raised.exception, other)
+        utils.set_eager_dispatch(model, True)
+        model(x[:, :1])
+        with unittest.mock.patch("mlx.core.eval", side_effect=other):
+            with self.assertRaises(ValueError) as raised:
+                model(x[:, :1])
+        self.assertIs(raised.exception, other)
+        utils.set_eager_dispatch(model, False)
+
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid
         # JSON for every parser; the tag has to be undone on the way back in.

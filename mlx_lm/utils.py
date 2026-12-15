@@ -643,6 +643,10 @@ def add_eager_dispatch_argument(parser: argparse.ArgumentParser) -> None:
 
 _EAGER_CLASSES = {}
 _EAGER_MODEL_CLASSES = {}
+_TRANSFORM_ERRORS = (
+    "[eval] Attempting to eval an array during function transformations",
+    "[async_eval] Not allowed inside a graph transformation",
+)
 
 
 # The model and its layers share this object.
@@ -706,31 +710,31 @@ def _eager_class(cls: type, max_tokens: int) -> type:
                     # Wait for layer i+2 of the step before, so the update of
                     # this layer's KV cache writes in place instead of copying.
                     mx.eval(prev)
-                except ValueError:
-                    pass
+                except ValueError as e:
+                    if not str(e).startswith(_TRANSFORM_ERRORS):
+                        raise
             out = cls.__call__(self, *args, **kwargs)
 
             # We check if we send, and save the hidden state for the next step's wait.
             if small:
                 try:
                     mx.async_eval(out)
-                    hidden = out
-                    if not isinstance(out, mx.array):
-                        hidden = next(
-                            (
-                                v
-                                for _, v in tree_flatten(out)
-                                if isinstance(v, mx.array)
-                            ),
-                            None,
-                        )
-                    if hidden is not None:
-                        self.__dict__["_eager_prev"] = hidden
-                        self.__dict__["_eager_made"] = step
-                except ValueError:
+                except ValueError as e:
                     # mx.compile, grad and vmap do not allow async_eval: skip the send.
+                    if not str(e).startswith(_TRANSFORM_ERRORS):
+                        raise
                     if state is not None:
                         state.send_skipped = True
+                    return out
+                hidden = out
+                if not isinstance(out, mx.array):
+                    hidden = next(
+                        (v for _, v in tree_flatten(out) if isinstance(v, mx.array)),
+                        None,
+                    )
+                if hidden is not None:
+                    self.__dict__["_eager_prev"] = hidden
+                    self.__dict__["_eager_made"] = step
             return out
 
         _EAGER_CLASSES[cls, max_tokens] = type(
