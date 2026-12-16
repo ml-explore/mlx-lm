@@ -357,6 +357,7 @@ class _Worker:
 
         # Whether every layer's cache can drop its last tokens.
         self._trimmable = False
+        self._share_kv = False
 
         # Every request from its submit to its end, by handle.
         self._generations: dict[int, generations.Generation] = {}
@@ -378,6 +379,13 @@ class _Worker:
         distributed.sync_seed(self._group)
         vocab_size, trimmable = _probe_model(self._model)
         self._trimmable = _sync_trimmable(trimmable, group=self._group)
+        probe_leaves = cache._cache_leaves(cache.make_prompt_cache(self._model))
+        has_kv = any(cache._is_unbounded_kv(c) for c in probe_leaves)
+        has_other = any(not cache._is_unbounded_kv(c) for c in probe_leaves)
+        self._share_kv = bool(
+            distributed.all_max(self._group, has_kv)
+            and distributed.all_max(self._group, has_other)
+        )
 
         self._cache_store = cache.LRUPromptCache(
             max_size=self._config.prompt_cache_size,
@@ -498,7 +506,11 @@ class _Worker:
             return
 
         if generation is self._prefilling and generation.num_computed > 0:
-            self._store_cache(generation.prompt_cache, generation.prefilled_tokens)
+            self._store_cache(
+                generation.prompt_cache,
+                generation.prefilled_tokens,
+                anchors=generation.anchors,
+            )
 
         event = protocol.FinishedEvent(
             reason=protocol.FinishReason.CANCELLED, usage=generation.usage
@@ -508,8 +520,8 @@ class _Worker:
     def _step(self) -> None:
         """One step: remove the ended rows, prefill, then decode one token each."""
         # First: it frees memory, and stores the caches the prefill looks up.
-        for prompt_cache, all_tokens in self._decoding.remove_dropped():
-            self._store_cache(prompt_cache, all_tokens)
+        for prompt_cache, all_tokens, anchors in self._decoding.remove_dropped():
+            self._store_cache(prompt_cache, all_tokens, anchors=anchors)
 
         self._prefill_step()
 
@@ -569,14 +581,28 @@ class _Worker:
         """Prefill at most ``num_tokens`` more prompt tokens, and return how many."""
         request = generation.request
         start = generation.num_prefilled
+        prompt_end = len(request.tokens) - 1
         checkpoints = _checkpoints_to_store(request, trimmable=self._trimmable)
+        anchor = (
+            _next_anchor(
+                start,
+                prompt_end=prompt_end,
+                checkpoints=checkpoints,
+                num_cached=generation.num_cached,
+            )
+            if not self._trimmable
+            and self._config.prompt_cache_size
+            and self._config.prompt_cache_bytes
+            else None
+        )
 
         # The last token goes to the decode batch.
         chunk_end = _chunk_end(
             start,
             num_tokens=num_tokens,
-            prompt_end=len(request.tokens) - 1,
+            prompt_end=prompt_end,
             checkpoints=checkpoints,
+            anchor=anchor,
         )
 
         chunk = mx.array(request.tokens[start:chunk_end])[None]
@@ -587,18 +613,37 @@ class _Worker:
         mx.clear_cache()
 
         generation.num_prefilled = chunk_end
+        if anchor == chunk_end:
+            self._stage_anchor(generation)
         for p, kind in checkpoints:
             if p == chunk_end:
                 self._store_checkpoint(generation, kind)
 
         return chunk_end - start
 
+    def _stage_anchor(self, generation: generations.Generation) -> None:
+        """Snapshot non-trimmable state at a block boundary without copying KV."""
+        _, state_bytes = cache.split_prompt_cache_nbytes(generation.prompt_cache)
+        state_bytes = distributed.all_max(self._group, state_bytes)
+        if generation.anchor_bytes + state_bytes > self._config.prompt_cache_bytes:
+            return
+        state_cache = cache.extract_state_snapshot(generation.prompt_cache)
+        generation.anchors.append((generation.num_prefilled, state_cache, state_bytes))
+        generation.anchor_bytes += state_bytes
+
     def _store_checkpoint(
         self, generation: generations.Generation, kind: protocol.CheckpointKind
     ) -> None:
         """Store a copy of the prompt cache at the current prefill position."""
         checkpoint = copy.deepcopy(generation.prompt_cache)
-        self._store_cache(checkpoint, generation.prefilled_tokens, cache_type=kind)
+        self._store_cache(
+            checkpoint,
+            generation.prefilled_tokens,
+            cache_type=kind,
+            anchors=generation.anchors,
+        )
+        generation.anchors = []
+        generation.anchor_bytes = 0
 
     def _store_cache(
         self,
@@ -606,9 +651,32 @@ class _Worker:
         tokens: list[int],
         *,
         cache_type: str = "assistant",
+        anchors: Sequence[tuple[int, list[Any], int]] = (),
     ) -> None:
         """Keep a cache in the cache store, at the same size on every rank."""
         # A pipeline rank holds only its layers: every rank counts the largest.
+        if not self._trimmable:
+            kv_bytes, state_bytes = cache.split_prompt_cache_nbytes(prompt_cache)
+            kv_bytes = distributed.all_max(self._group, kv_bytes)
+            state_bytes = distributed.all_max(self._group, state_bytes)
+            # One rank's rotating cache can still trim when another's cannot.
+            can_trim = distributed.all_min(
+                self._group, cache.can_trim_prompt_cache(prompt_cache)
+            )
+            nbytes = kv_bytes + state_bytes
+            self._cache_store.insert_cache(
+                model=None,
+                tokens=tokens,
+                prompt_cache=prompt_cache,
+                cache_type=cache_type,
+                nbytes=nbytes,
+                kv_nbytes=kv_bytes,
+                can_trim=bool(can_trim),
+                can_share_kv=self._share_kv,
+                anchors=anchors,
+            )
+            return
+
         nbytes = sum(c.nbytes for c in prompt_cache)
         nbytes = distributed.all_max(self._group, nbytes)
 
@@ -811,16 +879,44 @@ def _checkpoints_to_store(
     return tuple((p, kind) for p, kind in request.checkpoints if kind == system)
 
 
+_ANCHOR_STRIDE = 2048
+
+
+def _next_anchor(
+    start: int,
+    *,
+    prompt_end: int,
+    checkpoints: Sequence[tuple[int, protocol.CheckpointKind]],
+    num_cached: int = 0,
+    stride: int | None = None,
+) -> int | None:
+    """The next block-aligned state anchor after ``start`` for non-trimmable caches."""
+    if stride is None:
+        stride = _ANCHOR_STRIDE
+    covered = [p for p, _ in checkpoints]
+    if num_cached > 0:
+        covered.append(num_cached)
+    pos = ((start // stride) + 1) * stride
+    while pos < prompt_end:
+        if not any(0 <= pos - cp < stride // 4 for cp in covered):
+            return pos
+        pos += stride
+    return None
+
+
 def _chunk_end(
     start: int,
     *,
     num_tokens: int,
     prompt_end: int,
     checkpoints: Sequence[tuple[int, protocol.CheckpointKind]],
+    anchor: int | None = None,
 ) -> int:
     """The chunk end: ``start + num_tokens``, the prompt end or the next checkpoint."""
-    next_checkpoints = [p for p, _ in checkpoints if p > start]
-    return min(start + num_tokens, prompt_end, *next_checkpoints)
+    stops = [p for p, _ in checkpoints if p > start]
+    if anchor is not None and anchor > start:
+        stops.append(anchor)
+    return min(start + num_tokens, prompt_end, *stops)
 
 
 def _sampler_and_processors(
