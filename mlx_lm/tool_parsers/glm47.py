@@ -74,16 +74,8 @@ def _normalize_arguments(
     return normalized
 
 
-# Parse JSON tool call payloads used by some GLM outputs.
-def _parse_json_tool_call(text: str, tools: list[Any] | None):
-    try:
-        parsed = json.loads(text.strip())
-    except Exception:
-        return None
-
-    if isinstance(parsed, list) and parsed:
-        if isinstance(parsed[0], dict):
-            parsed = parsed[0]
+# Normalize one JSON tool call object.
+def _normalize_json_tool_call(parsed: Any, tools: list[Any] | None):
     if not isinstance(parsed, dict):
         return None
 
@@ -121,6 +113,22 @@ def _parse_json_tool_call(text: str, tools: list[Any] | None):
         )
 
     return None
+
+
+# Parse JSON tool call payloads used by some GLM outputs.
+def _parse_json_tool_call(text: str, tools: list[Any] | None):
+    try:
+        parsed = json.loads(text.strip())
+    except Exception:
+        return None
+
+    if isinstance(parsed, list):
+        # Keep every element that is a tool call, not only the first.
+        calls = [_normalize_json_tool_call(p, tools) for p in parsed]
+        calls = [c for c in calls if c is not None]
+        return calls or None
+
+    return _normalize_json_tool_call(parsed, tools)
 
 
 # Parse key=value tokens into an arguments dict.
