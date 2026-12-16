@@ -1241,6 +1241,11 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+        expected = dict(tree_flatten(model.parameters()))
+        flat = {k.removeprefix("model."): v for k, v in expected.items()}
+        self.assertEqual(set(model.sanitize(flat)), set(expected))
+        self.assertEqual(set(model.sanitize(expected.copy())), set(expected))
+
     def test_qwen3_rope_parameters(self):
         # Regression test: configs saved by transformers >= 5 nest rope_theta
         # and rope_scaling under rope_parameters and drop the flat fields.
