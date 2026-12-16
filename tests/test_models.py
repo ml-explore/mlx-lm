@@ -22,7 +22,9 @@ from mlx_lm.layers.recurrent import (
 )
 from mlx_lm.models import model_package
 from mlx_lm.models.cache import (
+    ArraysCache,
     BatchKVCache,
+    BatchRotatingKVCache,
     KVCache,
     RotatingKVCache,
     make_prompt_cache,
@@ -672,6 +674,174 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_lfm3(self):
+        from mlx_lm.models import lfm3
+
+        def make_args(**overrides):
+            defaults = dict(
+                model_type="lfm3",
+                vocab_size=10_000,
+                hidden_size=256,
+                intermediate_size=512,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=1000,
+                norm_eps=1e-5,
+                conv_bias=False,
+                conv_L_cache=7,
+                layer_types=["conv", "full_attention", "conv", "sliding_attention"],
+                sliding_window=8,
+                rope_parameters={
+                    "full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5},
+                    "sliding_attention": {"rope_theta": 1e4},
+                },
+            )
+            defaults.update(overrides)
+            return lfm3.ModelArgs(**defaults)
+
+        args = make_args()
+        self.assertEqual(args.head_dim, 64)
+        model = lfm3.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        # Full attention uses proportional partial RoPE; sliding uses full RoPE.
+        fa_rope = model.layers[1].self_attn.rope
+        swa_rope = model.layers[3].self_attn.rope
+        self.assertIsInstance(fa_rope, rope_layers.ProportionalRoPE)
+        self.assertIsInstance(swa_rope, nn.RoPE)
+        x = mx.arange(1, 65, dtype=mx.float32).reshape(1, 1, 1, 64)
+        y = fa_rope(x, offset=5)
+        self.assertTrue(mx.allclose(y[..., 16:32], x[..., 16:32]))
+        self.assertTrue(mx.allclose(y[..., 48:64], x[..., 48:64]))
+        self.assertFalse(mx.allclose(y[..., :16], x[..., :16]))
+
+        # Subset of layer_types (no sliding_attention or conv) and no sandwich norm.
+        subset_model = lfm3.Model(
+            make_args(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=2,
+                layer_types=["full_attention", "full_attention"],
+                sliding_window=None,
+                use_sandwich_norm=False,
+            )
+        )
+        self.assertFalse(hasattr(subset_model.layers[0], "post_operator_norm"))
+        self.assertFalse(hasattr(subset_model.layers[0], "post_ffn_norm"))
+        self.assertEqual(
+            subset_model(mx.array([[1, 2, 3]]), cache=subset_model.make_cache()).shape,
+            (1, 3, 256),
+        )
+
+        # Sanitize: prefix strip, g_proj rename, conv transpose, idempotency, tied lm_head.
+        conv_w = mx.arange(256 * 7, dtype=mx.float32).reshape(256, 1, 7)
+        gate_w = mx.ones((4, 256))
+        sanitized = model.sanitize(
+            {
+                "language_model.model.layers.0.conv.conv.weight": conv_w,
+                "model.layers.1.self_attn.g_proj.weight": gate_w,
+                "lm_head.weight": mx.zeros((10_000, 256)),
+            }
+        )
+        self.assertTrue(
+            mx.array_equal(
+                sanitized["model.layers.0.conv.conv.weight"],
+                conv_w.transpose(0, 2, 1),
+            )
+        )
+        self.assertIn("model.layers.1.self_attn.gate_proj.weight", sanitized)
+        self.assertNotIn("lm_head.weight", sanitized)
+        sanitized_twice = model.sanitize(sanitized)
+        self.assertTrue(
+            mx.array_equal(
+                sanitized_twice["model.layers.0.conv.conv.weight"],
+                sanitized["model.layers.0.conv.conv.weight"],
+            )
+        )
+
+        # Cached prefill, chunked prefill, decode, and left-padded batching past window.
+        with mx.stream(mx.cpu):
+            mx.random.seed(0)
+            cache_args = make_args(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                layer_types=[
+                    "conv",
+                    "full_attention",
+                    "conv",
+                    "sliding_attention",
+                    "conv",
+                    "sliding_attention",
+                ],
+                sliding_window=8,
+            )
+            cache_model = lfm3.Model(cache_args)
+            tokens = mx.random.randint(
+                0, cache_args.vocab_size, (1, 3 * cache_args.sliding_window)
+            )
+            full = cache_model(tokens)
+            for prefill in [
+                1,
+                cache_args.sliding_window,
+                cache_args.sliding_window + 4,
+            ]:
+                with self.subTest(prefill=prefill):
+                    cache = cache_model.make_cache()
+                    steps = [cache_model(tokens[:, :prefill], cache=cache)]
+                    for i in range(prefill, tokens.shape[1]):
+                        steps.append(cache_model(tokens[:, i : i + 1], cache=cache))
+                    cached = mx.concatenate(steps, axis=1)
+                    self.assertTrue(mx.allclose(full, cached, atol=1e-4))
+
+            # Multi-token chunked prefill on non-empty caches.
+            chunk_cache = cache_model.make_cache()
+            chunk_steps = [
+                cache_model(tokens[:, i : i + 6], cache=chunk_cache)
+                for i in range(0, tokens.shape[1], 6)
+            ]
+            self.assertTrue(
+                mx.allclose(full, mx.concatenate(chunk_steps, axis=1), atol=1e-4)
+            )
+
+            # Left-padded heterogeneous batching across conv, full, and sliding layers.
+            short = [5, 6, 7, 8, 9]
+            long = list(range(10, 23))
+            pad = len(long) - len(short)
+
+            single_cache = cache_model.make_cache()
+            single = cache_model(mx.array([short]), cache=single_cache)[0, -1]
+            next_tok = mx.argmax(single).item()
+            single_next = cache_model(mx.array([[next_tok]]), cache=single_cache)[0, -1]
+
+            batch_cache = []
+            for layer in cache_model.layers:
+                if layer.layer_type == "conv":
+                    batch_cache.append(ArraysCache(size=1, left_padding=[pad, 0]))
+                elif layer.layer_type == "sliding_attention":
+                    batch_cache.append(
+                        BatchRotatingKVCache(
+                            max_size=cache_args.sliding_window,
+                            left_padding=[pad, 0],
+                        )
+                    )
+                else:
+                    batch_cache.append(BatchKVCache(left_padding=[pad, 0]))
+            batch = mx.array([[0] * pad + short, long])
+            batched = cache_model(batch, cache=batch_cache)[0, -1]
+            batched_next = cache_model(mx.array([[next_tok], [0]]), cache=batch_cache)[
+                0, -1
+            ]
+            self.assertTrue(mx.allclose(single, batched, rtol=1e-4, atol=1e-4))
+            self.assertTrue(
+                mx.allclose(single_next, batched_next, rtol=1e-4, atol=1e-4)
+            )
 
     def test_lfm2_intermediate_size(self):
         from mlx_lm.models import lfm2
