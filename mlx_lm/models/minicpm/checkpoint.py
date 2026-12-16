@@ -6,6 +6,8 @@ __all__ = [
 
 
 def sanitize(model, weights):
-    if "lm_head.weight" not in weights:
+    if model.args.tie_word_embeddings:
+        weights.pop("lm_head.weight", None)
+    elif "lm_head.weight" not in weights:
         weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
     return weights
