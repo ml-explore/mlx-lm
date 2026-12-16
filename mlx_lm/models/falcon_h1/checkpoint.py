@@ -22,8 +22,6 @@ def sanitize(model, weights):
             param *= args.lm_head_multiplier
         elif name.endswith("q_proj.weight") or name.endswith("k_proj.weight"):
             param *= args.attention_in_multiplier
-        elif name.endswith("key_proj.weight"):
-            param *= args.attention_in_multiplier * args.key_multiplier
         elif name.endswith("o_proj.weight"):
             param *= args.attention_out_multiplier
         elif name.endswith("out_proj.weight"):
