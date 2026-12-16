@@ -202,6 +202,23 @@ class TestToolParsing(unittest.TestCase):
             {"name": "get_weather", "arguments": {"postal_code": "123", "days": 3}},
         )
 
+    def test_glm47_json_array_keeps_every_call(self):
+        # A JSON array holds one call per element. The caller applies the
+        # parallel tool call policy, so the parser keeps every call.
+        text = '[{"name": "a", "arguments": {"x": 1}}, {"name": "b", "arguments": {}}]'
+        self.assertEqual(
+            glm47.parse_tool_call(text, None),
+            [
+                {"name": "a", "arguments": {"x": 1}},
+                {"name": "b", "arguments": {}},
+            ],
+        )
+        # A single object still returns one call.
+        self.assertEqual(
+            glm47.parse_tool_call('{"name": "a", "arguments": {"x": 1}}', None),
+            {"name": "a", "arguments": {"x": 1}},
+        )
+
     def test_pythonic_single_quoted_args_with_commas(self):
         # LFM2.5 emits single-quoted strings; embedded commas must not truncate
         test_case = "[write(filePath='/tmp/hello.py', " "content='# Hello, world!')]"
