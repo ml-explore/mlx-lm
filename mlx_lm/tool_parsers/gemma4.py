@@ -35,7 +35,7 @@ def _gemma4_args_to_json(text: str) -> str:
     # Extract <|"|>-delimited strings and replace with placeholders
     text = re.sub(r'<\|"\|>(.*?)<\|"\|>', _capture, text, flags=re.DOTALL)
     # Quote bare keys
-    text = re.sub(r"(?<=[{,])(\w+):", r'"\1":', text)
+    text = re.sub(r"(?<=[{,])\s*(\w+)\s*:", r'"\1":', text)
     # Restore captured strings as properly escaped JSON strings
     for i, s in enumerate(strings):
         text = text.replace(f"\x00{i}\x00", json.dumps(s))
