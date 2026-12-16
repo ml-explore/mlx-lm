@@ -91,6 +91,32 @@ class TestTokenizers(unittest.TestCase):
         self.assertIsInstance(tokenizer.detokenizer, NaiveStreamingDetokenizer)
         self.check_tokenizer(tokenizer)
 
+    def test_bpe_detokenizer_keeps_leading_space(self):
+        # Byte-level BPE keeps the space in the token, so a prompt continuation
+        # joins onto the prompt only if the first segment keeps it.
+        repos = [
+            "mlx-community/Qwen1.5-0.5B-Chat-4bit",
+            "mlx-community/Llama-3.2-1B-Instruct-4bit",
+            "mlx-community/Falcon3-7B-Instruct-4bit",
+        ]
+        for repo in repos:
+            tokenizer = load_tokenizer(repo)
+            tokenizer.decode([0, 1, 2])
+            self.assertIsInstance(tokenizer.detokenizer, BPEStreamingDetokenizer)
+            for text in (" Paris", " Paris is the capital.", "  double", " 42"):
+                with self.subTest(tokenizer=repo, text=text):
+                    tokens = tokenizer.encode(text, add_special_tokens=False)
+                    detokenizer = tokenizer.detokenizer
+                    detokenizer.reset()
+                    streamed = ""
+                    for token in tokens:
+                        detokenizer.add_token(token)
+                        streamed += detokenizer.last_segment
+                    detokenizer.finalize()
+                    streamed += detokenizer.last_segment
+                    self.assertEqual(streamed, tokenizer.decode(tokens))
+                    self.assertEqual(detokenizer.text, tokenizer.decode(tokens))
+
     def test_detokenizers_are_independent(self):
         # The batched server keeps one detokenizer per in-flight request.
         tokenizer = load_tokenizer("mlx-community/Llama-3.2-1B-Instruct-4bit")

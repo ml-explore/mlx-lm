@@ -202,8 +202,8 @@ def _byte_decoder():
 class BPEStreamingDetokenizer(StreamingDetokenizer):
     """A streaming detokenizer for OpenAI style BPE models.
 
-    It adds tokens to the text if the next token starts with a space similar to
-    the SPM detokenizer.
+    Byte-level BPE encodes spaces in the token itself, so the text is emitted
+    as is and matches ``tokenizer.decode``.
     """
 
     def __init__(self, tokenizer):
@@ -230,15 +230,6 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
                 barr.extend(bytes(c, "utf-8"))
         return barr.decode("utf-8", "replace")
 
-    def _maybe_trim_space(self, current_text):
-        if len(current_text) == 0:
-            return current_text
-        elif current_text[0] != " ":
-            return current_text
-        elif not self.text:
-            return current_text[1:]
-        return current_text
-
     def add_token(self, token):
         self.tokens.append(token)
         # Undocumented fallback from #418, likely for a padded model vocab.
@@ -252,7 +243,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
         if not text.endswith("\ufffd") and not (
             len(v) == 1 and _byte_decoder().get(v[0]) == 32
         ):
-            self.text += self._maybe_trim_space(text)
+            self.text += text
             self._unflushed = ""
 
     def finalize(self):
@@ -261,7 +252,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
             "utf-8",
             "replace",
         )
-        self.text += self._maybe_trim_space(current_text)
+        self.text += current_text
         self._unflushed = ""
 
 
