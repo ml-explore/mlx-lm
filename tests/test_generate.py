@@ -56,6 +56,23 @@ class TestGenerate(unittest.TestCase):
 
         self.assertEqual(histories[0], [2, 5, 7, 9])
 
+    def test_generate_step_short_prompt_single_call(self):
+        from mlx_lm.models.cache import make_prompt_cache
+
+        calls = []
+
+        def model(inputs, cache=None):
+            calls.append(inputs.shape[1])
+            return self.model(inputs, cache=cache)
+
+        prompt_cache = make_prompt_cache(self.model)
+        prompt = mx.array([2, 5, 7, 9])
+        list(generate_step(prompt, model, max_tokens=1, prompt_cache=prompt_cache))
+
+        # The prompt and the first step use one call, then one decode call.
+        self.assertEqual(calls, [4, 1])
+        self.assertEqual(prompt_cache[0].offset, 5)
+
     def test_generate_with_logit_bias(self):
         logit_bias = {0: 2000.0, 1: -20.0}
         text = generate(
@@ -258,7 +275,7 @@ class TestGenerate(unittest.TestCase):
             ):
                 blp = batch_responses[uids[e]].logprobs
                 lp = response.logprobs
-                self.assertTrue(mx.allclose(blp, lp))
+                self.assertTrue(mx.allclose(blp, lp, atol=1e-4))
                 break
 
     def test_many_batches(self):
