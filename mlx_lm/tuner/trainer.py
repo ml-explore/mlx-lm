@@ -40,6 +40,29 @@ def grad_checkpoint(layer):
     type(layer).__call__ = checkpointed_fn
 
 
+def frozen_prefix(model):
+    """
+    Return the layers before the first layer with trainable parameters, if all
+    of the trainable parameters are in the later layers.
+    """
+    layers = getattr(model, "layers", None)
+    if not isinstance(layers, list):
+        return []
+    counts = [len(tree_flatten(l.trainable_parameters())) for l in layers]
+    start = next((i for i, c in enumerate(counts) if c > 0), 0)
+    if sum(counts[start:]) != len(tree_flatten(model.trainable_parameters())):
+        return []
+    return layers[:start]
+
+
+def _train_mode(model, frozen):
+    model.train()
+    # Gradients do not go through the frozen prefix, so it can use the
+    # inference code path (e.g. kernels with no vjp).
+    for layer in frozen:
+        layer.eval()
+
+
 @dataclass
 class TrainingArgs:
     batch_size: int = field(default=4, metadata={"help": "Minibatch size."})
@@ -81,6 +104,15 @@ class TrainingArgs:
         default=0,
         metadata={
             "help": "Clear the allocator cache between steps if it grows too large."
+        },
+    )
+    frozen_layers_eval: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Run the frozen layers before the first trainable layer in eval "
+                "mode."
+            )
         },
     )
 
@@ -236,6 +268,15 @@ def train(
     if args.grad_checkpoint:
         grad_checkpoint(model.layers[0])
 
+    frozen = []
+    if args.frozen_layers_eval:
+        frozen = frozen_prefix(model)
+        if not frozen:
+            print(
+                "frozen_layers_eval: not applied, the trainable parameters are not "
+                "all in layers after a frozen prefix (e.g. a trainable "
+                "embedding, norm or first layer)."
+            )
     loss_value_and_grad = nn.value_and_grad(model, loss)
 
     grad_accum_steps = args.grad_accumulation_steps
@@ -260,7 +301,7 @@ def train(
 
         return lvalue, toks, grad
 
-    model.train()
+    _train_mode(model, frozen)
     losses = 0
     n_tokens = 0
     steps = 0
@@ -304,7 +345,7 @@ def train(
                         iterate_batches=iterate_batches,
                         progress_callback=advance_val,
                     )
-                model.train()
+                _train_mode(model, frozen)
                 val_time = time.perf_counter() - tic
                 ui.report_val(it, val_loss, val_time)
 

@@ -23,6 +23,7 @@ LoRA (QLoRA).[^qlora] LoRA fine-tuning works with the following model families:
 - [Fuse](#Fuse)
 - [Data](#Data)
 - [Memory Issues](#Memory-Issues)
+- [Speed](#Speed)
 
 ## Run
 
@@ -408,6 +409,20 @@ The above command on an M1 Max with 32 GB runs at about 250
 tokens-per-second, using the MLX Example
 [`wikisql`](https://github.com/ml-explore/mlx-examples/tree/main/lora/data)
 data set.
+
+## Speed
+
+When only the last few layers are trained (a small `num_layers`), the frozen
+layers before them need no gradients. Pass `--frozen-layers-eval` (or set
+`frozen_layers_eval: true` in the config) to run those layers in eval mode.
+This can speed up models whose layers have a slower path in training mode,
+for example hybrid linear attention models like Qwen3.5, which use a faster
+kernel in eval mode. It has little effect on other models, and memory use can
+go either way. The flag only applies when all the trainable parameters are in
+the later layers, otherwise it prints a notice and has no effect. What eval
+mode does is model specific: for example the MoE layers of `dbrx` are slower
+in eval mode. Check the speed and that the loss matches a run without the
+flag on your model.
 
 [^lora]: Refer to the [arXiv paper](https://arxiv.org/abs/2106.09685) for more details on LoRA.
 

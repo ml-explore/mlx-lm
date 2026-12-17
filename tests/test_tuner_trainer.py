@@ -1,10 +1,13 @@
 # Copyright © 2025 Apple Inc.
 
 import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten, tree_map
 
 from mlx_lm.tuner.trainer import iterate_batches
 
@@ -298,6 +301,345 @@ class TestTunerTrainer(unittest.TestCase):
             return model._get_per_layer_inputs(None, x).sum()
 
         mx.eval(mx.grad(loss_fn)(embeddings))
+
+
+def _frozen_prefix_models():
+    from mlx_lm.models import llama, qwen3, qwen3_5, qwen3_moe
+
+    common = dict(
+        hidden_size=64,
+        num_hidden_layers=4,
+        intermediate_size=128,
+        num_attention_heads=4,
+        rms_norm_eps=1e-5,
+        vocab_size=100,
+    )
+    qwen3_args = dict(
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        head_dim=16,
+        tie_word_embeddings=False,
+        rope_theta=10_000.0,
+    )
+    yield "llama", llama.Model(llama.ModelArgs(model_type="llama", **common))
+    yield "qwen3", qwen3.Model(
+        qwen3.ModelArgs(model_type="qwen3", **common, **qwen3_args)
+    )
+    yield "qwen3_moe", qwen3_moe.Model(
+        qwen3_moe.ModelArgs(
+            model_type="qwen3_moe",
+            **common,
+            **qwen3_args,
+            num_experts=4,
+            num_experts_per_tok=2,
+            decoder_sparse_step=1,
+            mlp_only_layers=[],
+            moe_intermediate_size=32,
+            norm_topk_prob=True,
+        )
+    )
+    # Models with other differences between training and eval mode.
+    from mlx_lm.models import dbrx, kimi_k3, plamo3
+
+    yield "plamo3", plamo3.Model(
+        plamo3.ModelArgs(
+            model_type="plamo3",
+            hidden_size=64,
+            num_hidden_layers=4,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            rms_norm_eps=1e-5,
+            vocab_size=100,
+            window_size=8,
+            sliding_window_pattern=2,
+        )
+    )
+    yield "kimi_k3", kimi_k3.Model(
+        kimi_k3.ModelArgs.from_dict(
+            {
+                "model_type": "kimi_k3",
+                "text_config": dict(
+                    model_type="kimi_linear",
+                    vocab_size=100,
+                    hidden_size=64,
+                    num_hidden_layers=4,
+                    num_attention_heads=4,
+                    num_key_value_heads=4,
+                    intermediate_size=128,
+                    rms_norm_eps=1e-5,
+                    linear_attn_config=dict(
+                        num_heads=4,
+                        head_dim=32,
+                        short_conv_kernel_size=4,
+                        kda_layers=[1, 2, 3],
+                    ),
+                    attn_res_block_size=2,
+                    q_lora_rank=32,
+                    kv_lora_rank=32,
+                    qk_nope_head_dim=16,
+                    qk_rope_head_dim=16,
+                    v_head_dim=16,
+                    num_experts=4,
+                    num_experts_per_token=2,
+                    moe_intermediate_size=32,
+                    first_k_dense_replace=1,
+                ),
+            }
+        )
+    )
+    # The training step does not compile for dbrx, with or without the flag.
+    yield "dbrx", dbrx.Model(
+        dbrx.ModelArgs(
+            model_type="dbrx",
+            d_model=64,
+            ffn_config={"ffn_hidden_size": 128, "moe_num_experts": 4, "moe_top_k": 2},
+            attn_config={"kv_n_heads": 2, "clip_qkv": 8.0, "rope_theta": 10_000},
+            n_layers=4,
+            n_heads=4,
+            vocab_size=100,
+        )
+    )
+    # Linear attention head sizes of 32 select the Metal kernel in eval mode.
+    yield "qwen3_5", qwen3_5.Model(
+        qwen3_5.ModelArgs.from_dict(
+            {
+                "model_type": "qwen3_5",
+                "text_config": dict(
+                    model_type="qwen3_5",
+                    **common,
+                    num_key_value_heads=2,
+                    head_dim=16,
+                    linear_num_value_heads=4,
+                    linear_num_key_heads=2,
+                    linear_key_head_dim=32,
+                    linear_value_head_dim=32,
+                    full_attention_interval=2,
+                ),
+            }
+        )
+    )
+
+
+class TestFrozenPrefix(unittest.TestCase):
+    def setUp(self):
+        mx.random.seed(0)
+
+    def _lora(self, model, num_layers=2, dropout=0.0):
+        from mlx_lm.tuner.utils import linear_to_lora_layers
+
+        model.set_dtype(mx.float32)
+        model.freeze()
+        config = {"rank": 4, "scale": 10.0, "dropout": dropout}
+        if model.model_type == "kimi_k3":
+            # The attention residual projections read their weight directly.
+            config["keys"] = [
+                "self_attn.qkv_proj",
+                "self_attn.o_proj",
+                "self_attn.q_a_proj",
+                "self_attn.q_b_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ]
+        linear_to_lora_layers(model, num_layers, config)
+        # Nonzero LoRA outputs so that the gradients of all LoRA weights are nonzero.
+        model.update(
+            tree_map(
+                lambda p: 0.1 * mx.random.normal(p.shape), model.trainable_parameters()
+            )
+        )
+        model.train()
+        return model
+
+    def _llama(self, num_layers):
+        from mlx_lm.models import llama
+
+        args = llama.ModelArgs(
+            model_type="llama",
+            hidden_size=32,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=100,
+        )
+        return self._lora(llama.Model(args), num_layers)
+
+    def assertClose(self, a, b, tol, msg=None):
+        # The Metal linear attention kernel rounds differently than the ops.
+        err = mx.abs(a - b).max().item()
+        self.assertLessEqual(err, tol * mx.abs(a).max().item(), msg)
+
+    @contextmanager
+    def _count_kernel_calls(self):
+        import mlx_lm.layers.recurrent as recurrent
+
+        kernel = recurrent.gated_delta_kernel
+        calls = []
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return kernel(*args, **kwargs)
+
+        with patch.object(recurrent, "gated_delta_kernel", counted):
+            yield calls
+
+    def test_frozen_prefix(self):
+        from mlx_lm.tuner.trainer import frozen_prefix
+
+        for num_layers in (1, 2, 3, 4):
+            m = self._llama(num_layers)
+            self.assertEqual(frozen_prefix(m), m.layers[: 4 - num_layers])
+
+        # A trainable parameter in the prefix or outside of the layers.
+        for unfreeze in (
+            lambda m: m.layers[0].input_layernorm.unfreeze(),
+            lambda m: m.layers[0].unfreeze(),
+            lambda m: m.model.embed_tokens.unfreeze(),
+            lambda m: m.model.norm.unfreeze(),
+        ):
+            m = self._llama(2)
+            unfreeze(m)
+            self.assertEqual(frozen_prefix(m), [])
+        m = self._llama(2)
+        m.freeze()
+        self.assertEqual(frozen_prefix(m), [])
+
+    def test_loss_and_grads(self):
+        from mlx_lm.tuner.trainer import _train_mode, default_loss, frozen_prefix
+
+        tokens = mx.random.randint(0, 100, (2, 33))
+        batch = (tokens, mx.array([[0, 32], [4, 20]]))
+        for name, model in _frozen_prefix_models():
+            with self.subTest(model=name):
+                model = self._lora(model)
+                loss_fn = nn.value_and_grad(model, default_loss)
+                (loss, ntoks), grads = loss_fn(model, *batch)
+
+                frozen = frozen_prefix(model)
+                self.assertEqual(len(frozen), 2)
+                _train_mode(model, frozen)
+                with self._count_kernel_calls() as calls:
+                    (e_loss, e_ntoks), e_grads = loss_fn(model, *batch)
+                if name == "qwen3_5" and mx.metal.is_available():
+                    # One frozen GatedDeltaNet layer runs the Metal kernel.
+                    self.assertEqual(len(calls), 1)
+
+                self.assertEqual(ntoks.item(), e_ntoks.item())
+                self.assertClose(loss, e_loss, 1e-4)
+                grads, e_grads = tree_flatten(grads), tree_flatten(e_grads)
+                self.assertEqual([k for k, _ in grads], [k for k, _ in e_grads])
+                for (k, g), (_, e_g) in zip(grads, e_grads):
+                    self.assertGreater(mx.abs(g).max().item(), 0, k)
+                    self.assertClose(g, e_g, 1e-3, k)
+
+    def test_flag_off_and_fallback(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+
+        import mlx.optimizers as optim
+
+        from mlx_lm.tuner import trainer
+
+        self.assertFalse(trainer.TrainingArgs().frozen_layers_eval)
+        data = [(list(range(1, 31)), 0)] * 2
+
+        def run(model, flag):
+            with (
+                tempfile.TemporaryDirectory() as path,
+                patch.object(trainer, "_train_mode", wraps=trainer._train_mode) as tm,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                args = trainer.TrainingArgs(
+                    batch_size=1,
+                    iters=1,
+                    val_batches=1,
+                    steps_per_eval=100,
+                    adapter_file=f"{path}/adapters.safetensors",
+                    frozen_layers_eval=flag,
+                )
+                trainer.train(model, optim.SGD(learning_rate=0.01), data, data, args)
+            return tm, out.getvalue()
+
+        # Off: no prefix is passed and no notice is printed.
+        model = self._llama(2)
+        tm, out = run(model, False)
+        self.assertEqual(tm.call_args.args[1], [])
+        self.assertNotIn("frozen_layers_eval", out)
+        self.assertTrue(all(l.training for l in model.layers))
+
+        # On, with the condition holding: the prefix is in eval mode.
+        model = self._llama(2)
+        tm, out = run(model, True)
+        self.assertEqual(len(tm.call_args.args[1]), 2)
+        self.assertNotIn("frozen_layers_eval", out)
+        self.assertEqual([l.training for l in model.layers], [False] * 2 + [True] * 2)
+
+        # On, with a trainable parameter in the prefix: notice and no change.
+        model = self._llama(2)
+        model.layers[0].input_layernorm.unfreeze()
+        tm, out = run(model, True)
+        self.assertEqual(tm.call_args.args[1], [])
+        self.assertEqual(out.count("frozen_layers_eval"), 1)
+        self.assertTrue(all(l.training for l in model.layers))
+
+    def test_train(self):
+        import tempfile
+
+        import mlx.optimizers as optim
+
+        from mlx_lm.tuner import trainer
+
+        # Two lengths, so that the compiled step traces two shapes.
+        data = [(list(range(1, 31 + 30 * (i % 2))), 0) for i in range(4)]
+        for checkpoint in (False, True):
+            for name, model in _frozen_prefix_models():
+                if name == "dbrx":
+                    continue
+                with self.subTest(model=name, grad_checkpoint=checkpoint):
+                    model = self._lora(model, dropout=0.1)
+                    weights = model.trainable_parameters()
+                    layer_call = type(model.layers[0]).__call__
+                    results = []
+                    for flag in (False, True):
+                        prefix = trainer.frozen_prefix if flag else lambda m: []
+                        model.update(weights)
+                        np.random.seed(0)
+                        mx.random.seed(0)
+                        with (
+                            tempfile.TemporaryDirectory() as path,
+                            self._count_kernel_calls() as calls,
+                        ):
+                            args = trainer.TrainingArgs(
+                                batch_size=1,
+                                iters=4,
+                                val_batches=1,
+                                steps_per_eval=2,
+                                steps_per_report=4,
+                                adapter_file=f"{path}/adapters.safetensors",
+                                grad_checkpoint=checkpoint,
+                                grad_accumulation_steps=1 + checkpoint,
+                                frozen_layers_eval=flag,
+                            )
+                            trainer.train(
+                                model, optim.SGD(learning_rate=0.01), data, data, args
+                            )
+                        type(model.layers[0]).__call__ = layer_call
+                        self.assertEqual(
+                            [l.training for l in model.layers],
+                            [len(prefix(model)) <= i for i in range(4)],
+                        )
+                        results.append(tree_flatten(model.trainable_parameters()))
+                    if name == "qwen3_5" and mx.metal.is_available():
+                        self.assertGreater(len(calls), 0)
+
+                    initial = dict(tree_flatten(weights))
+                    for (k, a), (_, b) in zip(*results):
+                        self.assertFalse(mx.array_equal(a, initial[k]), k)
+                        self.assertClose(a, b, 1e-3, k)
 
 
 if __name__ == "__main__":

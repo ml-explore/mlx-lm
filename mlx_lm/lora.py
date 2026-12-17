@@ -72,6 +72,7 @@ CONFIG_DEFAULTS = {
     "max_seq_length": 2048,
     "config": None,
     "grad_checkpoint": False,
+    "frozen_layers_eval": False,
     "grad_accumulation_steps": 1,
     "clear_cache_threshold": 0,
     "lr_schedule": None,
@@ -197,6 +198,15 @@ def build_parser():
         default=None,
     )
     parser.add_argument(
+        "--frozen-layers-eval",
+        action="store_true",
+        help=(
+            "Run the frozen layers before the first trainable layer in eval "
+            "mode (see LORA.md)."
+        ),
+        default=None,
+    )
+    parser.add_argument(
         "--clear-cache-threshold",
         type=_parse_size,
         default=0,
@@ -284,6 +294,7 @@ def train_model(
         adapter_file=adapter_file,
         max_seq_length=args.max_seq_length,
         grad_checkpoint=args.grad_checkpoint,
+        frozen_layers_eval=args.frozen_layers_eval,
         grad_accumulation_steps=args.grad_accumulation_steps,
         clear_cache_threshold=args.clear_cache_threshold,
     )
