@@ -50,6 +50,7 @@ from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
     _parse_size,
+    add_eager_dispatch_argument,
     load,
     maybe_set_recommended_wired_limit,
     sharded_load,
@@ -447,6 +448,7 @@ class ModelProvider:
                 return_config=True,
                 tokenizer_config=self._tokenizer_config,
                 trust_remote_code=self.cli_args.trust_remote_code,
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
         else:
             model, tokenizer, config = load(
@@ -455,6 +457,7 @@ class ModelProvider:
                 tokenizer_config=self._tokenizer_config,
                 return_config=True,
                 trust_remote_code=self.cli_args.trust_remote_code,
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
 
         # Use the default chat template if needed
@@ -465,7 +468,10 @@ class ModelProvider:
         # Load the draft model for speculative decoding
         draft_model = None
         if draft_model_path is not None:
-            draft_model, draft_tokenizer = load(draft_model_path)
+            draft_model, draft_tokenizer = load(
+                draft_model_path,
+                eager_dispatch=self.cli_args.eager_dispatch,
+            )
             if draft_tokenizer.vocab_size != tokenizer.vocab_size:
                 logging.warning(
                     "Draft model tokenizer does not match model tokenizer. "
@@ -1965,6 +1971,7 @@ def main():
         help="Number of tokens to draft when using speculative decoding.",
         default=3,
     )
+    add_eager_dispatch_argument(parser)
     parser.add_argument(
         "--trust-remote-code",
         action="store_true",

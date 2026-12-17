@@ -7,7 +7,7 @@ import mlx.core as mx
 
 from mlx_lm import batch_generate, load, stream_generate
 from mlx_lm.generate import DEFAULT_MODEL
-from mlx_lm.utils import sharded_load
+from mlx_lm.utils import add_eager_dispatch_argument, sharded_load
 
 
 def setup_arg_parser():
@@ -78,6 +78,7 @@ def setup_arg_parser():
         action="store_true",
         help="Enable trusting remote code for tokenizer/model loading.",
     )
+    add_eager_dispatch_argument(parser)
     return parser
 
 
@@ -104,6 +105,7 @@ def main():
             tensor_group,
             return_config=True,
             trust_remote_code=args.trust_remote_code,
+            eager_dispatch=args.eager_dispatch,
         )
     else:
         model, tokenizer, config = load(
@@ -112,6 +114,7 @@ def main():
             tokenizer_config={"trust_remote_code": True},
             model_config={"quantize_activations": args.quantize_activations},
             trust_remote_code=args.trust_remote_code,
+            eager_dispatch=args.eager_dispatch,
         )
 
     # Empty to avoid early stopping

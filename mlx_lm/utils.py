@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import argparse
 import copy
 import glob
 import importlib
@@ -10,6 +11,7 @@ import os
 import re
 import resource
 import shutil
+import warnings
 from decimal import Decimal
 from pathlib import Path
 from textwrap import dedent
@@ -575,6 +577,200 @@ def load_model(
     return model, config
 
 
+# Steps of this many tokens (B x L) or fewer send each layer early: decode,
+# speculative verify steps and small batches.
+EAGER_DISPATCH_MAX_TOKENS = 32
+# Eager dispatch when load() or a command line does not choose (eager_dispatch=None).
+EAGER_DISPATCH_ON_START = False
+EAGER_DISPATCH_HELP = (
+    "Send each layer's output to the GPU early in steps of "
+    f"{EAGER_DISPATCH_MAX_TOKENS} tokens or fewer (decode). Each layer first "
+    "waits for the output of the layer two places after it in the step before. "
+    f"Default: {'on' if EAGER_DISPATCH_ON_START else 'off'}."
+)
+
+
+def add_eager_dispatch_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--eager-dispatch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=EAGER_DISPATCH_HELP,
+    )
+
+
+_EAGER_CLASSES = {}
+_EAGER_MODEL_CLASSES = {}
+_TRANSFORM_ERRORS = (
+    "[eval] Attempting to eval an array during function transformations",
+    "[async_eval] Not allowed inside a graph transformation",
+)
+
+
+# The model and its layers share this object.
+# It stores the step counter, step size (small) and warning flags.
+class _EagerState:
+    __slots__ = ("step", "small", "check_done", "send_skipped", "layer_called")
+
+    def __init__(self):
+        self.step = 0
+        self.small = False
+        self.check_done = False
+        self.send_skipped = False
+        self.layer_called = False
+
+
+def _first_array(args, kwargs):
+    if args:
+        return args[0]
+    return next((v for v in kwargs.values() if isinstance(v, mx.array)), None)
+
+
+# The input of the model: input_embedding if given, otherwise the first array.
+def _model_input(args, kwargs):
+    embeddings = kwargs.get("input_embeddings")
+    if isinstance(embeddings, mx.array):
+        return embeddings
+    return _first_array(args, kwargs)
+
+
+def _is_small(x, max_tokens: int) -> bool:
+    return (
+        isinstance(x, mx.array) and x.ndim > 1 and x.shape[0] * x.shape[1] <= max_tokens
+    )
+
+
+def _eager_class(cls: type, max_tokens: int) -> type:
+    if (cls, max_tokens) not in _EAGER_CLASSES:
+
+        def __call__(self, *args, **kwargs):
+            state = self.__dict__.get("_eager_state")
+            # Eager dispatch only for small steps: B x L of the input <= max_tokens.
+            if state is not None:
+                small = state.small
+            else:
+                small = _is_small(_first_array(args, kwargs), max_tokens)
+            # Each layer keeps its last output and the link to the layer it waits for
+            # in its own __dict__: an array attribute would become a parameter.
+            step = None if state is None else state.step
+            if state is not None:
+                state.layer_called = True
+            prev = self.__dict__.pop("_eager_prev", None)
+            made = self.__dict__.get("_eager_made")
+            nxt = self.__dict__.get("_eager_next")
+            if nxt is not None:
+                prev = nxt.__dict__.get("_eager_prev")
+                made = nxt.__dict__.get("_eager_made")
+
+            # We check if we wait.
+            if small and prev is not None and (step is None or made != step):
+                try:
+                    # Wait for layer i+2 of the step before, so the update of
+                    # this layer's KV cache writes in place instead of copying.
+                    mx.eval(prev)
+                except ValueError as e:
+                    if not str(e).startswith(_TRANSFORM_ERRORS):
+                        raise
+            out = cls.__call__(self, *args, **kwargs)
+
+            # We check if we send, and save the hidden state for the next step's wait.
+            if small:
+                try:
+                    mx.async_eval(out)
+                except ValueError as e:
+                    # mx.compile, grad and vmap do not allow async_eval: skip the send.
+                    if not str(e).startswith(_TRANSFORM_ERRORS):
+                        raise
+                    if state is not None:
+                        state.send_skipped = True
+                    return out
+                hidden = out
+                if not isinstance(out, mx.array):
+                    hidden = next(
+                        (v for _, v in tree_flatten(out) if isinstance(v, mx.array)),
+                        None,
+                    )
+                if hidden is not None:
+                    self.__dict__["_eager_prev"] = hidden
+                    self.__dict__["_eager_made"] = step
+            return out
+
+        _EAGER_CLASSES[cls, max_tokens] = type(
+            cls.__name__, (cls,), {"__call__": __call__, "_eager_base": cls}
+        )
+    return _EAGER_CLASSES[cls, max_tokens]
+
+
+# This class counts the steps. It adds 1 for each model call.
+# In case of looped models, we can tell the output of this step
+# from the output of the step before.
+def _eager_model_class(cls: type, max_tokens: int) -> type:
+    if (cls, max_tokens) not in _EAGER_MODEL_CLASSES:
+
+        def __call__(self, *args, **kwargs):
+            state = self.__dict__["_eager_state"]
+            state.step += 1
+            state.send_skipped = state.layer_called = False
+            state.small = _is_small(_model_input(args, kwargs), max_tokens)
+            out = cls.__call__(self, *args, **kwargs)
+            if not state.check_done and not state.send_skipped and state.small:
+                state.check_done = True
+                if not state.layer_called:
+                    warnings.warn(
+                        f"Eager dispatch is on, but {cls.__name__} does not call "
+                        "its layers, so it runs without eager dispatch.",
+                        stacklevel=2,
+                    )
+            return out
+
+        __call__.__wrapped__ = cls.__call__
+
+        _EAGER_MODEL_CLASSES[cls, max_tokens] = type(
+            cls.__name__, (cls,), {"__call__": __call__, "_eager_base": cls}
+        )
+    return _EAGER_MODEL_CLASSES[cls, max_tokens]
+
+
+def set_eager_dispatch(
+    model: nn.Module, enabled: bool, max_tokens: int = EAGER_DISPATCH_MAX_TOKENS
+) -> None:
+    """Turn eager dispatch on or off for ``model``.
+
+    On: each layer's output is sent to the GPU as soon as the layer is built,
+    in steps of ``max_tokens`` tokens or fewer (B x L): decode, speculative
+    verify steps and small batches; prefill runs as before. Before a layer
+    sends again, it waits for the output of the layer two places after it in
+    the step before (the last layer, for the last two layers), so the update
+    of its KV cache writes in place. Off: the model and its layers get their
+    original classes back. Calling it again with the same value changes nothing.
+
+    The steps are counted in ``model.__call__``, and the size of a step (B x L) is
+    taken from the model's input there: call the model itself, not an inner module
+    such as ``model.model``, or the layers do not wait.
+    """
+    # Models without a list of layers run as stock.
+    layers = getattr(model, "layers", None) or []
+    if not layers:
+        return
+    base = getattr(type(model), "_eager_base", type(model))
+    model.__class__ = _eager_model_class(base, max_tokens) if enabled else base
+    state = _EagerState()
+    model.__dict__["_eager_state"] = state
+    last = len(layers) - 1
+    for i, layer in enumerate(layers):
+        base = getattr(type(layer), "_eager_base", type(layer))
+        layer.__class__ = _eager_class(base, max_tokens) if enabled else base
+        # Saved outputs and links of an earlier setting are not used again.
+        for key in ("_eager_prev", "_eager_made", "_eager_next", "_eager_state"):
+            layer.__dict__.pop(key, None)
+        if enabled:
+            layer.__dict__["_eager_state"] = state
+            if i < last:
+                layer.__dict__["_eager_next"] = layers[min(i + 2, last)]
+    if not enabled:
+        model.__dict__.pop("_eager_state", None)
+
+
 def load_adapters(model: nn.Module, adapter_path: str) -> nn.Module:
     from .tuner.utils import load_adapters as _load_adapters
 
@@ -643,6 +839,7 @@ def load(
     return_config: bool = False,
     revision: Optional[str] = None,
     trust_remote_code: bool = False,
+    eager_dispatch: Optional[bool] = None,
 ) -> Union[
     Tuple[nn.Module, TokenizerWrapper],
     Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]],
@@ -666,6 +863,11 @@ def load(
         trust_remote_code (bool): If ``True``, allow loading models that require
             executing a custom Python file specified in their config.
             Default: ``False``.
+        eager_dispatch (bool, optional): If ``True``, steps of
+            ``EAGER_DISPATCH_MAX_TOKENS`` tokens or fewer (decode) send layer outputs
+            to the GPU while the next layers are built; each layer first waits for
+            the output of the layer two places after it in the step before.
+            Default: ``None``, which uses ``EAGER_DISPATCH_ON_START``.
     Returns:
         Union[Tuple[nn.Module, TokenizerWrapper], Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]]]:
             A tuple containing the loaded model, tokenizer and, if requested, the model config.
@@ -685,6 +887,10 @@ def load(
     if adapter_path is not None:
         model = load_adapters(model, adapter_path)
         model.eval()
+    if eager_dispatch is None:
+        eager_dispatch = EAGER_DISPATCH_ON_START
+    if eager_dispatch:
+        set_eager_dispatch(model, True)
     tokenizer = load_tokenizer(
         model_path,
         tokenizer_config,
@@ -706,6 +912,7 @@ def sharded_load(
     *,
     tokenizer_config: Optional[Dict[str, Any]] = None,
     trust_remote_code: bool = False,
+    eager_dispatch: Optional[bool] = None,
 ):
     # Get model path with everything but weight safetensors
     model_path = _download(
@@ -803,6 +1010,10 @@ def sharded_load(
 
     # Synchronize processes to avoid timeout
     mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
+    if eager_dispatch is None:
+        eager_dispatch = EAGER_DISPATCH_ON_START
+    if eager_dispatch:
+        set_eager_dispatch(model, True)
     if return_config:
         return model, tokenizer, config
     else:

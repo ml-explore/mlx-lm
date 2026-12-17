@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,6 +43,205 @@ class TestUtils(unittest.TestCase):
         p1 = model.layers[0].mlp.up_proj.weight
         p2 = model_lazy.layers[0].mlp.up_proj.weight
         self.assertTrue(mx.allclose(p1, p2))
+
+    def test_eager_dispatch(self):
+        import importlib
+
+        from mlx_lm.models import qwen2
+        from mlx_lm.models.cache import make_prompt_cache
+        from mlx_lm.models.qwen2.layers import TransformerBlock
+        from mlx_lm.tuner.trainer import grad_checkpoint
+
+        args = qwen2.ModelArgs(
+            model_type="qwen2",
+            hidden_size=32,
+            num_hidden_layers=8,
+            intermediate_size=64,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=100,
+            num_key_value_heads=4,
+        )
+        model = qwen2.Model(args)
+        x = mx.array([[1, 2, 3, 4]])
+
+        def run():
+            cache = make_prompt_cache(model)
+            return [model(x, cache=cache), model(x[:, :1], cache=cache)]
+
+        loss = lambda m, x: m(x).sum()
+
+        # Running with eager dispatch off - reference.
+        ref = run()
+        ref_out = model(x[:, :1])
+        ref_loss, ref_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
+
+        # Running with eager dispatch on.
+        utils.set_eager_dispatch(model, True)
+        eager_run = run()
+
+        # 1. Comparing the reference output to the eager dispatch on output.
+        self.assertTrue(mx.array_equal(ref[0], eager_run[0]))
+        self.assertTrue(mx.array_equal(ref[1], eager_run[1]))
+
+        # 2. Verifying the training skips the eager dispatch and is not impacted.
+        eager_loss, eager_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
+        self.assertTrue(mx.array_equal(ref_loss, eager_loss))
+        flat = lambda g: mx.concatenate([v.flatten() for _, v in tree_flatten(g)])
+        self.assertTrue(mx.array_equal(flat(ref_grads), flat(eager_grads)))
+
+        # 3. mx.compile gives the same output with and without eager dispatch.
+        self.assertTrue(mx.array_equal(mx.compile(model)(x[:, :1]), ref_out))
+
+        # 4. Testing the eager dispatch token limit.
+        layer = nn.Linear(8, 8)
+        layer.__class__ = utils._eager_class(nn.Linear, max_tokens=32)
+        with unittest.mock.patch("mlx.core.async_eval") as send:
+            # B x L = 1 x 32 = 32 tokens, at the limit (32), so we expect it to send.
+            layer(mx.zeros((1, 32, 4, 8)))
+            self.assertEqual(send.call_count, 1)
+
+            send.reset_mock()
+            # B x L = 1 x 33 = 33 tokens, above the limit (32), so we expect no send.
+            layer(mx.zeros((1, 33, 4, 8)))
+            self.assertEqual(send.call_count, 0)
+
+        # 5. In a 1-token step of the model, each layer sends once.
+        with unittest.mock.patch("mlx.core.async_eval") as send:
+            with unittest.mock.patch("mlx.core.eval") as wait:
+                model(x[:, :1])
+                self.assertEqual(send.call_count, len(model.layers))
+                # No saved outputs (grad and compile removed them), so no waits.
+                self.assertEqual(wait.call_count, 0)
+                # Saving the current step's layer outputs.
+                saved = [l.__dict__["_eager_prev"] for l in model.layers]
+                # Each layer waits for layer i+2 of the step before
+                # (the last two layers wait for the last layer).
+                model(x[:, :1])
+                # Total send count is 2x#layers for the 2 steps.
+                self.assertEqual(send.call_count, 2 * len(model.layers))
+                # The #waits is exactly the #layers.
+                self.assertEqual(wait.call_count, len(model.layers))
+                waited = [c.args[0] for c in wait.call_args_list]
+                expected = saved[2:] + saved[-1:] * 2
+                self.assertEqual(len(waited), len(expected))
+                for i in range(len(expected)):
+                    self.assertIs(waited[i], expected[i])
+
+        # 6. load(..., eager_dispatch=True) wraps a real model: one send per layer.
+        hf_model, _ = utils.load(HF_MODEL_PATH, eager_dispatch=True)
+        with unittest.mock.patch("mlx.core.async_eval") as send:
+            hf_model(mx.array([[1]]))
+            self.assertEqual(send.call_count, len(hf_model.layers))
+
+        # 7. The benchmark, chat and generate parsers accept --eager-dispatch.
+        for name in ("benchmark", "chat", "generate"):
+            parser = importlib.import_module(f"mlx_lm.{name}").setup_arg_parser()
+            self.assertTrue(parser.parse_args(["--eager-dispatch"]).eager_dispatch)
+
+        # 8. In case of layers returning more than a single output,
+        #    we verify the wait gets the first array in it.
+        class TupleLayer(nn.Module):
+            def __call__(self, h, cache=None):
+                return h * 2, (h, h), 0
+
+        tuple_layer = TupleLayer()
+        tuple_layer.__class__ = utils._eager_class(TupleLayer, max_tokens=32)
+        h = mx.ones((1, 1, 8))
+        with unittest.mock.patch("mlx.core.eval") as wait:
+            first = tuple_layer(h)
+            tuple_layer(h)
+            self.assertEqual(wait.call_count, 1)
+            self.assertIs(wait.call_args.args[0], first[0])
+
+        # 9. When eager dispatch is on the grad_checkpoint modifies the
+        #    layer's own class, so the checkpoint stays when eager
+        #    dispatch is toggled off.
+        original = TransformerBlock.__call__
+        try:
+            # Eager dispatch is on (starting from check 1).
+            grad_checkpoint(model.layers[0])
+            self.assertIsNot(TransformerBlock.__call__, original)
+            # Eager dispatch is off.
+            utils.set_eager_dispatch(model, False)
+            self.assertIsNot(type(model.layers[0]).__call__, original)
+        finally:
+            TransformerBlock.__call__ = original
+
+        # 10. Verifying the model still accepts input_embeddings with eager dispatch on.
+        utils.set_eager_dispatch(model, True)
+        self.assertTrue(utils.does_model_support_input_embeddings(model))
+        utils.set_eager_dispatch(model, False)
+
+        # 11. Counting the waits on a small looped model.
+        #     A layer in a loop after the first should not wait
+        #     for an output of an earlier loop in the same step.
+        #     We count the #waits.
+        class Looped(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            @property
+            def layers(self):
+                return self.inner.layers
+
+            def __call__(self, x):
+                h = self.inner.model.embed_tokens(x)
+                for _ in range(2):
+                    for layer in self.layers:
+                        h = layer(h, mask=None, cache=None)
+                return h
+
+        looped = Looped(model)
+        utils.set_eager_dispatch(looped, True)
+        with unittest.mock.patch("mlx.core.eval") as wait:
+            looped(x[:, :1])
+            looped(x[:, :1])
+            self.assertEqual(wait.call_count, len(model.layers))
+        utils.set_eager_dispatch(looped, False)
+        self.assertIs(type(looped), Looped)
+
+        # 12. Step size comes from the model's input, not from a layer's input:
+        #     For example, gemma3n gives its layers (4, B, L, D)
+        #     hidden states (4 AltUp streams).
+        class AltUpLayer(nn.Module):
+            def __call__(self, h, mask=None, cache=None):
+                return h * 2
+
+        class AltUpModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = [AltUpLayer() for _ in range(4)]
+
+            def __call__(self, inputs):
+                h = mx.ones((4, *inputs.shape, 8))
+                for layer in self.layers:
+                    h = layer(h)
+                return h
+
+        altup = AltUpModel()
+        utils.set_eager_dispatch(altup, True)
+        for shape, sends in (((1, 64), 0), ((1, 1), 4), ((9, 1), 4)):
+            with unittest.mock.patch("mlx.core.async_eval") as send:
+                altup(mx.zeros(shape, dtype=mx.int32))
+                self.assertEqual(send.call_count, sends)
+
+        # 13. Only a transform error (compile, grad, vmap) makes the code skip the
+        #     wait or the send; any other ValueError from them is raised.
+        utils.set_eager_dispatch(model, True)
+        other = ValueError("other")
+        with unittest.mock.patch("mlx.core.async_eval", side_effect=other):
+            with self.assertRaises(ValueError) as raised:
+                model(x[:, :1])
+        self.assertIs(raised.exception, other)
+        utils.set_eager_dispatch(model, True)
+        model(x[:, :1])
+        with unittest.mock.patch("mlx.core.eval", side_effect=other):
+            with self.assertRaises(ValueError) as raised:
+                model(x[:, :1])
+        self.assertIs(raised.exception, other)
+        utils.set_eager_dispatch(model, False)
 
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid

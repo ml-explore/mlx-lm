@@ -41,6 +41,7 @@ from .processors import load_processor
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
+    add_eager_dispatch_argument,
     does_model_support_input_embeddings,
     load,
     maybe_set_recommended_wired_limit,
@@ -201,6 +202,7 @@ def setup_arg_parser():
         default=None,
         help="A file containing saved KV caches to avoid recomputing them",
     )
+    add_eager_dispatch_argument(parser)
     parser.add_argument(
         "--quantize-activations",
         "-qa",
@@ -2153,6 +2155,7 @@ def main():
         model_config={"quantize_activations": args.quantize_activations},
         return_config=True,
         trust_remote_code=args.trust_remote_code,
+        eager_dispatch=args.eager_dispatch,
     )
     for eos_token in args.extra_eos_token:
         tokenizer.add_eos_token(eos_token)
@@ -2214,7 +2217,9 @@ def main():
         input_embeddings = None
 
     if args.draft_model is not None:
-        draft_model, draft_tokenizer = load(args.draft_model)
+        draft_model, draft_tokenizer = load(
+            args.draft_model, eager_dispatch=args.eager_dispatch
+        )
         if draft_tokenizer.vocab_size != tokenizer.vocab_size:
             raise ValueError("Draft model tokenizer does not match model tokenizer.")
     else:
