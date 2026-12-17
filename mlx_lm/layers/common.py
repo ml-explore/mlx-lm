@@ -88,6 +88,9 @@ class XieLU(nn.Module):
 
 
 class SwiGLU(nn.Module):
+    # The activation in the Metal kernels (kernels/switch_glu_batch.py): SiLU.
+    metal_act = 0
+
     def __init__(self):
         super().__init__()
 
