@@ -9,6 +9,7 @@ from mlx.nn.layers.distributed import sum_gradients
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.glm4_moe.config import ModelArgs
 
 __all__ = [
@@ -65,10 +66,12 @@ class Attention(nn.Module):
             self.q_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
             self.k_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             int(head_dim * args.partial_rotary_factor),
             traditional=False,
             base=args.rope_theta,
+            scaling_config=args.rope_scaling,
+            max_position_embeddings=args.max_position_embeddings,
         )
 
     def __call__(
