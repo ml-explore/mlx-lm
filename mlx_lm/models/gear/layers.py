@@ -1,10 +1,22 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional, Union
+from typing import Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    RawKVCache,
+    RawKVCacheHandle,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.cache import ArraysCache
@@ -78,6 +90,9 @@ class Attention(nn.Module):
         self.head_dim = args.head_dim
         self.scale = args.query_pre_attn_scalar**-0.5
         self.attn_logit_softcapping = args.attn_logit_softcapping
+        self.window = None
+        if args.layer_types[layer_idx] == "sliding_attention":
+            self.window = args.sliding_window
 
         self.q_proj = nn.Linear(
             dim, self.n_heads * self.head_dim, bias=args.attention_bias
@@ -116,8 +131,9 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[Union[mx.array, str]] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | RawKVCacheHandle,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -129,13 +145,9 @@ class Attention(nn.Module):
         keys = self.k_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         if self.attn_logit_softcapping:
             output = _softcap_attention(
@@ -196,10 +208,7 @@ class ConvKVGatedMixer(nn.Module):
         self.k_norm = GearRMSNorm(self.head_dim, eps=args.rms_norm_eps)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[ArraysCache] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
         x = self._apply_mask(x, mask)
@@ -213,8 +222,7 @@ class ConvKVGatedMixer(nn.Module):
 
         key = self._conv(key, self.key_conv, cache, cache_idx=0)
         value = self._conv(value, self.value_conv, cache, cache_idx=1)
-        if cache is not None:
-            cache.advance(L)
+        cache.advance(L)
 
         key = self._expand_kv(key)
         value = self._expand_kv(value)
@@ -234,22 +242,19 @@ class ConvKVGatedMixer(nn.Module):
         cache_idx: int,
     ) -> mx.array:
         n_keep = self.L_cache - 1
-        if cache is not None:
-            state = cache[cache_idx]
-            if state is None:
-                state = mx.zeros((x.shape[0], n_keep, x.shape[-1]), dtype=x.dtype)
-            conv_input = mx.concatenate([state, x], axis=1)
-            if n_keep > 0:
-                if cache.lengths is not None:
-                    ends = mx.clip(cache.lengths, 0, x.shape[1])
-                    positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                    cache[cache_idx] = mx.take_along_axis(conv_input, positions, axis=1)
-                else:
-                    cache[cache_idx] = mx.contiguous(conv_input[:, -n_keep:, :])
+        state = cache[cache_idx]
+        if state is None:
+            state = mx.zeros((x.shape[0], n_keep, x.shape[-1]), dtype=x.dtype)
+        conv_input = mx.concatenate([state, x], axis=1)
+        if n_keep > 0:
+            if cache.lengths is not None:
+                ends = mx.clip(cache.lengths, 0, x.shape[1])
+                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                cache[cache_idx] = mx.take_along_axis(conv_input, positions, axis=1)
             else:
-                cache[cache_idx] = mx.zeros((x.shape[0], 0, x.shape[-1]), dtype=x.dtype)
+                cache[cache_idx] = mx.contiguous(conv_input[:, -n_keep:, :])
         else:
-            conv_input = mx.pad(x, [(0, 0), (n_keep, 0), (0, 0)])
+            cache[cache_idx] = mx.zeros((x.shape[0], 0, x.shape[-1]), dtype=x.dtype)
         return conv(conv_input)
 
     def _expand_kv(self, x: mx.array) -> mx.array:
@@ -319,8 +324,9 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[Union[mx.array, str]] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | RawKVCacheHandle | StateCacheHandle,
     ) -> mx.array:
         residual = x
         h = self.input_layernorm(x)
@@ -334,3 +340,22 @@ class DecoderLayer(nn.Module):
         residual = h
         h = self.mlp(self.pre_feedforward_layernorm(h))
         return residual + self.post_feedforward_layernorm(h)
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        if self.is_attention_layer:
+            attention = self.self_attn
+            # Softcapped attention reads its keys and values itself, so raw.
+            cache_class = RawKVCache if attention.attn_logit_softcapping else KVCache
+            return cache_class(
+                num_heads=attention.n_kv_heads,
+                key_dim=attention.head_dim,
+                dtype=dtype,
+                window=attention.window,
+                token_storage=token_storage,
+            )
+        conv_window = (self.local_mixer.L_cache - 1, self.local_mixer.kv_dim)
+        return StateCache(
+            (ShapeDtype(conv_window, dtype=dtype), ShapeDtype(conv_window, dtype=dtype))
+        )

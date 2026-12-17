@@ -1,11 +1,10 @@
 # Copyright © 2023 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from mlx_lm.cache import Mask, RawKVCache, RawKVCacheHandle, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.models.plamo.config import ModelArgs
@@ -55,8 +54,9 @@ class Attention(nn.Module):
     def __call__(
         self,
         hidden_states: mx.array,
-        attention_mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        attention_mask: Mask | None = None,
+        cache: RawKVCacheHandle,
     ) -> mx.array:
         bsz, q_len, _ = hidden_states.shape
 
@@ -75,13 +75,9 @@ class Attention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            queries = self.rotary_emb(queries, offset=cache.offset)
-            keys = self.rotary_emb(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rotary_emb(queries)
-            keys = self.rotary_emb(keys)
+        queries = self.rotary_emb(queries, offset=cache.offset)
+        keys = self.rotary_emb(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         keys = mx.tile(keys, [1, self.config.n_shared_head, 1, 1])
         values = mx.tile(values, [1, self.config.n_shared_head, 1, 1])
@@ -124,9 +120,10 @@ class PlamoDecoderLayer(nn.Module):
     def __call__(
         self,
         hidden_states: mx.array,
-        attention_mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-    ):
+        *,
+        attention_mask: Mask | None = None,
+        cache: RawKVCacheHandle,
+    ) -> mx.array:
         # from LlamaDecoder
         residual = hidden_states
 
@@ -144,6 +141,16 @@ class PlamoDecoderLayer(nn.Module):
 
         hidden_states = residual + hidden_states_sa + hidden_states_mlp
         return hidden_states
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> RawKVCache:
+        return RawKVCache(
+            num_heads=self.self_attn.k_num_heads,
+            key_dim=self.self_attn.qk_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
 
 
 class PlamoDecoder(nn.Module):

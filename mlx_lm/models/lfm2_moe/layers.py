@@ -1,10 +1,20 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    KVCache,
+    KVCacheHandle,
+    LayerEntry,
+    Mask,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -46,10 +56,7 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -63,13 +70,9 @@ class Attention(nn.Module):
         )
         values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, mask=mask, scale=self.scale
@@ -101,37 +104,31 @@ class ShortConv(nn.Module):
         self.out_proj = nn.Linear(args.hidden_size, args.hidden_size, bias=self.bias)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-    ):
+        self, x: mx.array, *, mask: mx.array | None = None, cache: StateCacheHandle
+    ) -> mx.array:
         BCx = self.in_proj(x)
         B, C, x = mx.split(BCx, 3, axis=-1)
         Bx = B * x
         if mask is not None:
             Bx = mx.where(mask[..., None], Bx, 0)
 
-        if cache is not None:
-            if cache[0] is None:
-                state = mx.zeros(
-                    (Bx.shape[0], self.L_cache - 1, self.args.hidden_size),
-                    dtype=Bx.dtype,
-                )
-            else:
-                state = cache[0]
-            Bx = mx.concatenate([state, Bx], axis=1)
-            n_keep = self.L_cache - 1
-            t = x.shape[1]
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, t)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(Bx, positions, axis=1)
-            else:
-                cache[0] = Bx[:, -n_keep:, :]
-            cache.advance(t)
+        if cache[0] is None:
+            state = mx.zeros(
+                (Bx.shape[0], self.L_cache - 1, self.args.hidden_size),
+                dtype=Bx.dtype,
+            )
         else:
-            Bx = mx.pad(Bx, [(0, 0), (self.L_cache - 1, 0), (0, 0)])
+            state = cache[0]
+        Bx = mx.concatenate([state, Bx], axis=1)
+        n_keep = self.L_cache - 1
+        t = x.shape[1]
+        if cache.lengths is not None:
+            ends = mx.clip(cache.lengths, 0, t)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(Bx, positions, axis=1)
+        else:
+            cache[0] = Bx[:, -n_keep:, :]
+        cache.advance(t)
 
         conv_out = self.conv(Bx)
 
@@ -225,8 +222,9 @@ class Lfm2DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle | StateCacheHandle,
     ) -> mx.array:
 
         if self.is_attention_layer:
@@ -240,3 +238,16 @@ class Lfm2DecoderLayer(nn.Module):
         h = x + r
         out = h + self.feed_forward(self.ffn_norm(h))
         return out
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        if self.is_attention_layer:
+            return KVCache(
+                num_heads=self.self_attn.n_kv_heads,
+                key_dim=self.self_attn.head_dim,
+                dtype=dtype,
+                token_storage=token_storage,
+            )
+        conv_window = (self.conv.L_cache - 1, self.conv.args.hidden_size)
+        return StateCache((ShapeDtype(conv_window, dtype=dtype),))

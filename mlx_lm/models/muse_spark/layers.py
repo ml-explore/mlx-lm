@@ -1,11 +1,10 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any
-
 import mlx.core as mx
 from mlx import nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import precise_swiglu
@@ -52,7 +51,7 @@ class InputScaleRMSNorm(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(self, args: TextArgs, *, use_rope: bool):
+    def __init__(self, args: TextArgs, *, use_rope: bool, use_sliding: bool):
         super().__init__()
 
         dim = args.hidden_size
@@ -75,11 +74,12 @@ class Attention(nn.Module):
         if use_rope:
             self.rope = nn.RoPE(head_dim, traditional=True, base=args.rope_theta)
 
+        self.window = None
+        if use_sliding:
+            self.window = args.sliding_window
+
     def __call__(
-        self,
-        x: mx.array,
-        mask: mx.array | None = None,
-        cache: Any | None = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -95,7 +95,7 @@ class Attention(nn.Module):
         }
         if self.use_rope:
             # Also rotates q and k, at the positions after the cache.
-            offset = cache.offset if cache is not None else 0
+            offset = cache.offset
             queries, keys = qk_norm_rope(
                 qkvg, **norm_args, rope_base=self.rope.base, offset=offset
             )
@@ -108,8 +108,7 @@ class Attention(nn.Module):
         keys = keys.transpose(0, 2, 1, 3)
         values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -234,7 +233,7 @@ class TransformerBlock(nn.Module):
         self.post_norm_eps = args.post_norm_eps
 
         self.input_layernorm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
-        self.self_attn = Attention(args, use_rope=use_rope)
+        self.self_attn = Attention(args, use_rope=use_rope, use_sliding=use_sliding)
         self.pre_feedforward_layernorm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
         self.mlp = MoE(args)
         self.post_feedforward_layernorm = InputScaleRMSNorm(dim, eps=args.post_norm_eps)
@@ -248,14 +247,14 @@ class TransformerBlock(nn.Module):
         self,
         x: mx.array,
         *,
-        mask: mx.array | None = None,
-        cache: Any | None = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
         attn_input: mx.array | None = None,
         next_norm: nn.Module | None = None,
     ) -> tuple[mx.array, mx.array | None]:
         if attn_input is None:
             attn_input = self.input_layernorm(x).astype(mx.bfloat16)
-        r = self.self_attn(attn_input, mask, cache)
+        r = self.self_attn(attn_input, mask=mask, cache=cache)
         h, ffn_input = norm_add_norm(
             r,
             x,
@@ -274,6 +273,22 @@ class TransformerBlock(nn.Module):
             post_weight=self.post_feedforward_layernorm.weight,
             post_eps=self.post_feedforward_layernorm.eps,
             next_norm=next_norm,
+        )
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        # Attention reads bfloat16 inputs whatever the model computes in: the
+        # keys are in the dtype the projection gives those.
+        del dtype
+        (dim,) = self.input_layernorm.weight.shape
+        probe = mx.zeros((1, dim), dtype=mx.bfloat16)
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=self.self_attn.qkvg_proj(probe).dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
         )
 
 

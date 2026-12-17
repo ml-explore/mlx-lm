@@ -1,13 +1,13 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import ModelCacheHandle
 from mlx_lm.models.apertus1p5 import checkpoint
 from mlx_lm.models.apertus1p5.config import ModelArgs
 from mlx_lm.models.apertus.model import ApertusModel
+from mlx_lm.models.base import BaseModel
 
 __all__ = [
     "Apertus1p5Model",
@@ -23,7 +23,7 @@ class Apertus1p5Model(nn.Module):
         self.language_model = ApertusModel(args.text)
 
 
-class Model(nn.Module):
+class Model(BaseModel):
     model_args = ModelArgs
 
     def __init__(self, args: ModelArgs):
@@ -38,12 +38,12 @@ class Model(nn.Module):
             )
 
     def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
+        self, inputs: mx.array, *, cache: ModelCacheHandle | None = None
     ) -> mx.array:
+        if cache is None:
+            cache = self.transient_cache(inputs)
         language_model = self.model.language_model
-        out = language_model(inputs, cache)
+        out = language_model(inputs, cache=cache)
         text = self.args.text
         if text.tie_word_embeddings:
             out = language_model.embed_tokens.as_linear(out)

@@ -1,10 +1,9 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.rope import initialize_rope
@@ -56,8 +55,10 @@ class Olmo3Attention(nn.Module):
         )
 
         if args.layer_types[layer_idx] != "full_attention":
+            self.window = args.sliding_window
             self.rope = nn.RoPE(self.head_dim, traditional=False, base=args.rope_theta)
         else:
+            self.window = None
             self.rope = initialize_rope(
                 self.head_dim,
                 traditional=False,
@@ -67,10 +68,7 @@ class Olmo3Attention(nn.Module):
             )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
         queries = self.q_norm(self.q_proj(x))
@@ -85,13 +83,9 @@ class Olmo3Attention(nn.Module):
             0, 2, 1, 3
         )
 
-        if cache is not None:
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
+        queries = self.rope(queries, offset=cache.offset)
+        keys = self.rope(keys, offset=cache.offset)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -127,13 +121,21 @@ class Olmo3DecoderLayer(nn.Module):
         self.args = args
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        r = self.post_attention_layernorm(self.self_attn(x, mask, cache))
+        r = self.post_attention_layernorm(self.self_attn(x, mask=mask, cache=cache))
         h = x + r
         r = self.post_feedforward_layernorm(self.mlp(h))
         out = h + r
         return out
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.num_key_value_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )

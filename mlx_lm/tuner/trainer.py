@@ -33,11 +33,20 @@ def grad_checkpoint(layer):
     def checkpointed_fn(model, *args, **kwargs):
         def inner_fn(params, *args, **kwargs):
             model.update(params)
+            # mx.checkpoint differentiates every array argument; positions,
+            # token ids and masks have no gradient.
+            args, kwargs = tree_map(_stop_gradient_unless_floating, (args, kwargs))
             return fn(model, *args, **kwargs)
 
         return mx.checkpoint(inner_fn)(model.trainable_parameters(), *args, **kwargs)
 
     type(layer).__call__ = checkpointed_fn
+
+
+def _stop_gradient_unless_floating(x):
+    if isinstance(x, mx.array) and not mx.issubdtype(x.dtype, mx.floating):
+        return mx.stop_gradient(x)
+    return x
 
 
 @dataclass

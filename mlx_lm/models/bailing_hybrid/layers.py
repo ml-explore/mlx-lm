@@ -1,11 +1,20 @@
 # Copyright © 2026 Apple Inc.
 
 import math
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import (
+    LayerEntry,
+    RawKVCache,
+    RawKVCacheHandle,
+    ShapeDtype,
+    StateCache,
+    StateCacheHandle,
+    TokenStorageFactory,
+)
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU
@@ -97,10 +106,7 @@ class MultiLatentAttention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: mx.array | None = None, cache: RawKVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -117,14 +123,13 @@ class MultiLatentAttention(nn.Module):
         k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = self.kv_a_layernorm(compressed_kv)
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         q_pe = self.rope(q_pe, offset)
         k_pe = self.rope(k_pe, offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+        kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
@@ -149,6 +154,18 @@ class MultiLatentAttention(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.dense(output)
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> RawKVCache:
+        """The latent as keys and the rope keys as values."""
+        return RawKVCache(
+            num_heads=1,
+            key_dim=self.kv_lora_rank,
+            value_dim=self.qk_rope_head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
 
 
 class GroupRMSNorm(nn.Module):
@@ -318,9 +335,10 @@ class LinearAttention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        offset: int = 0,
+        *,
+        mask: mx.array | None = None,
+        cache: StateCacheHandle,
+        offset: int | mx.array = 0,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -350,8 +368,6 @@ class LinearAttention(nn.Module):
         queries = self.rope(queries, offset=offset)
         keys = self.rope(keys, offset=offset)
 
-        if cache is None:
-            cache = [None]
         output, cache[0] = recurrent_gla(
             q=queries,
             k=keys,
@@ -367,6 +383,14 @@ class LinearAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         output = self.g_norm(output) * mx.sigmoid(self.g_proj(x))
         return self.dense(output)
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> StateCache:
+        del token_storage
+        del dtype
+        recurrent_state = (self.num_key_value_heads, self.head_dim, self.head_dim)
+        return StateCache((ShapeDtype(recurrent_state, dtype=mx.float32),))
 
     def _get_slopes(self) -> mx.array:
         n = self.num_attention_heads
@@ -499,14 +523,22 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        offset: int = 0,
+        *,
+        mask: mx.array | None = None,
+        cache: RawKVCacheHandle | StateCacheHandle,
+        offset: int | mx.array = 0,
     ) -> mx.array:
         if self.is_global:
-            r = self.attention(self.input_layernorm(x), mask, cache)
+            r = self.attention(self.input_layernorm(x), mask=mask, cache=cache)
         else:
-            r = self.attention(self.input_layernorm(x), mask, cache, offset=offset)
+            r = self.attention(
+                self.input_layernorm(x), mask=mask, cache=cache, offset=offset
+            )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         return h + r
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> LayerEntry:
+        return self.attention.layer_cache(dtype=dtype, token_storage=token_storage)

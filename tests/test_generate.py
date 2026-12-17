@@ -1,12 +1,19 @@
 # Copyright © 2024 Apple Inc.
 
 import concurrent.futures
+import functools
+import importlib
+import os
 import random
+import tempfile
 import unittest
 from typing import List
+from unittest import mock
 
 import mlx.core as mx
 
+from mlx_lm import cache_prompt
+from mlx_lm.cache import DenseTokenStorage, ModelCache, QuantizedEncoding
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -17,9 +24,10 @@ from mlx_lm.generate import (
     speculative_generate_step,
     stream_generate,
 )
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.utils import load
+from tests.test_cache import tiny_llama, tiny_qwen3_next
 
 
 class TestGenerate(unittest.TestCase):
@@ -151,6 +159,9 @@ class TestGenerate(unittest.TestCase):
         class RejectedDraft:
             layers = model.layers
 
+            def create_cache(self, *, token_storage=DenseTokenStorage):
+                return model.create_cache(token_storage=token_storage)
+
             def __call__(self, inputs, cache=None):
                 return model(inputs, cache=cache).at[..., 0].add(1e4)
 
@@ -163,6 +174,140 @@ class TestGenerate(unittest.TestCase):
                     prompt, model, draft, num_draft_tokens=num_draft_tokens, **kwargs
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
+
+    def test_generate_step_with_a_model_cache(self):
+        # Two turns in one ModelCache give the tokens of two turns in the legacy
+        # caches.
+        turns = [
+            mx.array(self.tokenizer.encode("Write a story about Einstein")),
+            mx.array(self.tokenizer.encode(" Now a poem about him.")),
+        ]
+        model_cache = self.model.create_cache()
+        generated = []
+        for prompt_cache in (make_prompt_cache(self.model), model_cache):
+            tokens = []
+            for prompt in turns:
+                for token, _ in generate_step(
+                    prompt, self.model, max_tokens=8, prompt_cache=prompt_cache
+                ):
+                    tokens.append(token)
+            generated.append(tokens)
+
+        self.assertEqual(generated[0], generated[1])
+        # Each turn's prompt and the 8 tokens generated after it.
+        expected_length = sum(len(prompt) + 8 for prompt in turns)
+        self.assertEqual(model_cache.lengths, (expected_length,))
+
+    def test_speculative_with_model_caches(self):
+        model = self.model
+
+        # Always proposes token 0, so the model rejects the drafts and both
+        # caches roll back.
+        class RejectedDraft:
+            def __call__(self, inputs, cache=None):
+                return model(inputs, cache=cache).at[..., 0].add(1e4)
+
+        prompt = mx.array(self.tokenizer.encode("Write a story about Einstein"))
+        expected = [t for t, _ in generate_step(prompt, model, max_tokens=16)]
+        for draft in [model, RejectedDraft()]:
+            for num_draft_tokens in [0, 2]:
+                token_storage = functools.partial(
+                    DenseTokenStorage, max_rollback=num_draft_tokens
+                )
+                gen = speculative_generate_step(
+                    prompt,
+                    model,
+                    draft,
+                    num_draft_tokens=num_draft_tokens,
+                    max_tokens=16,
+                    prompt_cache=model.create_cache(token_storage=token_storage),
+                    draft_cache=model.create_cache(token_storage=token_storage),
+                )
+                self.assertEqual([t for t, _, _ in gen], expected)
+
+    def test_speculative_refuses_a_cache_that_cannot_roll_back(self):
+        # Refused before the first forward: a state can't roll back yet.
+        model = tiny_qwen3_next()
+        gen = speculative_generate_step(
+            mx.array([1, 2, 3]),
+            model,
+            model,
+            num_draft_tokens=2,
+            prompt_cache=model.create_cache(),
+        )
+        with self.assertRaises(ValueError):
+            next(gen)
+
+    def test_speculative_draft_rolls_back_one_fewer(self):
+        # A drafter whose window holds one draft token fewer still fits.
+        mx.random.seed(0)
+        model = tiny_llama(sliding_window=4)
+        draft = tiny_llama(sliding_window=2)
+        mx.eval(model.parameters(), draft.parameters())
+        prompt = mx.array([1, 2, 3, 4, 5])
+
+        expected = [t for t, _ in generate_step(prompt, model, max_tokens=8)]
+        gen = speculative_generate_step(
+            prompt, model, draft, num_draft_tokens=3, max_tokens=8
+        )
+        self.assertEqual([t for t, _, _ in gen], expected)
+
+    def test_model_cache_refusals(self):
+        prompt = mx.array([1, 2, 3])
+        two_sequences = self.model.create_cache()
+        two_sequences.allocate_sequence()
+        two_sequences.allocate_sequence()
+
+        def holding_prompt() -> ModelCache:
+            cache = self.model.create_cache()
+            cache.allocate_sequence()
+            self.model(prompt[None], cache=cache.allocate_tokens(num_tokens=3))
+            return cache
+
+        refused = [
+            # Options a given cache has from its token storage.
+            generate_step(
+                prompt, self.model, prompt_cache=self.model.create_cache(), kv_bits=4
+            ),
+            generate_step(
+                prompt,
+                self.model,
+                prompt_cache=self.model.create_cache(),
+                max_kv_size=64,
+            ),
+            speculative_generate_step(
+                prompt,
+                self.model,
+                self.model,
+                draft_cache=self.model.create_cache(),
+                kv_bits=4,
+            ),
+            # Generation continues one sequence.
+            generate_step(prompt, self.model, prompt_cache=two_sequences),
+            # A legacy list holds both models' caches.
+            speculative_generate_step(
+                prompt,
+                self.model,
+                self.model,
+                prompt_cache=make_prompt_cache(self.model)
+                + make_prompt_cache(self.model),
+                draft_cache=self.model.create_cache(),
+            ),
+            # Both models' caches hold the same tokens.
+            speculative_generate_step(
+                prompt,
+                self.model,
+                self.model,
+                prompt_cache=holding_prompt(),
+                draft_cache=self.model.create_cache(),
+            ),
+            speculative_generate_step(
+                prompt, self.model, self.model, draft_cache=holding_prompt()
+            ),
+        ]
+        for gen in refused:
+            with self.assertRaises(ValueError):
+                next(gen)
 
     def test_stream_generate_input_embeddings(self):
         sampler = make_sampler(temp=0.0)  # determinate sampler
@@ -376,6 +521,7 @@ class TestGenerate(unittest.TestCase):
         self.model.make_cache = lambda: [
             RotatingKVCache(max_size=4) for _ in self.model.layers
         ]
+        self.addCleanup(delattr, self.model, "make_cache")
         batch_gen = BatchGenerator(
             self.model,
             stop_tokens=self.tokenizer.eos_token_ids,
@@ -397,6 +543,8 @@ class TestGenerate(unittest.TestCase):
                     self.tokenizer,
                     prompts[e],
                     max_tokens=10,
+                    # The legacy caches, with the window above, like the batch.
+                    prompt_cache=make_prompt_cache(self.model),
                 )
             ):
                 batch_logprobs = batch_responses[uid][i]
@@ -404,8 +552,6 @@ class TestGenerate(unittest.TestCase):
                 self.assertTrue(
                     mx.allclose(batch_logprobs, logprobs, rtol=1e-4, atol=1e-4)
                 )
-
-        del self.model.make_cache
 
     def test_batch_generate_with_logits_processors(self):
         """Test that batch_generate with logits_processors produces correct results."""
@@ -584,6 +730,7 @@ class TestGenerate(unittest.TestCase):
                 self.model.make_cache = lambda: [
                     RotatingKVCache(max_size=4) for _ in self.model.layers
                 ]
+                self.addCleanup(delattr, self.model, "make_cache")
 
             # Make the prompts
             prompts_a = [
@@ -654,9 +801,6 @@ class TestGenerate(unittest.TestCase):
                     self.assertTrue(
                         mx.allclose(batch_logprobs, logprobs, rtol=1e-4, atol=1e-4)
                     )
-
-            if rotating:
-                del self.model.make_cache
 
     def _continued_generation_test_helper(self, model):
         def rand_prompt(n):
@@ -1085,6 +1229,55 @@ class TestGenerate(unittest.TestCase):
             stats.wall_time,
             places=6,
         )
+
+    def test_prompt_cache_file_round_trip(self):
+        # The module, which the function mlx_lm.generate hides.
+        generate_module = importlib.import_module("mlx_lm.generate")
+        loaded = (self.model, self.tokenizer)
+        with tempfile.TemporaryDirectory() as directory:
+            file_name = os.path.join(directory, "prompt")
+            argv = [
+                "cache_prompt",
+                "--prompt",
+                "hello",
+                "--prompt-cache-file",
+                file_name,
+            ]
+            with (
+                mock.patch.object(cache_prompt, "load", return_value=loaded),
+                mock.patch("sys.argv", argv),
+                mock.patch("builtins.print"),
+            ):
+                cache_prompt.main()
+
+            # Rows cache_prompt kept as written load quantized.
+            argv = [
+                "generate",
+                "--prompt-cache-file",
+                file_name,
+                "--prompt",
+                " world",
+                "--kv-bits",
+                "8",
+                "--quantized-kv-start",
+                "0",
+            ]
+            with (
+                mock.patch.object(generate_module, "load", return_value=(*loaded, {})),
+                mock.patch.object(generate_module, "generate") as generate_text,
+                mock.patch("sys.argv", argv),
+            ):
+                generate_module.main()
+            prompt_cache = generate_text.call_args.kwargs["prompt_cache"]
+            for part in prompt_cache.read_sequence(0):
+                self.assertEqual(
+                    part.encoding, QuantizedEncoding(bits=8, group_size=64)
+                )
+
+            # A cap keeps other positions than the file holds.
+            argv = ["generate", "--prompt-cache-file", file_name, "--max-kv-size", "16"]
+            with mock.patch("sys.argv", argv), self.assertRaises(ValueError):
+                generate_module.main()
 
 
 if __name__ == "__main__":

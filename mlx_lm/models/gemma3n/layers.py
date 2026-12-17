@@ -2,11 +2,12 @@
 
 import math
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.gemma3n.config import TextConfig
 
@@ -34,6 +35,9 @@ class Gemma3nAttention(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int, is_kv_shared_layer: bool):
         super().__init__()
         self.is_sliding = config.layer_types[layer_idx] == "sliding_attention"
+        self.window = None
+        if self.is_sliding:
+            self.window = config.sliding_window
 
         dim = config.hidden_size
         self.n_heads = n_heads = config.num_attention_heads
@@ -66,19 +70,22 @@ class Gemma3nAttention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        offset: int = 0,
-    ) -> mx.array:
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
+        offset: int | mx.array = 0,
+        shared_kv: tuple[Any, Any] | None = None,
+    ) -> tuple[mx.array, tuple[Any, Any]]:
+        """The output and the keys and values it attends to: for a KV-shared
+        layer, ``shared_kv``, those of the layer whose cache it shares."""
         B, L, _ = x.shape
 
         queries = self.q_proj(x)
         queries = queries.reshape(B, L, -1, self.head_dim)
         queries = self.q_norm(queries)
 
-        if self.is_kv_shared_layer and cache is not None:
-            # For shared layers, retrieve KV from the designated cache layer
-            keys, values = cache.keys_and_values()
+        if self.is_kv_shared_layer:
+            keys, values = shared_kv
 
         else:
             keys = self.k_proj(x).reshape(B, L, -1, self.head_dim)
@@ -90,8 +97,7 @@ class Gemma3nAttention(nn.Module):
             values = self.v_norm(values)
             values = values.transpose(0, 2, 1, 3)
 
-            if cache is not None:
-                keys, values = cache.update_and_fetch(keys, values)
+            keys, values = cache.update_and_fetch(keys, values)
 
         queries = queries.transpose(0, 2, 1, 3)
         queries = self.rope(queries, offset=offset)
@@ -102,7 +108,7 @@ class Gemma3nAttention(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
-        return self.o_proj(output)
+        return self.o_proj(output), (keys, values)
 
 
 @partial(mx.compile, shapeless=True)
@@ -295,22 +301,25 @@ class Gemma3nDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-        per_layer_input: Optional[mx.array] = None,
-        offset: int = 0,
-    ):
+        *,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
+        per_layer_input: mx.array | None = None,
+        offset: int | mx.array = 0,
+        shared_kv: tuple[Any, Any] | None = None,
+    ) -> tuple[mx.array, tuple[Any, Any]]:
         predictions = self.altup.predict(x)
         active_prediction = predictions[self.config.altup_active_idx]
 
         active_prediction_normed = self.input_layernorm(active_prediction)
         laurel_output = self.laurel(active_prediction_normed)
 
-        attn = self.self_attn(
+        attn, kv = self.self_attn(
             active_prediction_normed,
-            mask,
-            cache,
+            mask=mask,
+            cache=cache,
             offset=offset,
+            shared_kv=shared_kv,
         )
 
         attn = self.post_attention_layernorm(attn)
@@ -338,4 +347,15 @@ class Gemma3nDecoderLayer(nn.Module):
 
         corrected_predictions[1:] = corrected_predictions[1:] + first_prediction
 
-        return corrected_predictions
+        return corrected_predictions, kv
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )

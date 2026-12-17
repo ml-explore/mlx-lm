@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import SwigluOAI
 from mlx_lm.layers.moe import SwitchGLU
@@ -21,7 +22,7 @@ __all__ = [
 
 
 class AttentionBlock(nn.Module):
-    def __init__(self, config: ModelArgs):
+    def __init__(self, config: ModelArgs, *, layer_type: str):
         super().__init__()
 
         self.head_dim = config.head_dim
@@ -30,6 +31,10 @@ class AttentionBlock(nn.Module):
         self.num_key_value_groups = (
             config.num_attention_heads // config.num_key_value_heads
         )
+
+        self.window = None
+        if layer_type != "full_attention":
+            self.window = config.sliding_window
 
         self.sinks = mx.zeros((config.num_attention_heads,))
 
@@ -56,7 +61,9 @@ class AttentionBlock(nn.Module):
             scaling_config=config.rope_scaling,
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         B, L, _ = x.shape
         D = self.head_dim
 
@@ -64,13 +71,9 @@ class AttentionBlock(nn.Module):
         k = self.k_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
         v = self.v_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
 
-        if cache is not None:
-            q = self.rope(q, offset=cache.offset)
-            k = self.rope(k, offset=cache.offset)
-            k, v = cache.update_and_fetch(k, v)
-        else:
-            q = self.rope(q)
-            k = self.rope(k)
+        q = self.rope(q, offset=cache.offset)
+        k = self.rope(k, offset=cache.offset)
+        k, v = cache.update_and_fetch(k, v)
 
         v_hat = scaled_dot_product_attention(
             q, k, v, cache, self.sm_scale, mask=mask, sinks=self.sinks
@@ -130,19 +133,21 @@ class MLPBlock(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, config: ModelArgs):
+    def __init__(self, config: ModelArgs, *, layer_type: str):
         super().__init__()
-        self.self_attn = AttentionBlock(config)
+        self.self_attn = AttentionBlock(config, layer_type=layer_type)
         self.mlp = MLPBlock(config)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
             config.hidden_size, config.rms_norm_eps
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
+    ) -> mx.array:
         residual = x
         x = self.input_layernorm(x)
-        x = self.self_attn(x, mask, cache)
+        x = self.self_attn(x, mask=mask, cache=cache)
         x = residual + x
 
         residual = x
@@ -150,3 +155,14 @@ class TransformerBlock(nn.Module):
         x = self.mlp(x)
         x = residual + x
         return x
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.num_key_value_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )

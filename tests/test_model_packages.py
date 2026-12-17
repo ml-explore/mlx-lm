@@ -15,7 +15,7 @@ PACKAGES: list[str] = sorted(
     info.name for info in pkgutil.iter_modules(mlx_lm.models.__path__) if info.ispkg
 )
 REQUIRED_FILES = {"__init__", "config", "model"}
-OPTIONAL_FILES = {"checkpoint", "kernels", "layers", "processor", "vision"}
+OPTIONAL_FILES = {"cache", "checkpoint", "kernels", "layers", "processor", "vision"}
 EXPORTS = {"Model", "ModelArgs"}
 OPTIONAL_EXPORTS = {"TOKENIZER_DEFAULTS"}
 

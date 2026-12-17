@@ -1,10 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.spark2_5.config import ModelArgs
 
@@ -33,6 +32,9 @@ class Attention(nn.Module):
 
         layer_type = args.layer_types[layer_idx]
         self.is_sliding = layer_type == "sliding_attention"
+        self.window = None
+        if self.is_sliding:
+            self.window = args.sliding_window
 
         q_size = self.n_heads * self.head_dim
         kv_size = self.n_kv_heads * self.head_dim
@@ -57,10 +59,7 @@ class Attention(nn.Module):
         self.rope = _make_rope(args, layer_type)
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         batch_size, sequence_length, _ = x.shape
 
@@ -89,12 +88,11 @@ class Attention(nn.Module):
 
         # The cache offset is the absolute token position, so RoPE stays
         # correct even after a rotating cache wraps its bounded storage.
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         queries = self.rope(queries, offset=offset)
         keys = self.rope(keys, offset=offset)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries,
@@ -146,15 +144,25 @@ class TransformerBlock(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
-        attention_output = self.self_attn(self.input_layernorm(x), mask, cache)
+        attention_output = self.self_attn(
+            self.input_layernorm(x), mask=mask, cache=cache
+        )
         hidden_states = x + attention_output
         mlp_output = self.mlp(self.post_attention_layernorm(hidden_states))
         return hidden_states + mlp_output
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.self_attn.n_kv_heads,
+            key_dim=self.self_attn.head_dim,
+            dtype=dtype,
+            window=self.self_attn.window,
+            token_storage=token_storage,
+        )
 
     @property
     def is_sliding(self) -> bool:

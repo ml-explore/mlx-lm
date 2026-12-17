@@ -1,10 +1,9 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Any, Optional
-
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.cache import KVCache, KVCacheHandle, Mask, TokenStorageFactory
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.talkie.config import ModelArgs
 
@@ -68,10 +67,7 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        self, x: mx.array, *, mask: Mask | None = None, cache: KVCacheHandle
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -83,7 +79,7 @@ class Attention(nn.Module):
         keys = keys.transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
-        offset = cache.offset if cache is not None else 0
+        offset = cache.offset
         queries = self._rope(queries, offset)
         keys = self._rope(keys, offset)
 
@@ -93,8 +89,7 @@ class Attention(nn.Module):
         keys = rms_norm(keys, self.eps)
         queries = self.head_gain(queries)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+        keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -150,13 +145,24 @@ class TransformerBlock(nn.Module):
     def __call__(
         self,
         e_x: mx.array,
+        *,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        mask: Mask | None = None,
+        cache: KVCacheHandle,
     ) -> mx.array:
-        x = x + self.attn_gain(self.attn(rms_norm(x, self.eps), mask, cache))
+        x = x + self.attn_gain(self.attn(rms_norm(x, self.eps), mask=mask, cache=cache))
         x = x + self.mlp_gain(self.mlp(rms_norm(x, self.eps)))
         # Every block adds a skip connection from the normalized token
         # embeddings, with a learned scalar gain.
         x = x + self.embed_skip(e_x)
         return x
+
+    def layer_cache(
+        self, *, dtype: mx.Dtype, token_storage: TokenStorageFactory
+    ) -> KVCache:
+        return KVCache(
+            num_heads=self.attn.n_heads,
+            key_dim=self.attn.head_dim,
+            dtype=dtype,
+            token_storage=token_storage,
+        )
