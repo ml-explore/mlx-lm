@@ -909,6 +909,60 @@ class TestToolParsing(unittest.TestCase):
         tool_call = qwen3_coder.parse_tool_call(test_case, tools)
         self.assertEqual(tool_call["arguments"], {"path": "a>b"})
 
+    def test_qwen3_coder_null_string_param(self):
+        """Preserve literal null strings when the schema declares a string type."""
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "query",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "alias": {"type": "str"},
+                            "enum_val": {"type": "enum"},
+                            "str_list": {"type": ["string"]},
+                            "nullable": {"type": ["string", "null"]},
+                            "any_of_nullable": {
+                                "anyOf": [{"type": "string"}, {"type": "null"}]
+                            },
+                            "untyped": {},
+                            "count": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+        test_cases = [
+            ("text", "null", "null"),
+            ("text", "NULL", "NULL"),
+            ("alias", "Null", "Null"),
+            ("enum_val", "NULL", "NULL"),
+            ("str_list", "null", "null"),
+            ("nullable", "null", None),
+            ("any_of_nullable", "null", None),
+            ("untyped", "null", None),
+            ("unknown", "null", None),
+            ("count", "null", None),
+            ("count", "42", 42),
+        ]
+        for param_name, raw_value, expected in test_cases:
+            with self.subTest(param=param_name, raw=raw_value):
+                call = (
+                    f"<function=query>"
+                    f"<parameter={param_name}>{raw_value}</parameter>"
+                    f"</function>"
+                )
+                tool_call = qwen3_coder.parse_tool_call(call, tools)
+                self.assertEqual(tool_call["arguments"], {param_name: expected})
+
+        # Untyped call without tools schema still converts "null" to None.
+        call = "<function=query><parameter=x>null</parameter></function>"
+        self.assertEqual(
+            qwen3_coder.parse_tool_call(call, None)["arguments"], {"x": None}
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

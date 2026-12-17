@@ -36,23 +36,36 @@ def _get_arguments_config(func_name: str, tools: Optional[Any]) -> dict:
 
 def _convert_param_value(param_value: str, param_name: str, param_config: dict) -> Any:
     """Convert parameter value based on its type in the schema."""
+    param = param_config.get(param_name)
+    param_type = None
+    if isinstance(param, dict) and "type" in param:
+        raw_type = param["type"]
+        if isinstance(raw_type, list):
+            if raw_type and all(
+                isinstance(t, str) and t.strip().lower() in _string_types
+                for t in raw_type
+            ):
+                return param_value
+            param_type = str(raw_type).strip().lower()
+        else:
+            param_type = str(raw_type).strip().lower()
+            if param_type in _string_types:
+                return param_value
+
     if param_value.lower() == "null":
         return None
 
-    if not (param := param_config.get(param_name, False)):
+    if not param:
         return param_value
 
-    if "type" in param:
-        param_type = str(param["type"]).strip().lower()
-    else:
+    if param_type is None:
         try:
             value = json.loads(param_value)
         except json.JSONDecodeError:
             return param_value
         return value if isinstance(value, (dict, list)) else param_value
-    if param_type in _string_types:
-        return param_value
-    elif (
+
+    if (
         param_type.startswith("int")
         or param_type.startswith("uint")
         or param_type.startswith("long")
