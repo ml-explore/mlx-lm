@@ -32,7 +32,10 @@ class Qwen3_5TextModel(PipelineMixin, nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.ssm_idx = 0
-        self.fa_idx = args.full_attention_interval - 1
+        self.fa_idx = next(
+            (i for i, l in enumerate(self.layers) if not l.is_linear),
+            args.full_attention_interval - 1,
+        )
 
     def __call__(
         self,
