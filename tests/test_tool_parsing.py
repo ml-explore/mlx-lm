@@ -621,6 +621,17 @@ class TestToolParsing(unittest.TestCase):
                 '<|open|>call index="1"<|sep|><|close|>call<|sep|>', None
             )
 
+    def test_kimi_k3_unterminated_call(self):
+        second = (
+            '<|open|>call tool="second"<|sep|>'
+            '<|open|>argument key="x" type="string"<|sep|>ok<|close|>argument<|sep|>'
+            "<|close|>call<|sep|>"
+        )
+        expected = [{"name": "second", "arguments": {"x": "ok"}}]
+        for first in ('<|open|>call tool="first"<|sep|>', '<|open|>call tool="first'):
+            with self.subTest(first=first):
+                self.assertEqual(kimi_k3.parse_tool_call(first + second), expected)
+
     def test_minicpm5(self):
         properties = {
             "city": {"type": "string"},
