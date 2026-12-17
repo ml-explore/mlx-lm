@@ -27,6 +27,8 @@ from typing import (
 import mlx.core as mx
 import mlx.nn as nn
 
+from .models.hadamard import is_supported_config
+
 if os.getenv("MLXLM_USE_MODELSCOPE", "False").lower() == "true":
     try:
         from modelscope import snapshot_download
@@ -426,7 +428,13 @@ def load_model(
     for wf in weight_files:
         weights.update(mx.load(wf))
 
-    if (model_file := config.get("model_file")) is not None:
+    model_file = config.get("model_file")
+    generic_hadamard = bool(
+        model_file
+        and model_file.endswith("macaq_model.py")
+        and is_supported_config(config)
+    )
+    if model_file is not None and not generic_hadamard:
         if not trust_remote_code:
             raise ValueError(
                 f"The model at {model_path} requires importing and running a "
@@ -460,6 +468,11 @@ def load_model(
     model_args = model_args_class.from_dict(config)
 
     model = model_class(model_args)
+
+    if generic_hadamard or (model_file is None and is_supported_config(config)):
+        from .models.hadamard import apply_hadamard
+
+        model = apply_hadamard(model, config)
 
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
