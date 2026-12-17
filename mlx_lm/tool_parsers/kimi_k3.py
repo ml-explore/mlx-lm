@@ -25,8 +25,8 @@ tool_call_start = "<|open|>tools<|sep|>"
 tool_call_end = "<|close|>tools<|sep|>"
 
 _call_regex = re.compile(
-    r"<\|open\|>call(?P<attrs>(?:(?!<\|sep\|>).)*)<\|sep\|>"
-    r"(?P<body>.*?)<\|close\|>call<\|sep\|>",
+    r"<\|open\|>call(?P<attrs>(?:(?!<\|sep\|>|<\|open\|>call\b).)*)<\|sep\|>"
+    r"(?P<body>(?:(?!<\|open\|>call\b).)*?)<\|close\|>call<\|sep\|>",
     re.DOTALL,
 )
 _argument_regex = re.compile(
