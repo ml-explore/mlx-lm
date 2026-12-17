@@ -72,6 +72,13 @@ class TextArgs(BaseModelArgs):
                 "full_attention" if (i + 1) % k == 0 else "linear_attention"
                 for i in range(self.num_hidden_layers)
             ]
+        else:
+            # transformers names the QSA layers `indexed_attention` and saves
+            # configs with that name; the released checkpoint uses `full_attention`.
+            self.layer_types = [
+                "full_attention" if t == "indexed_attention" else t
+                for t in self.layer_types
+            ]
 
 
 @dataclass
