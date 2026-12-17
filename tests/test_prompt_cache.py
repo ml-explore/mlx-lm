@@ -835,6 +835,23 @@ class TestPromptCache(unittest.TestCase):
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
 
+    def test_batch_kv_cache_deferred_offset(self):
+        from mlx_lm.models.cache import BatchKVCache
+
+        cache = BatchKVCache([1, 3, 0])
+        raw_before = cache._raw_offset
+        kv = mx.zeros((3, 1, 2, 4))
+        cache.update_and_fetch(kv, kv)
+        cache.update_and_fetch(kv, kv)
+
+        self.assertIs(cache._raw_offset, raw_before)
+        self.assertEqual(cache._pending_offset, 4)
+        self.assertTrue(mx.array_equal(cache.offset, mx.array([3, 1, 4])))
+
+        cache.offset = mx.array([0, 0, 0])
+        self.assertEqual(cache._pending_offset, 0)
+        self.assertTrue(mx.array_equal(cache.offset, mx.array([0, 0, 0])))
+
 
 if __name__ == "__main__":
     unittest.main()
