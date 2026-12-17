@@ -2,12 +2,21 @@
 
 import importlib
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models import model_package, muse_spark, qwen2, qwen3_moe, qwen3_next
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import (
+    BatchKVCache,
+    BatchRotatingKVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
+from mlx_lm.models.muse_spark import layers as muse_layers
+from mlx_lm.models.muse_spark import model as muse_model
 from mlx_lm.utils import quantize_model
 
 MUSE_SPARK_OPEN = {
@@ -297,6 +306,211 @@ class TestModelParallel(unittest.TestCase):
                 model.shard()
                 for e, out in zip(expected, run()):
                     self.assertTrue(mx.allclose(e, out, rtol=1e-3, atol=1e-3))
+
+    @unittest.skipIf(not mx.metal.is_available(), "The token split runs on the GPU.")
+    def test_muse_spark_token_split(self):
+        # Prefill on 2 or more ranks: the token split gives the same logits as
+        # the stock path, at every position. More than 2 ranks: with the sums in
+        # rank order on both paths (the backend can add them in another order).
+        group = mx.distributed.init()
+        N = group.size()
+        if N == 1:
+            self.skipTest("Needs 2 or more ranks.")
+        self.enterContext(mx.stream(mx.gpu))
+        # Ring and MPI have no sum_scatter: the test gives them one.
+        native = muse_layers.supports_sum_scatter(group)
+
+        def create(dtype, mode=None, **text):
+            mx.random.seed(0)
+            # Sizes that N divides. These are MUSE_SPARK_OPEN's for 2 ranks.
+            sizes = {
+                "vocab_size": 64 * N,
+                "hidden_size": 32 * N,
+                "num_attention_heads": 2 * N,
+                "num_key_value_heads": N,
+                "moe_hidden_size": 32 * N,
+                "moe_intermediate_size": 64 * N,
+            }
+            # Not 1: the split must apply them.
+            scales = {"output_multiplier": 2**-0.5, "routed_scaling_factor": 1.5}
+            config = {
+                **MUSE_SPARK_OPEN,
+                "text_config": {
+                    **MUSE_SPARK_OPEN["text_config"],
+                    **sizes,
+                    **scales,
+                    **text,
+                },
+            }
+            model = muse_spark.Model(muse_spark.ModelArgs.from_dict(config))
+            model.set_dtype(dtype)
+            coefficients = muse_layers.residual_gate_coefficients
+            norms = [model.model.language_model.norm]
+            for layer in model.layers:
+                # Random router in fp32, as in the checkpoint: with zeros every
+                # token picks the same experts.
+                gate = layer.mlp.gate
+                shape = gate.weight.shape
+                gate.weight = mx.random.normal(shape) * shape[1] ** -0.5
+                # Random router bias, residual gates and norms: with the default
+                # values, a wrong one in the split gives the same results.
+                gate.e_score_correction_bias = mx.random.normal(shape[:1]) * 0.1
+                dim = shape[1]
+                layer.add_attn_alpha, layer.add_attn_beta = coefficients(
+                    mx.random.normal((dim,))
+                )
+                layer.add_ffn_alpha, layer.add_ffn_beta = coefficients(
+                    mx.random.normal((dim,))
+                )
+                norms += [
+                    layer.input_layernorm,
+                    layer.pre_feedforward_layernorm,
+                    layer.post_feedforward_layernorm,
+                    layer.mlp.pre_expert_norm,
+                    layer.mlp.experts.post_expert_norm,
+                ]
+            for norm in norms:
+                w = norm.weight
+                norm.weight = (1 + 0.2 * mx.random.normal(w.shape)).astype(w.dtype)
+            if mode == "nvfp4 o_proj":
+                nn.quantize(
+                    model,
+                    group_size=16,
+                    bits=4,
+                    mode="nvfp4",
+                    class_predicate=lambda path, _: path.endswith("o_proj"),
+                )
+            elif mode == "8-bit attention":
+                # 8-bit attention and NVFP4 experts, as in mlx-community's oQ4e. Its
+                # 8-bit pooler is left out: at these small sizes a quantized matmul
+                # gives other results for fewer rows (not at Muse Spark's sizes).
+                quantize_model(model, {}, None, None, mode="nvfp4", global_scale=True)
+                projections = ("o_proj", "qkvg_proj")
+                nn.quantize(
+                    model,
+                    group_size=32,
+                    bits=8,
+                    mode="affine",
+                    class_predicate=lambda path, _: path.endswith(projections),
+                )
+            model.shard(group)
+            mx.eval(model.parameters())
+            return model
+
+        # Chunks around the threshold, odd chunks, decode steps past the window
+        # (the sliding caches wrap), then more chunks.
+        schedule = [2048, 1025, 512, 513, 511, 256, 255, ("d", 10), 700, 9]
+        if N > 2:
+            # Around the threshold, with up to N - 1 rows that all ranks keep.
+            t = muse_model.TOKEN_SPLIT_MIN_ROWS * N
+            schedule[1:1] = [t + N - 1, t, t - 1]
+        n = sum(x for x in schedule if isinstance(x, int))
+        # The same tokens on all ranks.
+        x = mx.random.randint(0, 128, shape=(2, n), key=mx.random.key(1))
+
+        def run(model, batch=1, padding=None, schedule=schedule, tokens=x):
+            cache = make_prompt_cache(model)
+            if padding is not None:
+                cache = [
+                    (
+                        BatchRotatingKVCache(c.max_size, padding)
+                        if isinstance(c, RotatingKVCache)
+                        else BatchKVCache(padding)
+                    )
+                    for c in cache
+                ]
+            outputs, pos = [], 0
+            for item in schedule:
+                if isinstance(item, tuple):
+                    for _ in range(item[1]):
+                        y = mx.argmax(outputs[-1][:, -1:], axis=-1)
+                        outputs.append(model(y, cache=cache))
+                        mx.eval(outputs[-1])
+                    continue
+                outputs.append(model(tokens[:batch, pos : pos + item], cache=cache))
+                mx.eval(outputs[-1], [c.state for c in cache])
+                pos += item
+            return mx.concatenate(outputs, axis=1)
+
+        no_split = patch.object(muse_model, "TOKEN_SPLIT_MIN_ROWS", 1 << 30)
+        one_call = patch.object(muse_layers, "WINDOW_QUERY_BLOCK", 1 << 30)
+
+        def check(model, split, **kwargs):
+            with no_split, one_call:
+                expected = run(model, **kwargs)
+            sum_own_rows = muse_layers.sum_own_rows
+            scatter = mx.distributed.sum_scatter
+            with patch.object(muse_layers, "sum_own_rows", wraps=sum_own_rows) as f:
+                with patch.object(mx.distributed, "sum_scatter", wraps=scatter) as g:
+                    out = run(model, **kwargs)
+            self.assertTrue(mx.array_equal(expected, out))
+            self.assertEqual(f.called, split)
+            # The split sums with sum_scatter: all_sum would send twice the bytes.
+            self.assertEqual(g.called, split)
+            return [c.args[0].shape[0] for c in f.call_args_list]
+
+        if N > 2 or not native:
+            # The sums in rank order, for the stock path and the split.
+            def rank_sum(x, *, group=None, stream=None):
+                parts = mx.distributed.all_gather(x[None], group=group)
+                return sum(parts[1:], parts[0])
+
+            def sum_scatter(x, *, group=None, stream=None):
+                # As the real op: N must divide the rows.
+                assert x.shape[0] % N == 0
+                m, r = x.shape[0] // N, group.rank()
+                return rank_sum(x, group=group)[r * m : (r + 1) * m]
+
+            self.enterContext(patch.object(mx.distributed, "all_sum", rank_sum))
+            self.enterContext(patch.object(mx.distributed, "sum_scatter", sum_scatter))
+
+        # Main bf16 case with head_dim 64 so window blocks run together with the split.
+        sdpa = mx.fast.scaled_dot_product_attention
+        model = create(mx.bfloat16, head_dim=64, sliding_window=64)
+        with self.subTest(dtype=mx.bfloat16, window="blocks"):
+            with patch.object(mx.fast, "scaled_dot_product_attention", wraps=sdpa) as f:
+                check(model, split=True)
+            queries = [c.args[0].shape[2] for c in f.call_args_list]
+            self.assertTrue([q for q in queries if q > 1 and q not in schedule])
+
+        # A chunk that N divides: only sum_scatter sums, 2 calls per layer.
+        L = muse_model.TOKEN_SPLIT_MIN_ROWS * N
+        all_sum, scatter = mx.distributed.all_sum, mx.distributed.sum_scatter
+        with patch.object(mx.distributed, "all_sum", wraps=all_sum) as a:
+            with patch.object(mx.distributed, "sum_scatter", wraps=scatter) as s:
+                mx.eval(model(x[:1, :L], cache=make_prompt_cache(model)))
+        self.assertFalse(a.called)
+        rows = [c.args[0].shape[0] for c in s.call_args_list]
+        self.assertEqual(rows, [L] * 2 * len(model.layers))
+
+        short = [L + N - 1, ("d", 3), L]
+        cases = [
+            (mx.float32, None),
+            # Quantized o_proj (biasless nvfp4 and affine 8-bit with biases).
+            (mx.bfloat16, "nvfp4 o_proj"),
+            (mx.bfloat16, "8-bit attention"),
+        ]
+        for dtype, mode in cases:
+            with self.subTest(dtype=dtype, mode=mode):
+                check(create(dtype, mode), split=True, schedule=short)
+
+        with self.subTest(batch=2, padding=[0, 37]):
+            check(model, split=True, batch=2, padding=[0, 37], schedule=short)
+
+        # The threshold counts B * L rows: decode of B sequences also splits.
+        B = 300 * N + N - 1
+        y = mx.random.randint(0, 128, shape=(B, 12), key=mx.random.key(2))
+        with self.subTest(batch=B):
+            rows = check(model, split=True, batch=B, schedule=[12, ("d", 3)], tokens=y)
+            self.assertIn(B, rows)
+
+        # Without a cache (training): the stock path.
+        model = create(mx.float32)
+        tokens = x[:1, : 300 * N]
+        with no_split, one_call:
+            expected = model(tokens)
+        with patch.object(muse_layers, "sum_own_rows", side_effect=AssertionError):
+            self.assertTrue(mx.array_equal(expected, model(tokens)))
 
     def test_pipeline_layer_assignment(self):
         def assignment(num_layers, size, split=None):
