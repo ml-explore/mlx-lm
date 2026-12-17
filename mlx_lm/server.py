@@ -1676,9 +1676,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 )
                 self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
                 self.wfile.flush()
-                if (
-                    self.stream_options is not None
-                    and self.stream_options["include_usage"]
+                if self.stream_options is not None and self.stream_options.get(
+                    "include_usage", False
                 ):
                     resp = self.completion_usage_response(
                         len(ctx.prompt),
