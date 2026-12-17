@@ -49,6 +49,7 @@ from .models.cache import LRUPromptCache, make_prompt_cache
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
+    _download,
     _parse_size,
     load,
     maybe_set_recommended_wired_limit,
@@ -430,6 +431,13 @@ class ModelProvider:
             raise ValueError(
                 "Loading with adapters or draft models not supported in distributed mode"
             )
+
+        # Make sure the new model can be found before unloading the current
+        # one, so a typo or an unknown name (e.g. when offline) fails without
+        # dropping the model that is being served.
+        for path in (model_path, draft_model_path):
+            if path is not None:
+                _download(path, allow_patterns=["*.json"])
 
         # Remove the old model if it exists. Dropping the refs returns the
         # weights to MLX's buffer pool, not the OS; clear that pool so a
@@ -891,6 +899,9 @@ class ResponseGenerator:
                 # batchable serve sequential, o/w make a batch generaotr and
                 # serve batched
                 elif batch_generator is None:
+                    # Drop our references to the previous model so a swap
+                    # does not hold two models in memory at once.
+                    model = tokenizer = current_tokenizer = None
                     try:
                         model, tokenizer = self.model_provider.load(
                             args.model.model, args.model.adapter, args.model.draft

@@ -1053,11 +1053,14 @@ class TestMakeSampler(unittest.TestCase):
 
 
 class TestModelSwapClearsCache(unittest.TestCase):
+    @mock.patch("mlx_lm.server._download")
     @mock.patch("mlx_lm.server.mx.clear_cache")
     @mock.patch("mlx_lm.server.make_prompt_cache", return_value=[])
     @mock.patch("mlx_lm.server.load")
     @mock.patch("mlx_lm.server.mx.distributed.init")
-    def test_load_clears_mlx_buffer_pool(self, init, load, make_cache, clear_cache):
+    def test_load_clears_mlx_buffer_pool(
+        self, init, load, make_cache, clear_cache, download
+    ):
         import argparse
 
         from mlx_lm.server import ModelProvider
@@ -1081,6 +1084,46 @@ class TestModelSwapClearsCache(unittest.TestCase):
         provider._load("model-a")
         provider._load("model-b")
         self.assertGreaterEqual(clear_cache.call_count, 2)
+
+
+class TestFailedLoadKeepsModel(unittest.TestCase):
+    @mock.patch("mlx_lm.server.make_prompt_cache", return_value=[])
+    @mock.patch("mlx_lm.server.load")
+    @mock.patch("mlx_lm.server._download")
+    @mock.patch("mlx_lm.server.mx.distributed.init")
+    def test_unknown_model_keeps_served_model(self, init, download, load, make_cache):
+        import argparse
+
+        from mlx_lm.server import ModelProvider
+
+        args = argparse.Namespace(
+            adapter_path=None,
+            chat_template=None,
+            draft_model=None,
+            model="model-a",
+            pipeline=False,
+            trust_remote_code=False,
+            use_default_chat_template=False,
+        )
+        tokenizer = mock.Mock()
+        tokenizer.chat_template = None
+        model = mock.Mock()
+        load.return_value = (model, tokenizer, {})
+        init.return_value.size.return_value = 1
+
+        provider = ModelProvider(args)
+        provider.load("default_model")
+        self.assertIs(provider.model, model)
+
+        download.side_effect = FileNotFoundError("no such model")
+        with self.assertRaises(FileNotFoundError):
+            provider.load("typo-model")
+
+        # The served model is still loaded, so the next request does not reload it
+        self.assertIs(provider.model, model)
+        self.assertEqual(provider.model_key, ("model-a", None, None))
+        self.assertEqual(provider.load("default_model"), (model, tokenizer))
+        self.assertEqual(load.call_count, 1)
 
 
 class FailingModelProvider:
