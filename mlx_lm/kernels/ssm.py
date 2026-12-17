@@ -17,7 +17,6 @@ def make_ssm_kernel():
         auto n = thread_position_in_grid.z;
         auto h_idx = n % H;
         auto g_idx = n / G;
-        constexpr int n_per_t = Ds / 32;
 
         auto x = X + n * Dh;
         out += n * Dh;
@@ -39,8 +38,7 @@ def make_ssm_kernel():
         float acc = 0.0;
         auto x_ = static_cast<float>(x[d_idx]);
 
-        for (int i = 0; i < n_per_t; ++i) {
-            auto s_idx = n_per_t * ds_idx + i;
+        for (int s_idx = ds_idx; s_idx < Ds; s_idx += 32) {
             auto idx = d_idx * Ds + s_idx;
             auto dB_by_x = x_ * dt_ * static_cast<float>(B_[s_idx]);
             auto state = dA * i_state[idx] + dB_by_x;
