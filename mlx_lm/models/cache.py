@@ -902,10 +902,22 @@ class BatchKVCache(_BaseCache):
         self.keys = None
         self.values = None
         self.left_padding = mx.array(left_padding)
-        self.offset = mx.array([-l for l in left_padding])
+        self._raw_offset = mx.array([-l for l in left_padding])
+        self._pending_offset = 0
         self._idx = 0
 
         self._right_padding = None
+
+    @property
+    def offset(self):
+        if self._pending_offset:
+            return self._raw_offset + self._pending_offset
+        return self._raw_offset
+
+    @offset.setter
+    def offset(self, value):
+        self._raw_offset = value
+        self._pending_offset = 0
 
     def update_and_fetch(self, keys, values):
         prev = self._idx
@@ -926,7 +938,7 @@ class BatchKVCache(_BaseCache):
             else:
                 self.keys, self.values = new_k, new_v
 
-        self.offset = self.offset + keys.shape[2]
+        self._pending_offset += keys.shape[2]
         self._idx += keys.shape[2]
         self.keys[..., prev : self._idx, :] = keys
         self.values[..., prev : self._idx, :] = values
