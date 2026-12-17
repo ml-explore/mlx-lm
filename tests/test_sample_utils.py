@@ -143,6 +143,17 @@ class TestSampleUtils(unittest.TestCase):
             actual_probs.tolist(), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
         )
 
+    def test_apply_top_k_at_least_vocab_size(self):
+        logits = mx.log(mx.array([[0.6, 0.1, 0.3]]))
+        for k in (3, 4, 1000):
+            self.assertTrue(mx.array_equal(apply_top_k(logits, k), logits))
+
+        sampler = make_sampler(temp=1.0, top_k=1000)
+        self.assertEqual(sampler(logits).shape, (1,))
+
+        with self.assertRaises(ValueError):
+            apply_top_k(logits, 0)
+
     def test_apply_xtc(self):
         # Test the threshold
         probs = mx.array([[0.4, 0.3, 0.15, 0.15]])
