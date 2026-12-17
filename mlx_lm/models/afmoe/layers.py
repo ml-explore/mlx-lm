@@ -200,7 +200,7 @@ class AfmoeMoE(nn.Module):
 
         selected_scores = mx.take_along_axis(scores, inds, axis=-1)
 
-        if self.route_norm and self.num_experts_per_tok > 1:
+        if self.route_norm:
             denominator = selected_scores.sum(axis=-1, keepdims=True)
             selected_scores = selected_scores / denominator
 

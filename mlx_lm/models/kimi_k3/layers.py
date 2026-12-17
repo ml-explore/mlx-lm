@@ -379,7 +379,7 @@ def _group_expert_select(
     inds = mx.stop_gradient(inds)
     scores = mx.take_along_axis(orig_scores, inds, axis=-1)
 
-    if top_k > 1 and renormalize:
+    if renormalize:
         denominator = scores.sum(axis=-1, keepdims=True) + 1e-20
         scores = scores / denominator
 
