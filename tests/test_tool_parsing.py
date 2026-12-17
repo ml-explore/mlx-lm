@@ -473,10 +473,14 @@ class TestToolParsing(unittest.TestCase):
         for text, expected in cases:
             self.assertEqual(mistral.parse_tool_call(text, None), expected)
 
-        # A malformed entry raises instead of falling back to the header parser.
+        # A malformed entry or non-list JSON value raises instead of falling
+        # back to the header parser.
         for text in (
             '[{"name": 1}]',
             '[{"name": 1, "arguments": {"cmd": "run[ARGS]{}"}}]',
+            '{"note": "ping[ARGS]{}"}',
+            '"search[ARGS] {}"',
+            "[]",
         ):
             with self.assertRaises(ValueError):
                 mistral.parse_tool_call(text, None)
