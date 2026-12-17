@@ -309,13 +309,15 @@ class TestTunerTrainer(unittest.TestCase):
 
     def test_grad_checkpoint(self):
         # Checkpointed layers give the plain forward's gradients, through integer
-        # positions, KV-shared layers (gemma3n) and states (qwen3_5).
+        # positions, KV-shared layers (gemma3n), states (qwen3_5) and token ids
+        # (qwen4_exp's n-gram embeddings).
         from tests.tiny_models import special, state_caches
 
         batch = mx.random.randint(0, 64, (2, 9), key=mx.random.key(0))
         lengths = mx.array([[0, 8], [0, 8]])
         for build in (
             special.TINY_MODELS["gemma3n"],
+            special.TINY_MODELS["qwen4_exp"],
             state_caches.TINY_MODELS["qwen3_5"],
         ):
             model = build()

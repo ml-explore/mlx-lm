@@ -13,6 +13,7 @@ import mlx.nn as nn
 from mlx_lm.layers.common import BitLinear
 from mlx_lm.models import (
     apertus,
+    apertus1p5,
     bailing_moe,
     bitnet,
     cohere,
@@ -94,6 +95,25 @@ def tiny_apertus() -> nn.Module:
         tie_word_embeddings=False,
     )
     return apertus.Model(args)
+
+
+def tiny_apertus1p5() -> nn.Module:
+    args = apertus1p5.ModelArgs(
+        model_type="apertus1p5",
+        text_config={
+            "model_type": "apertus1p5_text",
+            "hidden_size": 64,
+            "num_hidden_layers": 4,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 64,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 1000,
+            "rope_theta": 10000.0,
+        },
+    )
+    return apertus1p5.Model(args)
 
 
 def tiny_bailing_moe() -> nn.Module:
@@ -732,6 +752,7 @@ def tiny_mistral4() -> nn.Module:
 # A tiny model per package, with random weights.
 TINY_MODELS: dict[str, Callable[[], nn.Module]] = {
     "apertus": tiny_apertus,
+    "apertus1p5": tiny_apertus1p5,
     "bailing_moe": tiny_bailing_moe,
     "bitnet": tiny_bitnet,
     "cohere": tiny_cohere,

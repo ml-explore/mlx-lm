@@ -4529,7 +4529,9 @@ class TestModels(unittest.TestCase):
         inputs = mx.array([[0, 99]])
         logits = model(inputs)
         self.assertEqual(logits.shape, (1, 2, 60))
-        full = model.model.embed_tokens.as_linear(model.model(inputs))
+        cache = model.transient_cache(inputs)
+        hidden = model.model(inputs, cache=cache)
+        full = model.model.embed_tokens.as_linear(hidden)
         self.assertTrue(mx.allclose(logits, full[..., :60]))
 
     def test_all_models(self):
