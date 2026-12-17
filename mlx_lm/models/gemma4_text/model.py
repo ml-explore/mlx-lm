@@ -6,7 +6,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.layers.attention import create_attention_mask, create_sliding_window_mask
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.gemma4_text import checkpoint
 from mlx_lm.models.gemma4_text.config import ModelArgs
@@ -112,13 +112,14 @@ class Gemma4TextModel(nn.Module):
 
         # Apply each layer. We save all intermediate kvs and offset and grab
         # the previous one for the shared kv layers.
-        masks = self._make_masks(h, cache)
+        masks, window_sizes = self._make_masks(h, cache)
         intermediates = [(None, None)] * len(self.layers)
-        for idx, (layer, c, mask, prev_idx, per_layer_input) in enumerate(
+        for idx, (layer, c, mask, ws, prev_idx, per_layer_input) in enumerate(
             zip(
                 self.layers,
                 cache,
                 masks,
+                window_sizes,
                 self.previous_kvs,
                 per_layer_inputs,
             )
@@ -132,6 +133,7 @@ class Gemma4TextModel(nn.Module):
                 per_layer_input=per_layer_input,
                 shared_kv=kvs,
                 offset=offset,
+                window_size=ws,
             )
 
             intermediates[idx] = (kvs, offset)
@@ -200,16 +202,19 @@ class Gemma4TextModel(nn.Module):
     def _make_masks(self, h, cache):
         mask = {}
         masks = []
+        window_sizes = []
         for l, c in zip(self.layers, cache):
             if l.layer_type not in mask:
                 if l.layer_type == "full_attention":
-                    mask["full_attention"] = create_attention_mask(h, c)
+                    mask["full_attention"] = (create_attention_mask(h, c), None)
                 elif l.layer_type == "sliding_attention":
-                    mask["sliding_attention"] = create_attention_mask(
+                    mask["sliding_attention"] = create_sliding_window_mask(
                         h, c, window_size=self.window_size
                     )
-            masks.append(mask[l.layer_type])
-        return masks
+            m, ws = mask[l.layer_type]
+            masks.append(m)
+            window_sizes.append(ws)
+        return masks, window_sizes
 
 
 @partial(mx.compile, shapeless=True)

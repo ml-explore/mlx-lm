@@ -1,6 +1,7 @@
 # Copyright © 2025 Apple Inc.
 
 import math
+from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -56,7 +57,13 @@ class AttentionBlock(nn.Module):
             scaling_config=config.rope_scaling,
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        mask: mx.array,
+        cache=None,
+        window_size: Optional[int] = None,
+    ) -> mx.array:
         B, L, _ = x.shape
         D = self.head_dim
 
@@ -73,7 +80,14 @@ class AttentionBlock(nn.Module):
             k = self.rope(k)
 
         v_hat = scaled_dot_product_attention(
-            q, k, v, cache, self.sm_scale, mask=mask, sinks=self.sinks
+            q,
+            k,
+            v,
+            cache,
+            self.sm_scale,
+            mask=mask,
+            sinks=self.sinks,
+            window_size=window_size,
         )
 
         return self.o_proj(v_hat.swapaxes(1, 2).reshape(B, L, -1))
@@ -139,10 +153,16 @@ class TransformerBlock(nn.Module):
             config.hidden_size, config.rms_norm_eps
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        mask: mx.array,
+        cache=None,
+        window_size: Optional[int] = None,
+    ) -> mx.array:
         residual = x
         x = self.input_layernorm(x)
-        x = self.self_attn(x, mask, cache)
+        x = self.self_attn(x, mask, cache, window_size=window_size)
         x = residual + x
 
         residual = x
