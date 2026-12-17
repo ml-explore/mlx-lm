@@ -3,7 +3,7 @@
 import copy
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -149,6 +149,76 @@ def create_attention_mask(
         return create_causal_mask(N, offset, window_size=window_size)
     else:
         return "causal"
+
+
+def _leaf_caches(prompt_cache: List[Any]) -> Iterator[Any]:
+    """The cache of each layer, with the CacheList wrappers removed."""
+    for c in prompt_cache:
+        if isinstance(c, CacheList):
+            yield from c.caches
+        else:
+            yield c
+
+
+def shardable_prompt_cache(prompt_cache: List[Any], size: int) -> bool:
+    """Whether rank slices of the cache rebuild exactly.
+
+    Only plain KV caches qualify, and only when the feature dimension of every
+    array divides the number of ranks.
+    """
+    if size < 2:
+        return False
+    for c in _leaf_caches(prompt_cache):
+        if type(c) is not KVCache:
+            return False
+        for array in (c.keys, c.values):
+            if array is not None and array.shape[-1] % size != 0:
+                return False
+    return True
+
+
+def shard_prompt_cache(prompt_cache: List[Any], rank: int, size: int) -> None:
+    """Keep this rank's slice of each cache, along the feature dimension.
+
+    Every rank of a tensor-parallel group holds the same replicated cache, for
+    example the shared latent of an MLA model. Each rank stores a different
+    slice, so the stored entries take a fraction of the memory.
+    """
+    sliced = []
+    for c in _leaf_caches(prompt_cache):
+        for name in ("keys", "values"):
+            array = getattr(c, name)
+            if array is not None:
+                d = array.shape[-1] // size
+                # A plain slice shares its parent's buffer: make a copy.
+                array = mx.contiguous(array[..., rank * d : (rank + 1) * d])
+                setattr(c, name, array)
+                sliced.append(array)
+    # A lazy slice keeps its full parent alive, so materialize the slices.
+    mx.eval(sliced)
+
+
+def gather_prompt_cache(prompt_cache: List[Any], group: mx.distributed.Group) -> None:
+    """Rebuild each cache from the slices of all ranks.
+
+    The inverse of ``shard_prompt_cache``: the slices concatenate in rank order
+    along the feature dimension.
+    """
+    size = group.size()
+    for c in _leaf_caches(prompt_cache):
+        for name in ("keys", "values"):
+            array = getattr(c, name)
+            if array is not None:
+                # all_gather concatenates along the first axis, so move the
+                # feature axis to the front, gather, then restore the layout.
+                moved = mx.moveaxis(array, -1, 0)
+                gathered = mx.distributed.all_gather(moved, group=group)
+                d = moved.shape[0]
+                middle = moved.shape[1:]
+                gathered = gathered.reshape(size, d, *middle)
+                axes = tuple(range(2, 2 + len(middle))) + (0, 1)
+                gathered = gathered.transpose(*axes)
+                setattr(c, name, gathered.reshape(*middle, size * d))
 
 
 class _BaseCache:

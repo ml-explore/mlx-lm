@@ -100,8 +100,10 @@ class Indexer(nn.Module):
 
         if cache is not None:
             k, _ = cache.update_and_fetch(k, k)
-            # Avoid unevaluated graph growing infinitely
-            cache.values = mx.zeros_like(cache.keys)
+            # Detach the values graph without a full-size fill: the indexer
+            # never reads values, and the next in-place write repeats the
+            # keys' write, so an alias to the keys is enough.
+            cache.values = cache.keys
         if k.shape[2] <= self.index_topk:
             return None
         scores = q @ k.swapaxes(-1, -2)
@@ -114,9 +116,12 @@ class Indexer(nn.Module):
             scores = (mx.maximum(scores, 0) * weights).sum(axis=1, keepdims=True)
         if mask is not None:
             scores = mx.where(mask, scores, -float("inf"))
-        return mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
+        topk = mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
             ..., -self.index_topk :
         ]
+        # The slice shares the score-sized parent's buffer: copy it, or the
+        # parent stays pinned for as long as the top-k is in use.
+        return mx.contiguous(topk)
 
 
 class DeepseekV32Attention(nn.Module):

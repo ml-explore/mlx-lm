@@ -324,7 +324,8 @@ def blocked_topk(indexer, x, qr, mask, cache, block=4096):
     k = indexer.rope(k, offset=offset)
     if cache is not None:
         k, _ = cache.update_and_fetch(k, k)
-        cache.values = mx.zeros_like(cache.keys)
+        # Same detach as the Indexer: an alias to the keys, no fill.
+        cache.values = cache.keys
     n = k.shape[2]
     if n <= indexer.index_topk:
         return None
