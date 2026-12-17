@@ -135,9 +135,11 @@ class MuseGlimmerWindowTests(unittest.TestCase):
         )
         self.assertIsNotNone(out, "window kernel unsupported")
         err = (
-            out.reshape(1, H, L, D).astype(mx.float32)
-            - ref.astype(mx.float32)
-        ).abs().max().item()
+            (out.reshape(1, H, L, D).astype(mx.float32) - ref.astype(mx.float32))
+            .abs()
+            .max()
+            .item()
+        )
         self.assertLess(err, 2e-2, f"window kernel vs array mask: {err}")
 
 
