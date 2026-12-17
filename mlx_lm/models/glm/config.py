@@ -24,4 +24,5 @@ class ModelArgs(BaseModelArgs):
     max_position_embeddings: Optional[int] = None
     attention_bias: bool = False
     rope_theta: float = 10000
+    partial_rotary_factor: float = 0.5
     tie_word_embeddings: bool = True
