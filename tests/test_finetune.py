@@ -277,6 +277,12 @@ class TestDora(unittest.TestCase):
         params["keys"] = ["self_attn.k_proj"]
         check_config(params)
 
+    def test_dora_embedding_rejects_quantized(self):
+        embedding = nn.QuantizedEmbedding(100, 128, group_size=64, bits=4)
+        with self.assertRaises(ValueError) as e:
+            DoRAEmbedding.from_base(embedding, r=8)
+        self.assertIn("quantization", str(e.exception))
+
     def test_dora_m_parameter(self):
         dora_lin = DoRALinear(input_dims=100, output_dims=100)
         self.assertTrue(
