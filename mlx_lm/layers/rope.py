@@ -28,6 +28,7 @@ class SuScaledRoPE(nn.Module):
         long_factor: Union[List[float], float] = 1.0,
         short_mscale: Optional[float] = None,
         long_mscale: Optional[float] = None,
+        use_short_factor: bool = False,
     ):
         """
         Su Scaled Rotary Embedding layer.
@@ -51,13 +52,20 @@ class SuScaledRoPE(nn.Module):
               ``original_max_position_embeddings``.  Default: ``1.0``.
             short_mscale (float, optional): Scale the input prior to embedding.
             long_mscale (float, optional): Scale the input prior to embedding.
+            use_short_factor (bool, optional): Rotate every position with
+              ``short_factor`` (and ``short_mscale``) instead of
+              ``long_factor``. The choice is fixed when the layer is built and
+              never switches during generation, so the KV cache never mixes
+              frequencies. Only use it when prompt plus generation stays
+              within ``original_max_position_embeddings``. Default: ``False``.
         """
         super().__init__()
         self.original_max_position_embeddings = original_max_position_embeddings
         self.dim = dims
 
         freqs = base ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims)
-        self._freqs = mx.array(long_factor, dtype=mx.float32) * freqs
+        rope_factor = short_factor if use_short_factor else long_factor
+        self._freqs = mx.array(rope_factor, dtype=mx.float32) * freqs
 
         def default_scale(factor):
             return math.sqrt(
@@ -65,7 +73,8 @@ class SuScaledRoPE(nn.Module):
             )
 
         factor = max_position_embeddings / original_max_position_embeddings
-        self._scale = long_mscale or (1.0 if factor <= 1.0 else default_scale(factor))
+        mscale = short_mscale if use_short_factor else long_mscale
+        self._scale = mscale or (1.0 if factor <= 1.0 else default_scale(factor))
 
     def __call__(self, x, offset: Union[int, mx.array] = 0):
         return mx.fast.rope(
@@ -368,6 +377,7 @@ def initialize_rope(
             ],
             short_factor=scaling_config["short_factor"],
             long_factor=scaling_config["long_factor"],
+            use_short_factor=scaling_config.get("use_short_factor", False),
         )
     elif rope_type == "proportional":
         return ProportionalRoPE(

@@ -47,6 +47,7 @@ class Attention(nn.Module):
                 long_factor=args.rope_scaling["long_factor"],
                 short_mscale=args.rope_scaling["short_mscale"],
                 long_mscale=args.rope_scaling["long_mscale"],
+                use_short_factor=args.rope_scaling.get("use_short_factor", False),
             )
 
     def __call__(
