@@ -843,6 +843,96 @@ class TestModels(unittest.TestCase):
                 mx.allclose(single_next, batched_next, rtol=1e-4, atol=1e-4)
             )
 
+    def test_lfm3_vl(self):
+        from mlx_lm.models import lfm3, lfm3_vl
+
+        text_config = dict(
+            model_type="lfm3",
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=1000,
+            norm_eps=1e-5,
+            conv_bias=False,
+            conv_L_cache=3,
+            layer_types=["conv", "full_attention", "conv", "sliding_attention"],
+            sliding_window=4,
+            rope_parameters={
+                "full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5},
+                "sliding_attention": {"rope_theta": 1e4},
+            },
+        )
+        config = {"model_type": "lfm3_vl", "text_config": text_config}
+        args = lfm3_vl.ModelArgs.from_dict(config)
+        self.model_test_runner(
+            lfm3_vl.Model(args), "lfm3_vl", 128, args.text.num_hidden_layers
+        )
+
+        # Flat checkpoints put the text config fields at the top level.
+        flat = lfm3_vl.ModelArgs.from_dict(
+            {**text_config, "model_type": "lfm3_vl", "vision_config": {}}
+        )
+        self.assertEqual(flat.text.hidden_size, args.text.hidden_size)
+        self.assertEqual(flat.text.layer_types, args.text.layer_types)
+        self.assertEqual(flat.text.rope_parameters, args.text.rope_parameters)
+
+        text = lfm3.Model(lfm3.ModelArgs.from_dict(text_config))
+        vl = lfm3_vl.Model(args)
+        vl.model.language_model.update(text.model.parameters())
+        tokens = mx.array([[1, 2, 3, 4, 5, 6, 7]])
+        self.assertTrue(mx.array_equal(vl(tokens), text(tokens)))
+        cache = vl.make_cache()
+        self.assertEqual([type(c) for c in cache], [type(c) for c in text.make_cache()])
+        self.assertEqual(cache[3].max_size, 4)
+
+        # HF and mlx-vlm checkpoints carry the encoders and an lm_head.
+        expected = dict(tree_flatten(vl.parameters()))
+        hf = {}
+        for k, v in expected.items():
+            if k.endswith("conv.conv.weight"):
+                v = v.transpose(0, 2, 1)
+            hf[k.replace(".self_attn.gate_proj.", ".self_attn.g_proj.")] = v
+        hf["model.vision_tower.encoder.weight"] = mx.zeros((2,))
+        hf["model.multi_modal_projector.linear_1.weight"] = mx.zeros((2,))
+        hf["lm_head.weight"] = mx.zeros((128, 64))
+        hf["lm_head.scales"] = mx.zeros((128, 2))
+        vlm = {}
+        for k, v in hf.items():
+            if k.startswith("model.language_model."):
+                k = "language_model.model." + k.removeprefix("model.language_model.")
+            elif k.startswith("model."):
+                k = k.removeprefix("model.")
+            else:
+                k = "language_model." + k
+            vlm[k] = v
+        for name, weights in [("hf", hf), ("mlx-vlm", vlm), ("mlx-lm", expected)]:
+            with self.subTest(layout=name):
+                sanitized = vl.sanitize(weights)
+                self.assertEqual(sanitized.keys(), expected.keys())
+                for k, v in expected.items():
+                    self.assertTrue(mx.array_equal(sanitized[k], v), k)
+
+        # HF checkpoints can keep tie_word_embeddings at the top level and omit
+        # model_type from text_config.
+        text_no_type = {k: v for k, v in text_config.items() if k != "model_type"}
+        untied = lfm3_vl.Model(
+            lfm3_vl.ModelArgs.from_dict(
+                {
+                    "model_type": "lfm3_vl",
+                    "text_config": text_no_type,
+                    "tie_word_embeddings": False,
+                }
+            )
+        )
+        untied_weights = untied.sanitize(vlm)
+        self.assertIn("lm_head.weight", untied_weights)
+        self.assertIn("lm_head.scales", untied_weights)
+        untied.update({"lm_head": {"weight": mx.zeros((128, 64))}})
+        self.assertTrue(mx.array_equal(untied(tokens), mx.zeros((1, 7, 128))))
+
     def test_lfm2_intermediate_size(self):
         from mlx_lm.models import lfm2
 
