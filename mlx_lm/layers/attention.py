@@ -1,13 +1,14 @@
 # Copyright © 2025 Apple Inc.
 
 import math
+from functools import partial
 from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_map
 
-from mlx_lm.kernels import sparse_mla
+from mlx_lm.kernels.sparse_attention import indexed_attention, supports
 
 __all__ = [
     "MultiLinear",
@@ -221,6 +222,22 @@ class QuantizedMultiLinear(nn.Module):
 SPARSE_QUERY_BLOCK = 1024
 
 
+@partial(mx.compile, shapeless=True)
+def _head_sum(scores, weights):
+    # One score and one weight slice per head: ReLU, weight and add, in head order.
+    out = 0
+    for score, weight in zip(scores, weights):
+        out = out + mx.maximum(score, 0) * weight
+    return out
+
+
+def head_sum(scores, weights):
+    # Indexer scores summed over heads in the stock order: [b, H, s, n] -> [b, 1, s, n].
+    # Split outside the compiled graph, which is shapeless: one graph for every shape.
+    H = scores.shape[1]
+    return _head_sum(mx.split(scores, H, axis=1), mx.split(weights, H, axis=1))
+
+
 def min_context(attn, q_pe, kv_latent, k_pe):
     # Cache length from which prefill takes the sparse path. With the fused kernel it is
     # faster than dense attention in our measurements as soon as the cache holds more than
@@ -228,7 +245,14 @@ def min_context(attn, q_pe, kv_latent, k_pe):
     if (
         attn.sparse_prefill_fused
         and not attn.training
-        and sparse_mla.supports(q_pe[0], kv_latent[0, 0], k_pe[0, 0])
+        and supports(
+            q_pe.shape[1],
+            kv_latent.shape[-1],
+            q_pe.dtype,
+            kv_latent.dtype,
+            k_pe.dtype,
+            rope=q_pe.shape[-1],
+        )
     ):
         return attn.sparse_prefill_fused_min_context
     return attn.sparse_prefill_min_context
@@ -238,14 +262,12 @@ def fused_sparse_attention(attn, q_nope, q_pe, kv_latent, k_pe, topk, mask, B, L
     # sparse_attention in one Metal kernel that reads the selected rows by index,
     # or None when the kernel doesn't support the inputs.
     kv, kp = kv_latent[0, 0], k_pe[0, 0]
-    if not sparse_mla.supports(q_pe[0], kv, kp):
-        return None
     idx = topk[0, 0].astype(mx.int32)  # [L, K]
     if mask is not None:
         valid = mx.take_along_axis(mask.reshape(L, -1), idx, axis=-1)
         idx = mx.where(valid, idx, -1)  # the kernel skips -1
     q = attn.embed_q(q_nope)[0]  # [H, L, 512]
-    out = sparse_mla.sparse_mla_attention(q, q_pe[0], kv, kp, idx, attn.scale)
+    out = indexed_attention(q, kv, None, idx, attn.scale, q_pe=q_pe[0], k_pe=kp)
     if out is None:
         return None
     out = attn.unembed_out(out[None])  # [1, H, L, v_head_dim]
@@ -313,8 +335,11 @@ def blocked_topk(indexer, x, qr, mask, cache, block=4096):
     best_v = best_i = None
     for s0 in range(0, n, block):
         s1 = min(n, s0 + block)
-        sc = mx.maximum(q @ k[:, :, s0:s1].swapaxes(-1, -2), 0) * weights
-        sc = sum(sc[:, h : h + 1] for h in range(sc.shape[1]))  # [b, 1, s, blk]
+        kb = k[:, :, s0:s1]
+        if best_v is not None:
+            # Only after the previous merge: one block's scores alive at a time.
+            kb = mx.depends(kb, best_v)
+        sc = head_sum(q @ kb.swapaxes(-1, -2), weights)  # [b, 1, s, blk]
         if mask is not None:
             sc = mx.where(mask[..., s0:s1], sc, -float("inf"))
         ids = mx.broadcast_to(mx.arange(s0, s1), sc.shape)
