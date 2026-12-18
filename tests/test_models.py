@@ -675,6 +675,120 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_nemochonk(self):
+        from mlx_lm.models import nemochonk
+
+        args = nemochonk.ModelArgs(
+            model_type="nemochonk",
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=32,
+            rms_norm_eps=1e-5,
+            hybrid_layer_pattern="M-*EME",
+            gdp={
+                "n_qk_heads": 2,
+                "n_v_heads": 2,
+                "qk_head_dim": 32,
+                "v_head_dim": 32,
+                "conv_kernel_size": 4,
+                "num_householder": 3,
+                "decay": {"activation": "softplus", "lower_bound": None},
+            },
+            dsa={
+                "topk": 4,
+                "n_heads": 2,
+                "head_dim": 32,
+                "norm_eps": 1e-6,
+            },
+            moe={
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 64,
+                "expert_latent_dim": 32,
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "router_bias_space": "score",
+            },
+            residual={
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "retention": {"init": 0.999, "max_forget": 0.1},
+                }
+            },
+        )
+        model = nemochonk.Model(args)
+        self.model_test_runner(
+            model,
+            args.model_type,
+            args.vocab_size,
+            len(model.layers),
+        )
+
+        # Verify sparse DSA path (sequence length > topk) and prefill/decode parity.
+        x = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+        logits_full = model(x)
+        cache = model.make_cache()
+        _ = model(x[:, :-1], cache=cache)
+        logits_step = model(x[:, -1:], cache=cache)
+        mx.eval(logits_full, logits_step)
+        self.assertTrue(
+            mx.allclose(logits_full[:, -1, :], logits_step[:, 0, :], atol=1e-2).item()
+        )
+
+        # Verify sanitize drops vision and MTP weights cleanly.
+        cur = dict(tree_flatten(model.parameters()))
+        extra = {
+            **cur,
+            "vision_encoder.patch_conv.weight": mx.zeros((4,)),
+            "mtp.linear.weight": mx.zeros((4,)),
+            "mtp_layers.0.gate.weight": mx.zeros((4,)),
+            "model.layers.0.mlp.w1.qscale_weight": mx.zeros((4,)),
+        }
+        self.assertEqual(sorted(model.sanitize(extra)), sorted(cur))
+
+        # Verify one-token sparse decode ignores left-padding keys in a mixed-length batch.
+        from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList
+
+        short_prefill = mx.array([[10, 11]])
+        short_next = mx.array([[12]])
+        c_solo = model.make_cache()
+        _ = model(short_prefill, cache=c_solo)
+        solo_out = model(short_next, cache=c_solo)
+
+        # Batch of 2: row 0 has 6 real tokens (> topk=4), row 1 has 4 left-pad + 2 real tokens (< topk=4).
+        batched_prefill = mx.array([[1, 2, 3, 4, 5, 6], [0, 0, 0, 0, 10, 11]])
+        batched_next = mx.array([[7], [12]])
+        c_batch = [
+            ArraysCache(size=2, left_padding=[0, 4])
+            if layer.is_linear
+            else CacheList(BatchKVCache([0, 4]), BatchKVCache([0, 4]))
+            for layer in model.layers
+        ]
+        _ = model(batched_prefill, cache=c_batch)
+        batch_out = model(batched_next, cache=c_batch)
+        mx.eval(solo_out, batch_out)
+        self.assertTrue(
+            mx.allclose(solo_out[0], batch_out[1], atol=1e-2).item()
+        )
+
+        # Verify native mxfp4 quantization on SwitchLinear experts.
+        nn.quantize(
+            model,
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+            class_predicate=lambda p, m: hasattr(m, "to_quantized")
+            and "switch_mlp" in p,
+        )
+        q_out = model(x)
+        mx.eval(q_out)
+        self.assertEqual(q_out.shape, (1, 8, args.vocab_size))
+        self.assertTrue(mx.all(mx.isfinite(q_out)).item())
+
     def test_lfm3(self):
         from mlx_lm.models import lfm3
 
