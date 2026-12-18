@@ -1583,15 +1583,21 @@ class PromptTrie:
         common_prefix = index
         if index > 0:
             best = None
-            stack = [(current, [])]
+            # The tokens from the stop to the node: one list, cut back at each pop.
+            path = []
+            stack = [(current, 0, None)]
             while stack:
-                current, extra = stack.pop()
-                if "__value__" in current:
-                    if best is None or len(extra) < len(best):
-                        best = extra
-                elif best is None or len(extra) < len(best):
-                    for tok in current:
-                        stack.append((current[tok], extra + [tok]))
+                node, depth, tok = stack.pop()
+                if depth:
+                    del path[depth - 1 :]
+                    path.append(tok)
+
+                if "__value__" in node:
+                    if best is None or depth < len(best):
+                        best = list(path)
+                elif best is None or depth + 1 < len(best):
+                    for child in node:
+                        stack.append((node[child], depth + 1, child))
             longer = tokens[:index] + best
         return PromptTrieResult(model, None, shorter, longer, common_prefix)
 
