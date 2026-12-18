@@ -741,6 +741,8 @@ class DecoderLayer(nn.Module):
         cache: Any | None,
         ids: mx.array,
     ) -> mx.array:
+        # Integer ids must not be differentiated, e.g. under `mx.checkpoint`.
+        ids = mx.stop_gradient(ids)
         if self.ple is not None:
             h = h + self.ple(h, ids, cache, mask=conv_mask)
 
