@@ -339,6 +339,10 @@ class Model(nn.Module):
                 nk = k.replace(
                     ".moe.router.expert_bias", ".mlp.gate.e_score_correction_bias"
                 )
+                if nk in new_weights:
+                    raise ValueError(
+                        f"Conflicting router bias keys: {k} and {nk}"
+                    )
                 new_weights[nk] = new_weights.pop(k).astype(mx.float32)
 
         # 3. Router gate weight stays float32 (selection is logit-sensitive).
@@ -347,10 +351,17 @@ class Model(nn.Module):
                 new_weights[k] = new_weights[k].astype(mx.float32)
 
         # 4. Stack per-expert weights into SwitchGLU layout [E, out, in].
+        #    Idempotent: an already-converted checkpoint (no per-expert keys,
+        #    switch_mlp present) passes through untouched, so reloading a
+        #    converted model does not fail here.
         for l in range(args.num_hidden_layers):
             src = f"model.layers.{l}.mlp.experts."
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 dst = f"model.layers.{l}.mlp.switch_mlp.{proj}.weight"
+                if f"{src}0.{proj}.weight" not in new_weights:
+                    if dst not in new_weights:
+                        raise KeyError(f"Missing expert weights for {dst}")
+                    continue
                 stacked = []
                 for e in range(args.num_experts):
                     key = f"{src}{e}.{proj}.weight"

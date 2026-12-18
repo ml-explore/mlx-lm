@@ -127,3 +127,59 @@ def test_sanitize_covers_real_checkpoint_keys():
     missing = param_keys - set(sanitized)
     assert not leftover, f"ungemappte Keys: {sorted(leftover)[:10]}"
     assert not missing, f"fehlende Parameter: {sorted(missing)[:10]}"
+
+
+def test_sanitize_idempotent():
+    # Reload-Sicherheit: load() ruft sanitize bedingungslos auf. Ein bereits
+    # konvertierter Checkpoint (switch_mlp gestapelt, Bias umbenannt, kein
+    # fp8 mehr) muss sanitize-stabil durchlaufen — sonst scheitert jedes
+    # erneute Laden des konvertierten Modells.
+    args = tiny_args()
+    H, D, NH, NKV, INTER, E, V = 32, 16, 4, 2, 24, 8, 64
+
+    def fp8(shape):
+        arr = mx.to_fp8(mx.random.normal(shape))
+        scales = mx.ones(tuple(max(1, s // 64) for s in shape))
+        return arr, scales
+
+    w = {
+        "model.embed_tokens.weight": mx.random.normal((V, H)).astype(mx.bfloat16),
+        "lm_head.weight": mx.random.normal((V, H)).astype(mx.bfloat16),
+        "model.norm.weight": mx.random.normal((H,)).astype(mx.bfloat16),
+    }
+    for l in range(args.num_hidden_layers):
+        p = f"model.layers.{l}."
+        for n in ("input_layernorm", "post_attention_layernorm",
+                  "post_attn_norm", "post_ffn_norm"):
+            w[p + n + ".weight"] = mx.random.normal((H,)).astype(mx.bfloat16)
+        a = p + "self_attn."
+        for name, shape in (("q_proj", (NH * D, H)), ("k_proj", (NKV * D, H)),
+                            ("v_proj", (NKV * D, H)), ("o_proj", (NH * D, H))):
+            arr, sc = fp8(shape)
+            w[a + name + ".weight"] = arr
+            w[a + name + ".weight_scale_inv"] = sc
+        w[a + "q_norm.weight"] = mx.random.normal((D,)).astype(mx.bfloat16)
+        w[a + "k_norm.weight"] = mx.random.normal((D,)).astype(mx.bfloat16)
+        w[p + "mlp.gate.weight"] = mx.random.normal((E, H)).astype(mx.float32)
+        w[p + "moe.router.expert_bias"] = mx.random.normal((E,)).astype(mx.float32)
+        expert_shapes = (("gate_proj", (INTER, H)), ("up_proj", (INTER, H)),
+                         ("down_proj", (H, INTER)))
+        for e in range(E):
+            for proj, shape in expert_shapes:
+                arr, sc = fp8(shape)
+                w[f"{p}mlp.experts.{e}.{proj}.weight"] = arr
+                w[f"{p}mlp.experts.{e}.{proj}.weight_scale_inv"] = sc
+        for proj, shape in expert_shapes:
+            arr, sc = fp8(shape)
+            w[f"{p}mlp.shared_experts.{proj}.weight"] = arr
+            w[f"{p}mlp.shared_experts.{proj}.weight_scale_inv"] = sc
+
+    model = Model(args)
+    out1 = model.sanitize(dict(w))
+    out2 = model.sanitize(dict(out1))
+    assert set(out1) == set(out2)
+    for k in out1:
+        np.testing.assert_allclose(
+            np.asarray(out1[k].astype(mx.float32)),
+            np.asarray(out2[k].astype(mx.float32)),
+        )
