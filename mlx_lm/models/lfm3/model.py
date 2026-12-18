@@ -15,6 +15,7 @@ from mlx_lm.models.lfm3.layers import DecoderLayer
 __all__ = [
     "Lfm3Model",
     "Model",
+    "make_cache",
 ]
 
 
@@ -70,6 +71,18 @@ class Lfm3Model(nn.Module):
         return self.embedding_norm(h)
 
 
+def make_cache(layers: list[DecoderLayer], sliding_window: int | None) -> list[Any]:
+    caches = []
+    for layer in layers:
+        if layer.layer_type == "conv":
+            caches.append(ArraysCache(size=1))
+        elif layer.layer_type == "sliding_attention":
+            caches.append(RotatingKVCache(max_size=sliding_window))
+        else:
+            caches.append(KVCache())
+    return caches
+
+
 class Model(nn.Module):
     model_args = ModelArgs
 
@@ -100,12 +113,4 @@ class Model(nn.Module):
         return self.model.layers
 
     def make_cache(self) -> list[Any]:
-        caches = []
-        for layer in self.layers:
-            if layer.layer_type == "conv":
-                caches.append(ArraysCache(size=1))
-            elif layer.layer_type == "sliding_attention":
-                caches.append(RotatingKVCache(max_size=self.args.sliding_window))
-            else:
-                caches.append(KVCache())
-        return caches
+        return make_cache(self.layers, self.args.sliding_window)
