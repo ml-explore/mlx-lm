@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 from mlx_lm.models.base import BaseModelArgs
 
@@ -20,4 +21,6 @@ class ModelArgs(BaseModelArgs):
     norm_epsilon: float = 1e-5
     vocab_size: int = 49152
     rope_theta: float = 100000
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
+    max_position_embeddings: int = 4096
     tie_word_embeddings: bool = True
