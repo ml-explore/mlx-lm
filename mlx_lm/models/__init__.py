@@ -34,6 +34,7 @@ MODEL_REMAPPING = {
     "qwen3_5_moe": "qwen3_5",
     "qwen3_vl_moe": "qwen3_vl",
     "solar_open": "glm4_moe",
+    "inkling2_loop": "inkling2",
 }
 
 
