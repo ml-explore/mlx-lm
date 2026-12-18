@@ -52,8 +52,18 @@ def sigmoid_logit_add_select(
     Returns:
         ``(ids, weights)`` with ``ids`` int32 ``[T, top_k]`` and ``weights``
         float32 ``[T, top_k]``.
+
+    Non-finite safety (review hardening): NaN scores never win selection
+    (an all-NaN row falls back to the lowest indices); ±inf stay selectable;
+    NaN logits map to weight 0.5 instead of propagating NaN. Finite inputs
+    are bit-identical to the unprotected path.
     """
     scores = (gates + e_score_correction_bias).astype(mx.float32)
+    # NaN and -inf collapse to the lowest finite float: they never win over
+    # real scores, and an all-degenerate row still selects deterministically
+    # (lowest indices) instead of re-picking masked slots.
+    neg = mx.finfo(scores.dtype).min
+    scores = mx.nan_to_num(scores, nan=neg, neginf=neg)
     expert_range = mx.arange(scores.shape[-1])
     ids = []
     for _ in range(top_k):
@@ -63,9 +73,8 @@ def sigmoid_logit_add_select(
             expert_range == mx.expand_dims(idx, -1), -mx.inf, scores
         )
     ids = mx.stack(ids, axis=-1).astype(mx.int32)
-    weights = mx.sigmoid(
-        mx.take_along_axis(gates.astype(mx.float32), ids, axis=-1)
-    )
+    selected = mx.take_along_axis(gates.astype(mx.float32), ids, axis=-1)
+    weights = mx.sigmoid(mx.nan_to_num(selected, nan=0.0))
     if renormalize:
         weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
     return ids, weights

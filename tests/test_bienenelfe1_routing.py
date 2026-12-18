@@ -52,3 +52,32 @@ def test_routing_bias_only_affects_selection_not_weights():
     assert set(ids_np.tolist()) == {0, 1, 2}
     # Gewichte der gewählten (Logit 0) = 0.5; Expert 5 NICHT gewählt trotz Logit 2
     np.testing.assert_allclose(np.asarray(w)[0], 0.5, rtol=1e-6)
+
+
+def test_routing_nonfinite_inputs_stay_finite_and_deterministic():
+    # Review-Befund: NaN/±inf in den Router-Logits dürfen keine NaN-Gewichte
+    # erzeugen und NaN darf bei der Auswahl nicht gewinnen.
+    gates = np.array(
+        [[np.nan, 1.0, 2.0, -np.inf, 3.0, 0.5, -1.0, np.inf]], dtype=np.float32
+    )
+    bias = np.zeros(8, dtype=np.float32)
+    ids, w = sigmoid_logit_add_select(mx.array(gates), mx.array(bias), 2)
+    mx.eval(ids, w)
+    ids_np = np.asarray(ids)[0]
+    assert bool(mx.all(mx.isfinite(w)).item()), f"NaN-Gewichte: {np.asarray(w)}"
+    assert ids_np.min() >= 0 and ids_np.max() < 8
+    assert len(set(ids_np.tolist())) == 2
+    # +inf-Expert (7) muss gewählt werden; NaN-Position (0) darf es nicht sein
+    assert 7 in ids_np.tolist()
+    assert 0 not in ids_np.tolist()
+
+
+def test_routing_all_nan_row_is_deterministic():
+    # Komplett NaN-Zeile -> deterministischer Fallback (niedrigste Indizes),
+    # Gewichte sigmoid(0)=0.5 statt NaN.
+    gates = mx.full((1, 8), float("nan"), dtype=mx.float32)
+    bias = mx.zeros((8,), dtype=mx.float32)
+    ids, w = sigmoid_logit_add_select(gates, bias, 2)
+    mx.eval(ids, w)
+    np.testing.assert_array_equal(np.asarray(ids), [[0, 1]])
+    np.testing.assert_allclose(np.asarray(w), 0.5, rtol=1e-6)
