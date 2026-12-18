@@ -248,6 +248,15 @@ class TestTokenizers(unittest.TestCase):
         )
         self.assertEqual(out, expected)
 
+    def test_deepseek_v32_developer_before_user(self):
+        messages = [
+            {"role": "developer", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+        ]
+        # There is no reasoning to drop, so the prompts must match.
+        expected = deepseek_v32.encode_messages(messages, drop_thinking=False)
+        self.assertEqual(deepseek_v32.encode_messages(messages), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
