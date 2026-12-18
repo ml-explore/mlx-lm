@@ -6,6 +6,7 @@ from mlx_lm.tool_parsers import (
     function_gemma,
     gemma4,
     glm47,
+    inkling2,
     json_tools,
     kimi_k2,
     kimi_k3,
@@ -68,6 +69,10 @@ class TestToolParsing(unittest.TestCase):
             (
                 '<atem:invoke name="multiply">\n<atem:parameter name="a">12234585</atem:parameter><atem:parameter name="b">48838483920</atem:parameter>\n</atem:invoke>',
                 muse_spark,
+            ),
+            (
+                '{"name":"multiply","args":{"a":12234585,"b":48838483920}}',
+                inkling2,
             ),
         ]
 
@@ -146,6 +151,10 @@ class TestToolParsing(unittest.TestCase):
             (
                 '<atem:invoke name="get_current_temperature">\n<atem:parameter name="location">London</atem:parameter>\n</atem:invoke>',
                 muse_spark,
+            ),
+            (
+                '{"name":"get_current_temperature","args":{"location":"London"}}',
+                inkling2,
             ),
         ]
         tools = [
@@ -908,6 +917,131 @@ class TestToolParsing(unittest.TestCase):
         )
         tool_call = qwen3_coder.parse_tool_call(test_case, tools)
         self.assertEqual(tool_call["arguments"], {"path": "a>b"})
+
+    def test_inkling2(self):
+        from types import SimpleNamespace
+
+        from mlx_lm.generate import TextStateMachine
+        from mlx_lm.tokenizer_utils import _infer_tool_parser
+
+        for payload, expected in (
+            (
+                '{"name":"search","args":{"query":"mlx","filters":'
+                '{"tags":["a","b"],"active":true,"limit":null}}}',
+                {
+                    "name": "search",
+                    "arguments": {
+                        "query": "mlx",
+                        "filters": {"tags": ["a", "b"], "active": True, "limit": None},
+                    },
+                },
+            ),
+            ('{"name":"ping","args":{}}', {"name": "ping", "arguments": {}}),
+            ('{"name":" ping "}', {"name": "ping", "arguments": {}}),
+            (
+                '{"name":"ping","arguments":{"x":1}}',
+                {"name": "ping", "arguments": {"x": 1}},
+            ),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(inkling2.parse_tool_call(payload, None), expected)
+
+        for bad in (
+            "",
+            "   ",
+            "not json",
+            '["not", "an", "object"]',
+            '{"args":{"x":1}}',
+            '{"name":"","args":{}}',
+            '{"name":"   ","args":{}}',
+            '{"name":"f","args":["list"]}',
+            '{"name":"f","args":null}',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    inkling2.parse_tool_call(bad, None)
+
+        def infer(tpl=None, *tokens):
+            tok = SimpleNamespace(
+                chat_template=tpl, get_vocab=lambda: dict.fromkeys(tokens, 0)
+            )
+            return _infer_tool_parser(tok)
+
+        self.assertEqual(
+            infer("<|message_model|>fn<|content_invoke_tool_json|>{}<|end_message|>"),
+            "inkling2",
+        )
+        self.assertEqual(
+            infer(
+                None,
+                "<|message_model|>",
+                "<|content_invoke_tool_json|>",
+                "<|end_message|>",
+            ),
+            "inkling2",
+        )
+        self.assertIsNone(
+            infer(None, "<|content_invoke_tool_json|>", "<|end_message|>")
+        )
+
+        sm = TextStateMachine.from_tokenizer(
+            SimpleNamespace(
+                has_thinking=False,
+                has_tool_calling=True,
+                tool_call_start=inkling2.tool_call_start,
+                tool_call_end=inkling2.tool_call_end,
+                structural_markers=(),
+                response_transitions=inkling2.RESPONSE_FORMAT["transitions"],
+            )
+        )
+
+        def run(text, step=None):
+            reader = sm.reader(state=inkling2.RESPONSE_FORMAT["initial_state"])
+            delta = TextStateMachine.Delta()
+            step = step or len(text)
+            for i in range(0, len(text), step):
+                delta += reader.feed(text[i : i + step])
+            return delta + reader.finish()
+
+        stream = (
+            "<|message_model|><|content_thinking|>Let me check weather and time.<|end_message|>"
+            '<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Tokyo"}}<|end_message|>'
+            '<|message_model|>get_time<|content_invoke_tool_json|>{"name":"get_time","args":{"tz":"UTC"}}<|end_message|>'
+            "<|message_model|><|content_text|>Calling both tools.<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+        for step in (1, 3, 7, len(stream)):
+            with self.subTest(step=step):
+                delta = run(stream, step)
+                self.assertEqual(delta.reasoning, "Let me check weather and time.")
+                self.assertEqual(delta.content, "Calling both tools.")
+                self.assertEqual(
+                    [inkling2.parse_tool_call(tc, None) for tc in delta.tool_calls],
+                    [
+                        {"name": "get_weather", "arguments": {"city": "Tokyo"}},
+                        {"name": "get_time", "arguments": {"tz": "UTC"}},
+                    ],
+                )
+
+        self.assertEqual(
+            run("Plain answer."), TextStateMachine.Delta(content="Plain answer.")
+        )
+        self.assertEqual(
+            run("<|message_model|><|end_message|>after"),
+            TextStateMachine.Delta(content="after"),
+        )
+
+        extra = (
+            "<|message_model|><|content_tool_error|>tool failed<|end_message|>"
+            "<|message_model|><|content_invoke_tool_text|>raw call<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+        for step in (1, 5, len(extra)):
+            with self.subTest(extra_step=step):
+                self.assertEqual(
+                    run(extra, step),
+                    TextStateMachine.Delta(content="tool failedraw call"),
+                )
 
 
 if __name__ == "__main__":

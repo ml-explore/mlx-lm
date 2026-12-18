@@ -704,6 +704,8 @@ def _infer_tool_parser(tokenizer):
             return "mistral"
         elif "<atem:function_calls>" in chat_template:
             return "muse_spark"
+        elif "<|content_invoke_tool_json|>" in chat_template:
+            return "inkling2"
         elif "<tool_call>" in chat_template and "tool_call.name" in chat_template:
             return "json_tools"
 
@@ -712,6 +714,12 @@ def _infer_tool_parser(tokenizer):
     vocab = tokenizer.get_vocab()
     if _is_xtml_vocab(vocab):
         return "kimi_k3"
+    elif {
+        "<|message_model|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+    } <= vocab.keys():
+        return "inkling2"
     elif "<|tool_call_start|>" in vocab and "<|tool_call_end|>" in vocab:
         return "pythonic"
 
@@ -801,6 +809,8 @@ def load(
         tool_parser = parser.parse_tool_call
         tool_call_start = parser.tool_call_start
         tool_call_end = parser.tool_call_end
+        if response_format is None:
+            response_format = getattr(parser, "RESPONSE_FORMAT", None)
         tokenizer_config["tool_parser_type"] = tool_parser_type
     else:
         tool_parser = None
