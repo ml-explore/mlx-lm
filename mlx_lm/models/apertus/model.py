@@ -44,13 +44,17 @@ class ApertusModel(nn.Module):
 
 
 class Model(nn.Module):
+    model_args = ModelArgs
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
         self.model_type = args.model_type
         self.model = ApertusModel(args)
         if not args.tie_word_embeddings:
-            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+            self.lm_head = nn.Linear(
+                args.hidden_size, args.output_vocab_size, bias=False
+            )
 
     def __call__(
         self,
@@ -60,6 +64,8 @@ class Model(nn.Module):
         out = self.model(inputs, cache)
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
+            if self.args.output_vocab_size < self.args.vocab_size:
+                out = out[..., : self.args.output_vocab_size]
         else:
             out = self.lm_head(out)
         return out
