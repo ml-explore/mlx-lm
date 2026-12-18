@@ -28,6 +28,21 @@ _NGRAM_CONSTANTS = (
 
 _NGRAM_SHARD_RE = re.compile(r"\.ngram_embedding\.shard_(\d+)\.")
 
+_EXPERT_RE = re.compile(
+    r"(.*\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight"
+)
+
+
+def _dequant_fp8(weight: mx.array, scale_inv: mx.array) -> mx.array:
+    """An FP8 weight with one scale for each 128 x 128 block, in bfloat16."""
+    b = 128
+    m, n = weight.shape
+    weight = mx.from_fp8(weight, dtype=mx.bfloat16)
+    weight = mx.pad(weight, [(0, -m % b), (0, -n % b)])
+    rows, cols = weight.shape
+    weight = weight.reshape(rows // b, b, cols // b, b) * scale_inv[:, None, :, None]
+    return weight.reshape(rows, cols)[:m, :n].astype(mx.bfloat16)
+
 
 def _check_ngram_constant(model, key: str, value: mx.array) -> None:
     layer = int(key.split(".layers.")[1].split(".")[0])
@@ -83,12 +98,28 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         for k in weights
     )
 
-    out = {}
+    # FP8 checkpoints store each expert on its own, with 128 x 128 block scales.
+    weights = dict(weights)
+    for k in [k for k in weights if k.endswith(".weight_scale_inv")]:
+        w = k[: -len("_scale_inv")]
+        weights[w] = _dequant_fp8(weights[w], weights.pop(k))
+    for k in [k for k in weights if k.endswith("ngram_embedding.weight_scale")]:
+        p, scale = k[: -len("weight_scale")], weights.pop(k)
+        for q in [q for q in weights if q.startswith(p)]:
+            v = weights[q]
+            if v.dtype == mx.uint8 and q.endswith(".weight"):
+                v = mx.from_fp8(v, dtype=scale.dtype)
+            if mx.issubdtype(v.dtype, mx.floating):
+                weights[q] = v * scale
+
+    out, experts = {}, {}
     for k, v in weights.items():
         # Not in this text-only port: the MTP head and the vision tower.
         if k.startswith(("mtp.", "model.mtp.")):
             continue
-        if k.startswith(("model.visual.", "visual.", "vision_tower.")):
+        if k.startswith(
+            ("model.visual.", "model.vision_tower.", "visual.", "vision_tower.")
+        ):
             continue
 
         # Prefixes: HF `model.language_model.`, mlx-vlm `language_model.`.
@@ -116,6 +147,9 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             base = k[: -len("experts.down_proj")]
             out[base + "switch_mlp.down_proj.weight"] = v
             continue
+        if m := _EXPERT_RE.fullmatch(k):
+            experts.setdefault((m[1], m[3]), {})[int(m[2])] = v
+            continue
 
         # torch (C, 1, K) to mlx (C, K, 1); a converted weight has shape[1] > 1.
         if k.endswith("conv1d.weight") and v.ndim == 3 and v.shape[1] == 1:
@@ -123,6 +157,11 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         if fold and k.endswith(_FOLD_ONE):
             v = 1.0 + v
         out[k] = v
+
+    for (base, proj), parts in experts.items():
+        out[f"{base}.switch_mlp.{proj}.weight"] = mx.stack(
+            [parts[i] for i in range(len(parts))]
+        )
 
     # Merge the checkpoint's block inject into the mix down.
     for k in [k for k in out if k.endswith("block_inject_weight.weight")]:
