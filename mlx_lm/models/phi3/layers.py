@@ -43,6 +43,7 @@ class Attention(nn.Module):
                 original_max_position_embeddings=args.original_max_position_embeddings,
                 short_factor=args.rope_scaling["short_factor"],
                 long_factor=args.rope_scaling["long_factor"],
+                use_short_factor=args.rope_scaling.get("use_short_factor", False),
             )
         else:
             rope_scale = 1.0

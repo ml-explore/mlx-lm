@@ -304,6 +304,56 @@ class TestModels(unittest.TestCase):
         mx.eval(x)
         self.assertTrue((x == 1).all())
 
+    def test_su_scaled_rope_short_factor(self):
+        dims = 8
+        short_factor = [1.0, 1.5, 2.0, 2.5]
+        long_factor = [1.0, 2.0, 4.0, 8.0]
+        kwargs = dict(
+            dims=dims,
+            max_position_embeddings=131072,
+            original_max_position_embeddings=4096,
+            short_factor=short_factor,
+            long_factor=long_factor,
+            short_mscale=1.0,
+            long_mscale=1.0,
+        )
+        x = mx.random.normal((1, 2, 16, dims))
+
+        # Default is unchanged: long_factor, whatever short_factor is
+        y_long = rope_layers.SuScaledRoPE(**kwargs)(x)
+        y_long2 = rope_layers.SuScaledRoPE(**{**kwargs, "short_factor": [9.0] * 4})(x)
+        self.assertTrue(mx.allclose(y_long, y_long2))
+
+        # Opting in rotates with short_factor
+        y_short = rope_layers.SuScaledRoPE(**kwargs, use_short_factor=True)(x)
+        self.assertFalse(mx.allclose(y_short, y_long))
+
+        base_freqs = 10000.0 ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims)
+        expected = mx.fast.rope(
+            x,
+            dims,
+            traditional=False,
+            base=None,
+            scale=1.0,
+            offset=0,
+            freqs=mx.array(short_factor) * base_freqs,
+        )
+        self.assertTrue(mx.allclose(y_short, expected, atol=1e-5))
+
+    def test_initialize_rope_longrope_short_factor(self):
+        config = {
+            "type": "longrope",
+            "original_max_position_embeddings": 4096,
+            "short_factor": [1.0, 1.5, 2.0, 2.5],
+            "long_factor": [1.0, 2.0, 4.0, 8.0],
+        }
+        x = mx.random.normal((1, 2, 16, 8))
+        rope_long = rope_layers.initialize_rope(8, 10000.0, False, config, 131072)
+        rope_short = rope_layers.initialize_rope(
+            8, 10000.0, False, {**config, "use_short_factor": True}, 131072
+        )
+        self.assertFalse(mx.allclose(rope_long(x), rope_short(x)))
+
     def test_yarn_rope_no_mutation(self):
         rope = rope_layers.YarnRoPE(
             dims=8,
