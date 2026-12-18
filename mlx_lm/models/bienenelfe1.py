@@ -54,9 +54,11 @@ def sigmoid_logit_add_select(
         float32 ``[T, top_k]``.
 
     Non-finite safety (review hardening): NaN scores never win selection
-    (an all-NaN row falls back to the lowest indices); ±inf stay selectable;
-    NaN logits map to weight 0.5 instead of propagating NaN. Finite inputs
-    are bit-identical to the unprotected path.
+    (an all-NaN row falls back to the lowest indices); ±inf stay selectable
+    (+inf collapses to finfo.max, which still dominates every finite score,
+    so the selection order is unchanged); NaN logits map to weight 0.5
+    instead of propagating NaN. Finite inputs are bit-identical to the
+    unprotected path.
     """
     scores = (gates + e_score_correction_bias).astype(mx.float32)
     # NaN and -inf collapse to the lowest finite float: they never win over
