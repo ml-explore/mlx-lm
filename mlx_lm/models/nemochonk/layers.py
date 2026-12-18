@@ -291,6 +291,10 @@ class GDPAttention(nn.Module):
         beta_exp = mx.sigmoid(self.beta_proj(x).astype(mx.float32)).reshape(
             B, T * R, H
         )
+        if mask is not None:
+            g_tok = mx.where(mask[..., None], g_tok, 1.0)
+            mask_exp = mx.repeat(mask, R, axis=1)[..., None]
+            beta_exp = mx.where(mask_exp, beta_exp, 0.0)
 
         state = cache[1] if cache is not None and cache[1] is not None else None
         if state is None:
@@ -307,6 +311,7 @@ class GDPAttention(nn.Module):
         )
         if cache is not None:
             cache[1] = new_state
+            cache.advance(T)
 
         y = _gdp_gate_norm(
             y_tok.reshape(B, T, self.v_inner),
@@ -415,8 +420,14 @@ class DSAAttention(nn.Module):
             idx = topk_indices[:, :, 0, :]
             k_sel = mx.take_along_axis(k, idx[..., None], axis=2)
             v_sel = mx.take_along_axis(v, idx[..., None], axis=2)
+            sel_mask = None
+            if isinstance(mask, mx.array):
+                m = mx.broadcast_to(mask, (B, 1, 1, k.shape[2]))
+                sel_mask = mx.take_along_axis(m, topk_indices, axis=-1)
+                if sel_mask.dtype != mx.bool_:
+                    sel_mask = sel_mask.astype(q.dtype)
             out = mx.fast.scaled_dot_product_attention(
-                q, k_sel, v_sel, scale=self.scale, mask=None
+                q, k_sel, v_sel, scale=self.scale, mask=sel_mask
             )
         else:
             S = k.shape[2]

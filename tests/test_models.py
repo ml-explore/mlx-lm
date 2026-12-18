@@ -750,6 +750,31 @@ class TestModels(unittest.TestCase):
         }
         self.assertEqual(sorted(model.sanitize(extra)), sorted(cur))
 
+        # Verify one-token sparse decode ignores left-padding keys in a mixed-length batch.
+        from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList
+
+        short_prefill = mx.array([[10, 11]])
+        short_next = mx.array([[12]])
+        c_solo = model.make_cache()
+        _ = model(short_prefill, cache=c_solo)
+        solo_out = model(short_next, cache=c_solo)
+
+        # Batch of 2: row 0 has 6 real tokens (> topk=4), row 1 has 4 left-pad + 2 real tokens (< topk=4).
+        batched_prefill = mx.array([[1, 2, 3, 4, 5, 6], [0, 0, 0, 0, 10, 11]])
+        batched_next = mx.array([[7], [12]])
+        c_batch = [
+            ArraysCache(size=2, left_padding=[0, 4])
+            if layer.is_linear
+            else CacheList(BatchKVCache([0, 4]), BatchKVCache([0, 4]))
+            for layer in model.layers
+        ]
+        _ = model(batched_prefill, cache=c_batch)
+        batch_out = model(batched_next, cache=c_batch)
+        mx.eval(solo_out, batch_out)
+        self.assertTrue(
+            mx.allclose(solo_out[0], batch_out[1], atol=1e-2).item()
+        )
+
         # Verify native mxfp4 quantization on SwitchLinear experts.
         nn.quantize(
             model,
