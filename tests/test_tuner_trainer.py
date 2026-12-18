@@ -299,6 +299,81 @@ class TestTunerTrainer(unittest.TestCase):
 
         mx.eval(mx.grad(loss_fn)(embeddings))
 
+    def test_qwen4_exp_grad_checkpoint(self):
+        from mlx.utils import tree_flatten
+
+        from mlx_lm.models import qwen4_exp
+        from mlx_lm.tuner.trainer import grad_checkpoint
+        from mlx_lm.tuner.utils import linear_to_lora_layers
+
+        args = qwen4_exp.ModelArgs(
+            model_type="qwen4_exp",
+            text_config=dict(
+                hidden_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=32,
+                vocab_size=1000,
+                rms_norm_eps=1e-6,
+                full_attention_interval=4,
+                num_experts=8,
+                num_experts_per_tok=2,
+                moe_intermediate_size=32,
+                shared_expert_intermediate_size=32,
+                linear_num_key_heads=2,
+                linear_num_value_heads=4,
+                linear_key_head_dim=16,
+                linear_value_head_dim=16,
+                linear_conv_kernel_dim=4,
+                hc_count=4,
+                hc_lowrank=16,
+                indexer_n_heads=2,
+                indexer_kv_heads=1,
+                indexer_head_dim=16,
+                indexer_budget=8,
+                indexer_compress_ratio=4,
+                ngram_size=3,
+                heads_per_ngram=2,
+                ngram_vocab_size_base=101,
+                ple_embed_dim=128,
+                ple_layer_ids=[2],
+                eos_token_id=1,
+                rope_parameters={
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.25,
+                },
+            ),
+        )
+        mx.random.seed(0)
+        model = qwen4_exp.Model(args)
+        model.eval()
+        model.freeze()
+        linear_to_lora_layers(model, 4, {"rank": 4, "scale": 1.0, "dropout": 0.0})
+        tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=mx.int32)
+
+        def loss_fn(current_model, inputs):
+            return current_model(inputs).astype(mx.float32).mean()
+
+        loss_ref, grads_ref = nn.value_and_grad(model, loss_fn)(model, tokens)
+        mx.eval(loss_ref, grads_ref)
+
+        # The PLE layer takes integer token ids, which must not be differentiated.
+        layer_cls = type(model.model.layers[0])
+        self.addCleanup(setattr, layer_cls, "__call__", layer_cls.__call__)
+        grad_checkpoint(model.model.layers[0])
+        loss, grads = nn.value_and_grad(model, loss_fn)(model, tokens)
+        mx.eval(loss, grads)
+
+        self.assertTrue(mx.isfinite(loss).item())
+        self.assertTrue(mx.array_equal(loss, loss_ref).item())
+        flat = tree_flatten(grads)
+        self.assertGreater(len(flat), 0)
+        for _, g in flat:
+            self.assertTrue(mx.all(mx.isfinite(g)).item())
+        for (k, g), (_, g_ref) in zip(flat, tree_flatten(grads_ref)):
+            self.assertTrue(mx.allclose(g, g_ref, atol=1e-5, rtol=1e-4).item(), k)
+
 
 if __name__ == "__main__":
     unittest.main()
