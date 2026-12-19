@@ -1,3 +1,4 @@
+# Copyright © 2026 Apple Inc.
 """Bienenelfe-Mini (`bienenelfe1`) — native MLX port for mlx-lm.
 
 Forward pass follows the reference implementation from
@@ -71,9 +72,7 @@ def sigmoid_logit_add_select(
     for _ in range(top_k):
         idx = mx.argmax(scores, axis=-1)  # ties -> lowest index
         ids.append(idx)
-        scores = mx.where(
-            expert_range == mx.expand_dims(idx, -1), -mx.inf, scores
-        )
+        scores = mx.where(expert_range == mx.expand_dims(idx, -1), -mx.inf, scores)
     ids = mx.stack(ids, axis=-1).astype(mx.int32)
     selected = mx.take_along_axis(gates.astype(mx.float32), ids, axis=-1)
     weights = mx.sigmoid(mx.nan_to_num(selected, nan=0.0))
@@ -151,9 +150,21 @@ class Bienenelfe1Attention(nn.Module):
 
     def __call__(self, x, mask=None, cache=None):
         B, L, _ = x.shape
-        q = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = self.k_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        v = self.v_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        q = (
+            self.q_proj(x)
+            .reshape(B, L, self.n_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+        )
+        k = (
+            self.k_proj(x)
+            .reshape(B, L, self.n_kv_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+        )
+        v = (
+            self.v_proj(x)
+            .reshape(B, L, self.n_kv_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+        )
 
         # Q/K-norm per head, BEFORE RoPE (reference lines 175-181).
         q = self.q_norm(q)
@@ -307,9 +318,11 @@ class Model(nn.Module):
 
     def make_cache(self):
         return [
-            KVCache()
-            if t == "full_attention"
-            else RotatingKVCache(max_size=self.args.sliding_window)
+            (
+                KVCache()
+                if t == "full_attention"
+                else RotatingKVCache(max_size=self.args.sliding_window)
+            )
             for t in self.args.layer_types
         ]
 
@@ -351,9 +364,7 @@ class Model(nn.Module):
                     ".moe.router.expert_bias", ".mlp.gate.e_score_correction_bias"
                 )
                 if nk in new_weights:
-                    raise ValueError(
-                        f"Conflicting router bias keys: {k} and {nk}"
-                    )
+                    raise ValueError(f"Conflicting router bias keys: {k} and {nk}")
                 new_weights[nk] = new_weights.pop(k).astype(mx.float32)
 
         # 3. Router gate weight stays float32 (selection is logit-sensitive).

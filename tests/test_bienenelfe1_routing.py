@@ -1,5 +1,6 @@
-import numpy as np
+# Copyright © 2026 Apple Inc.
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mlx_lm.models.bienenelfe1 import sigmoid_logit_add_select
@@ -24,9 +25,7 @@ def test_routing_matches_reference_random(T, E, top_k):
     logits = rng.standard_normal((T, E)).astype(np.float32) * 4
     bias = rng.standard_normal(E).astype(np.float32) * 5
     ids_ref, w_ref = ref_routing(logits, bias, top_k)
-    ids, w = sigmoid_logit_add_select(
-        mx.array(logits), mx.array(bias), top_k
-    )
+    ids, w = sigmoid_logit_add_select(mx.array(logits), mx.array(bias), top_k)
     mx.eval(ids, w)  # mx.eval returns None; this forces evaluation
     np.testing.assert_array_equal(np.asarray(ids), ids_ref)
     np.testing.assert_allclose(np.asarray(w), w_ref, rtol=1e-6, atol=1e-6)
@@ -46,7 +45,7 @@ def test_routing_bias_only_affects_selection_not_weights():
     logits = np.zeros((1, 8), dtype=np.float32)
     logits[0, 5] = 2.0  # Expert 5 hat hohes unbiaisiertes Logit
     bias = np.zeros(8, dtype=np.float32)
-    bias[:3] = 10.0     # Bias hebt Experts 0-2 in der Auswahl über 5
+    bias[:3] = 10.0  # Bias hebt Experts 0-2 in der Auswahl über 5
     ids, w = sigmoid_logit_add_select(mx.array(logits), mx.array(bias), 3)
     ids_np = np.asarray(ids)[0]
     assert set(ids_np.tolist()) == {0, 1, 2}

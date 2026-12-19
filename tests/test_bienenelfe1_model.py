@@ -1,9 +1,9 @@
+# Copyright © 2026 Apple Inc.
 import json
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
-import pytest
 from mlx.utils import tree_flatten
 
 from mlx_lm.models.bienenelfe1 import Model, ModelArgs
@@ -11,14 +11,27 @@ from mlx_lm.models.bienenelfe1 import Model, ModelArgs
 
 def tiny_args():
     return ModelArgs(
-        vocab_size=64, hidden_size=32, num_hidden_layers=4,
-        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
-        rms_norm_eps=1e-6, rope_theta=2000.0, max_position_embeddings=128,
-        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=24,
-        shared_expert_intermediate_size=24, norm_topk_prob=False,
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rms_norm_eps=1e-6,
+        rope_theta=2000.0,
+        max_position_embeddings=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=24,
+        shared_expert_intermediate_size=24,
+        norm_topk_prob=False,
         sliding_window=7,
-        layer_types=["sliding_attention", "sliding_attention",
-                     "sliding_attention", "full_attention"],
+        layer_types=[
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+        ],
     )
 
 
@@ -55,6 +68,7 @@ def test_rope_only_on_sliding_layers():
 
 def test_make_cache_types():
     from mlx_lm.models.cache import KVCache, RotatingKVCache
+
     model = Model(tiny_args())
     caches = model.make_cache()
     assert len(caches) == 4
@@ -83,22 +97,43 @@ def test_sanitize_covers_real_checkpoint_keys():
     # V=128, H=64, D=64, NH=2, NKV=1, INTER=SHARED=64 – alles % 64 == 0.
     # E=384 muss zur echten Key-Anzahl pro Layer passen (sonst stapelt sanitize nur 8 von 384).
     H, D, NH, NKV, INTER, SHARED, E, V = 64, 64, 2, 1, 64, 64, 384, 128
+
     def shape_of(k):
-        if k == "lm_head.weight": return (V, H)
-        if k == "model.embed_tokens.weight": return (V, H)
-        if k.endswith(("input_layernorm.weight", "post_attention_layernorm.weight",
-                       "post_attn_norm.weight", "post_ffn_norm.weight")) or k == "model.norm.weight":
+        if k == "lm_head.weight":
+            return (V, H)
+        if k == "model.embed_tokens.weight":
+            return (V, H)
+        if (
+            k.endswith(
+                (
+                    "input_layernorm.weight",
+                    "post_attention_layernorm.weight",
+                    "post_attn_norm.weight",
+                    "post_ffn_norm.weight",
+                )
+            )
+            or k == "model.norm.weight"
+        ):
             return (H,)
-        if k.endswith("q_proj.weight"): return (NH * D, H)
-        if k.endswith(("k_proj.weight", "v_proj.weight")): return (NKV * D, H)
-        if k.endswith("o_proj.weight"): return (NH * D, H)
-        if k.endswith(("q_norm.weight", "k_norm.weight")): return (D,)
-        if k.endswith("mlp.gate.weight"): return (E, H)
-        if k.endswith("expert_bias"): return (E,)
+        if k.endswith("q_proj.weight"):
+            return (NH * D, H)
+        if k.endswith(("k_proj.weight", "v_proj.weight")):
+            return (NKV * D, H)
+        if k.endswith("o_proj.weight"):
+            return (NH * D, H)
+        if k.endswith(("q_norm.weight", "k_norm.weight")):
+            return (D,)
+        if k.endswith("mlp.gate.weight"):
+            return (E, H)
+        if k.endswith("expert_bias"):
+            return (E,)
         inter = INTER if ".experts." in k else SHARED
-        if k.endswith(("gate_proj.weight", "up_proj.weight")): return (inter, H)
-        if k.endswith("down_proj.weight"): return (H, inter)
+        if k.endswith(("gate_proj.weight", "up_proj.weight")):
+            return (inter, H)
+        if k.endswith("down_proj.weight"):
+            return (H, inter)
         raise ValueError(f"unmapped key: {k}")
+
     weights = {}
     for k in real_keys:
         if k.endswith("weight_scale_inv"):
@@ -111,16 +146,30 @@ def test_sanitize_covers_real_checkpoint_keys():
             weights[k] = mx.random.normal(shape_of(k)).astype(mx.float32)
         else:
             weights[k] = mx.random.normal(shape_of(k)).astype(mx.bfloat16)
-    model = Model(ModelArgs(
-        vocab_size=V, hidden_size=H, num_hidden_layers=50,
-        num_attention_heads=NH, num_key_value_heads=NKV, head_dim=D,
-        rms_norm_eps=1e-6, rope_theta=2000.0, max_position_embeddings=262144,
-        num_experts=E, num_experts_per_tok=2, moe_intermediate_size=INTER,
-        shared_expert_intermediate_size=SHARED, norm_topk_prob=False,
-        sliding_window=513,
-        layer_types=["full_attention" if i % 5 == 4 else "sliding_attention" for i in range(50)],
-        quantization_config={"weight_block_size": [64, 64]},
-    ))
+    model = Model(
+        ModelArgs(
+            vocab_size=V,
+            hidden_size=H,
+            num_hidden_layers=50,
+            num_attention_heads=NH,
+            num_key_value_heads=NKV,
+            head_dim=D,
+            rms_norm_eps=1e-6,
+            rope_theta=2000.0,
+            max_position_embeddings=262144,
+            num_experts=E,
+            num_experts_per_tok=2,
+            moe_intermediate_size=INTER,
+            shared_expert_intermediate_size=SHARED,
+            norm_topk_prob=False,
+            sliding_window=513,
+            layer_types=[
+                "full_attention" if i % 5 == 4 else "sliding_attention"
+                for i in range(50)
+            ],
+            quantization_config={"weight_block_size": [64, 64]},
+        )
+    )
     sanitized = model.sanitize(dict(weights))
     param_keys = {k for k, _ in tree_flatten(model.parameters())}
     leftover = set(sanitized) - param_keys
@@ -149,12 +198,20 @@ def test_sanitize_idempotent():
     }
     for l in range(args.num_hidden_layers):
         p = f"model.layers.{l}."
-        for n in ("input_layernorm", "post_attention_layernorm",
-                  "post_attn_norm", "post_ffn_norm"):
+        for n in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "post_attn_norm",
+            "post_ffn_norm",
+        ):
             w[p + n + ".weight"] = mx.random.normal((H,)).astype(mx.bfloat16)
         a = p + "self_attn."
-        for name, shape in (("q_proj", (NH * D, H)), ("k_proj", (NKV * D, H)),
-                            ("v_proj", (NKV * D, H)), ("o_proj", (NH * D, H))):
+        for name, shape in (
+            ("q_proj", (NH * D, H)),
+            ("k_proj", (NKV * D, H)),
+            ("v_proj", (NKV * D, H)),
+            ("o_proj", (NH * D, H)),
+        ):
             arr, sc = fp8(shape)
             w[a + name + ".weight"] = arr
             w[a + name + ".weight_scale_inv"] = sc
@@ -162,8 +219,11 @@ def test_sanitize_idempotent():
         w[a + "k_norm.weight"] = mx.random.normal((D,)).astype(mx.bfloat16)
         w[p + "mlp.gate.weight"] = mx.random.normal((E, H)).astype(mx.float32)
         w[p + "moe.router.expert_bias"] = mx.random.normal((E,)).astype(mx.float32)
-        expert_shapes = (("gate_proj", (INTER, H)), ("up_proj", (INTER, H)),
-                         ("down_proj", (H, INTER)))
+        expert_shapes = (
+            ("gate_proj", (INTER, H)),
+            ("up_proj", (INTER, H)),
+            ("down_proj", (H, INTER)),
+        )
         for e in range(E):
             for proj, shape in expert_shapes:
                 arr, sc = fp8(shape)
