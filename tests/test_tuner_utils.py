@@ -12,13 +12,17 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from mlx_lm.layers.moe import SwitchLinear
 from mlx_lm.models import mistral3
-from mlx_lm.tuner.lora import LoRALinear
+from mlx_lm.models.afm7.layers import FusedLinear, FusedLoRALinear
+from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
+from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
 from mlx_lm.tuner.utils import (
     linear_to_lora_layers,
     load_adapter_weights,
     load_adapters,
     print_trainable_parameters,
+    remove_lora_layers,
 )
 
 
@@ -296,6 +300,92 @@ class TestLoadAdapterWeights(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             load_adapter_weights(model, path=path, fine_tune_type="lora")
         self.assertIn("lora_typo", str(cm.exception))
+
+
+class _MixedAdapterLayer(nn.Module):
+    def __init__(self, *, include_switch=True, include_fused=True):
+        super().__init__()
+        self.proj = nn.Linear(8, 8, bias=False)
+        if include_switch:
+            self.switch = SwitchLinear(8, 8, num_experts=2, bias=False)
+        if include_fused:
+            self.fused = FusedLinear(8, [4, 4])
+
+
+class _MixedAdapterModel(nn.Module):
+    def __init__(self, *, include_switch=True, include_fused=True):
+        super().__init__()
+        self.embed = nn.Embedding(16, 8)
+        self.layers = [
+            _MixedAdapterLayer(
+                include_switch=include_switch, include_fused=include_fused
+            )
+        ]
+
+
+class TestRemoveLoraLayers(unittest.TestCase):
+    def test_removes_lora_linear_switch_embedding_and_custom_to_lora(self):
+        model = _MixedAdapterModel()
+        orig_embed = model.embed
+        orig_proj = model.layers[0].proj
+        orig_switch = model.layers[0].switch
+        orig_fused = model.layers[0].fused
+
+        linear_to_lora_layers(
+            model,
+            num_layers=1,
+            config={**LORA_PARAMETERS, "keys": ["embed", "proj", "switch", "fused"]},
+            use_dora=False,
+        )
+        self.assertIsInstance(model.embed, LoRAEmbedding)
+        self.assertIsInstance(model.layers[0].proj, LoRALinear)
+        self.assertIsInstance(model.layers[0].switch, LoRASwitchLinear)
+        self.assertIsInstance(model.layers[0].fused, FusedLoRALinear)
+
+        remove_lora_layers(model)
+
+        self.assertIs(model.embed, orig_embed)
+        self.assertIs(model.layers[0].proj, orig_proj)
+        self.assertIs(model.layers[0].switch, orig_switch)
+        self.assertIs(model.layers[0].fused, orig_fused)
+
+    def test_removes_dora_linear_and_dora_embedding(self):
+        model = _MixedAdapterModel(include_switch=False, include_fused=False)
+        orig_embed = model.embed
+        orig_proj = model.layers[0].proj
+
+        linear_to_lora_layers(
+            model,
+            num_layers=1,
+            config={**LORA_PARAMETERS, "keys": ["embed", "proj"]},
+            use_dora=True,
+        )
+        self.assertIsInstance(model.embed, DoRAEmbedding)
+        self.assertIsInstance(model.layers[0].proj, DoRALinear)
+
+        remove_lora_layers(model)
+
+        self.assertIs(model.embed, orig_embed)
+        self.assertIs(model.layers[0].proj, orig_proj)
+
+    def test_removes_quantized_lora_and_dora_layers(self):
+        model = _MixedAdapterModel(include_switch=False, include_fused=False)
+        model.layers[0].proj = nn.QuantizedLinear.from_linear(
+            nn.Linear(64, 64, bias=False), group_size=32, bits=4
+        )
+        orig_qproj = model.layers[0].proj
+
+        linear_to_lora_layers(
+            model,
+            num_layers=1,
+            config={**LORA_PARAMETERS, "keys": ["proj"]},
+            use_dora=True,
+        )
+        self.assertIsInstance(model.layers[0].proj, DoRALinear)
+
+        remove_lora_layers(model)
+
+        self.assertIs(model.layers[0].proj, orig_qproj)
 
 
 if __name__ == "__main__":

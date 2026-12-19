@@ -247,8 +247,14 @@ def remove_lora_layers(model: nn.Module) -> nn.Module:
     """
     reset_layers = []
     for name, module in model.named_modules():
-        if isinstance(module, LoRALinear):
+        if isinstance(module, (LoRALinear, DoRALinear, LoRASwitchLinear)):
             reset_layers.append((name, module.linear))
+        elif isinstance(module, (LoRAEmbedding, DoRAEmbedding)):
+            reset_layers.append((name, module.embedding))
+        elif hasattr(module, "fuse") and hasattr(module, "linear"):
+            reset_layers.append((name, module.linear))
+        elif hasattr(module, "fuse") and hasattr(module, "embedding"):
+            reset_layers.append((name, module.embedding))
     if len(reset_layers) > 0:
         model.update_modules(tree_unflatten(reset_layers))
     return model
