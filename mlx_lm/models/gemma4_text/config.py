@@ -42,6 +42,7 @@ class ModelArgs(BaseModelArgs):
     top_k_experts: Optional[int] = None
     moe_intermediate_size: Optional[int] = None
     layer_types: Optional[List[str]] = None
+    per_layer_config: Optional[Dict] = None
     tie_word_embeddings: bool = True
 
     def __post_init__(self):
@@ -65,3 +66,7 @@ class ModelArgs(BaseModelArgs):
             self.layer_types = (pattern * (self.num_hidden_layers // len(pattern) + 1))[
                 : self.num_hidden_layers
             ]
+        if self.per_layer_config is not None:
+            self.per_layer_config = {
+                int(i): config for i, config in self.per_layer_config.items()
+            }

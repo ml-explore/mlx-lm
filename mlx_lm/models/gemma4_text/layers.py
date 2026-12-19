@@ -48,23 +48,22 @@ class Attention(nn.Module):
         self.is_sliding = self.layer_type == "sliding_attention"
         self.has_kv = layer_idx < config.num_hidden_layers - config.num_kv_shared_layers
 
-        self.head_dim = (
-            config.global_head_dim
-            if self.layer_type == "full_attention"
-            and hasattr(config, "global_head_dim")
-            and config.global_head_dim
-            else config.head_dim
-        )
-
         dim = config.hidden_size
         self.n_heads = config.num_attention_heads
+        self.head_dim = config.head_dim
+        self.n_kv_heads = config.num_key_value_heads
 
         # K-eq-V for full attention layers (26B/31B models)
         self.use_k_eq_v = config.attention_k_eq_v and not self.is_sliding
-        if self.use_k_eq_v and config.num_global_key_value_heads is not None:
-            self.n_kv_heads = config.num_global_key_value_heads
+        if config.per_layer_config is not None:
+            layer_config = config.per_layer_config.get(layer_idx, {})
+            self.head_dim = layer_config.get("head_dim", self.head_dim)
+            self.n_kv_heads = layer_config.get("num_key_value_heads", self.n_kv_heads)
         else:
-            self.n_kv_heads = config.num_key_value_heads
+            if self.layer_type == "full_attention" and config.global_head_dim:
+                self.head_dim = config.global_head_dim
+            if self.use_k_eq_v and config.num_global_key_value_heads is not None:
+                self.n_kv_heads = config.num_global_key_value_heads
 
         self.scale = 1.0
 
