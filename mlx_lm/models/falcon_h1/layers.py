@@ -229,6 +229,7 @@ class FalconH1Attention(nn.Module):
         self.num_kv_heads = args.num_key_value_heads
         self.head_dim = args.head_dim
         self.scale = self.head_dim**-0.5
+        self.key_multiplier = args.key_multiplier
 
         self.q_proj = nn.Linear(
             self.hidden_size, self.num_heads * self.head_dim, bias=args.attention_bias
@@ -259,7 +260,7 @@ class FalconH1Attention(nn.Module):
         B, L, _ = x.shape
 
         queries = self.q_proj(x)
-        keys = self.k_proj(x)
+        keys = self.k_proj(x) * self.key_multiplier
         values = self.v_proj(x)
 
         queries = queries.reshape(B, L, self.num_heads, -1).transpose(0, 2, 1, 3)
