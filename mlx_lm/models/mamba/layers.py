@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.common import swiglu
+from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.mamba.config import ModelArgs
 
@@ -59,23 +60,26 @@ class MambaBlock(nn.Module):
             self.intermediate_size, self.hidden_size, bias=args.use_bias
         )
 
-    def __call__(self, x, cache):
+    def __call__(self, x, cache, mask):
         if cache is None:
-            conv_cache, state_cache = None, None
+            conv_cache, state_cache, lengths = None, None, None
         else:
-            conv_cache, state_cache = cache[0], cache[1]
+            conv_cache, state_cache, lengths = cache[0], cache[1], cache.lengths
 
         output, (new_conv_cache, new_state_cache) = self._process_sequence(
-            x, conv_cache, state_cache
+            x, conv_cache, state_cache, mask, lengths
         )
 
         if isinstance(cache, ArraysCache):
             cache[0] = new_conv_cache
             cache[1] = new_state_cache
 
+        if cache:
+            cache.advance(output.shape[1])
+
         return output
 
-    def _process_sequence(self, x, conv_cache, state_cache):
+    def _process_sequence(self, x, conv_cache, state_cache, mask, lengths=None):
         B, T, D = x.shape
         xz = self.in_proj(x)
         x, z = xz.split(indices_or_sections=2, axis=-1)
@@ -85,13 +89,26 @@ class MambaBlock(nn.Module):
         else:
             x_full = mx.pad(x, [(0, 0), (K - 1, 0), (0, 0)])
         conv_out = self.conv1d(x_full)
-        new_conv_cache = x_full[:, -(K - 1) :, :]
+        n_keep = K - 1
+        if lengths is not None:
+            ends = mx.clip(lengths, 0, T)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            new_conv_cache = mx.take_along_axis(x_full, positions, axis=1)
+        else:
+            new_conv_cache = x_full[:, -n_keep:, :]
+
         x = nn.silu(conv_out)
         A = -mx.exp(self.A_log)
         current_state = state_cache
         y = []
         for t in range(T):
-            y_t, current_state = self.ssm_step(x[:, t], A, current_state)
+            y_t, new_state = self.ssm_step(x[:, t], A, current_state)
+            if mask is not None and current_state is not None:
+                current_state = mx.where(
+                    mask[:, t, None, None], new_state, current_state
+                )
+            else:
+                current_state = new_state
             y.append(y_t)
         y = mx.stack(y, axis=1)
         z = self.out_proj(swiglu(z, y))
@@ -125,8 +142,8 @@ class ResidualBlock(nn.Module):
         self.mixer = MambaBlock(args)
         self.norm = nn.RMSNorm(args.hidden_size)
 
-    def __call__(self, x: mx.array, cache):
-        return self.mixer(self.norm(x), cache) + x
+    def __call__(self, x: mx.array, cache, mask):
+        return self.mixer(self.norm(x), cache, mask) + x
 
 
 class Mamba(nn.Module):
@@ -140,6 +157,7 @@ class Mamba(nn.Module):
         x = self.embeddings(x)
         if cache is None:
             cache = [None] * len(self.layers)
+        mask = create_ssm_mask(x, cache[0])
         for layer, c in zip(self.layers, cache):
-            x = layer(x, c)
+            x = layer(x, c, mask)
         return self.norm_f(x)
