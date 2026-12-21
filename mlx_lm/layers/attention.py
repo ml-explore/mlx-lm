@@ -331,6 +331,7 @@ def blocked_topk(indexer, x, qr, mask, cache, block=4096):
 
     weights = indexer.weights_proj(x) * (indexer.n_heads**-0.5 * indexer.softmax_scale)
     weights = weights.swapaxes(-1, -2)[..., None]  # [b, H, s, 1]
+    forced_keys = getattr(indexer, "forced_keys", None)
 
     best_v = best_i = None
     for s0 in range(0, n, block):
@@ -342,6 +343,11 @@ def blocked_topk(indexer, x, qr, mask, cache, block=4096):
         sc = head_sum(q @ kb.swapaxes(-1, -2), weights)  # [b, 1, s, blk]
         if mask is not None:
             sc = mx.where(mask[..., s0:s1], sc, -float("inf"))
+        # Keys the indexer always keeps (e.g. attention sinks), as in stock.
+        if forced_keys is not None:
+            force = forced_keys(s, s0, s1, offset, cache, mask)
+            if force is not None:
+                sc = mx.where(force, mx.array(float("inf"), sc.dtype), sc)
         ids = mx.broadcast_to(mx.arange(s0, s1), sc.shape)
         if best_v is not None:
             sc = mx.concatenate([best_v, sc], axis=-1)
