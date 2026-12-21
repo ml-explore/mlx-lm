@@ -20,7 +20,7 @@ def _parse_json_calls(text: str) -> list[dict[str, Any]]:
     except json.JSONDecodeError:
         return []
     if not isinstance(payload, list):
-        return []
+        raise ValueError(f"Could not parse tool call from: {text}")
     calls = []
     for call in payload:
         name = call.get("name") if isinstance(call, dict) else None
