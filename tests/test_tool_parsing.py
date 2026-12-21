@@ -477,6 +477,8 @@ class TestToolParsing(unittest.TestCase):
         for text in (
             '[{"name": 1}]',
             '[{"name": 1, "arguments": {"cmd": "run[ARGS]{}"}}]',
+            '{"note": "ping[ARGS]{}"}',
+            '"ping[ARGS]{}"',
         ):
             with self.assertRaises(ValueError):
                 mistral.parse_tool_call(text, None)
