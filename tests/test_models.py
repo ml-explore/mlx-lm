@@ -20,13 +20,15 @@ from mlx_lm.layers.recurrent import (
     ssm_attn,
     ssm_update,
 )
+from mlx_lm.models import model_package
 from mlx_lm.models.cache import (
+    ArraysCache,
     BatchKVCache,
+    BatchRotatingKVCache,
     KVCache,
     RotatingKVCache,
     make_prompt_cache,
 )
-from mlx_lm.utils import model_package
 
 
 class TestModels(unittest.TestCase):
@@ -673,6 +675,174 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_lfm3(self):
+        from mlx_lm.models import lfm3
+
+        def make_args(**overrides):
+            defaults = dict(
+                model_type="lfm3",
+                vocab_size=10_000,
+                hidden_size=256,
+                intermediate_size=512,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=1000,
+                norm_eps=1e-5,
+                conv_bias=False,
+                conv_L_cache=7,
+                layer_types=["conv", "full_attention", "conv", "sliding_attention"],
+                sliding_window=8,
+                rope_parameters={
+                    "full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5},
+                    "sliding_attention": {"rope_theta": 1e4},
+                },
+            )
+            defaults.update(overrides)
+            return lfm3.ModelArgs(**defaults)
+
+        args = make_args()
+        self.assertEqual(args.head_dim, 64)
+        model = lfm3.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        # Full attention uses proportional partial RoPE; sliding uses full RoPE.
+        fa_rope = model.layers[1].self_attn.rope
+        swa_rope = model.layers[3].self_attn.rope
+        self.assertIsInstance(fa_rope, rope_layers.ProportionalRoPE)
+        self.assertIsInstance(swa_rope, nn.RoPE)
+        x = mx.arange(1, 65, dtype=mx.float32).reshape(1, 1, 1, 64)
+        y = fa_rope(x, offset=5)
+        self.assertTrue(mx.allclose(y[..., 16:32], x[..., 16:32]))
+        self.assertTrue(mx.allclose(y[..., 48:64], x[..., 48:64]))
+        self.assertFalse(mx.allclose(y[..., :16], x[..., :16]))
+
+        # Subset of layer_types (no sliding_attention or conv) and no sandwich norm.
+        subset_model = lfm3.Model(
+            make_args(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=2,
+                layer_types=["full_attention", "full_attention"],
+                sliding_window=None,
+                use_sandwich_norm=False,
+            )
+        )
+        self.assertFalse(hasattr(subset_model.layers[0], "post_operator_norm"))
+        self.assertFalse(hasattr(subset_model.layers[0], "post_ffn_norm"))
+        self.assertEqual(
+            subset_model(mx.array([[1, 2, 3]]), cache=subset_model.make_cache()).shape,
+            (1, 3, 256),
+        )
+
+        # Sanitize: prefix strip, g_proj rename, conv transpose, idempotency, tied lm_head.
+        conv_w = mx.arange(256 * 7, dtype=mx.float32).reshape(256, 1, 7)
+        gate_w = mx.ones((4, 256))
+        sanitized = model.sanitize(
+            {
+                "language_model.model.layers.0.conv.conv.weight": conv_w,
+                "model.layers.1.self_attn.g_proj.weight": gate_w,
+                "lm_head.weight": mx.zeros((10_000, 256)),
+            }
+        )
+        self.assertTrue(
+            mx.array_equal(
+                sanitized["model.layers.0.conv.conv.weight"],
+                conv_w.transpose(0, 2, 1),
+            )
+        )
+        self.assertIn("model.layers.1.self_attn.gate_proj.weight", sanitized)
+        self.assertNotIn("lm_head.weight", sanitized)
+        sanitized_twice = model.sanitize(sanitized)
+        self.assertTrue(
+            mx.array_equal(
+                sanitized_twice["model.layers.0.conv.conv.weight"],
+                sanitized["model.layers.0.conv.conv.weight"],
+            )
+        )
+
+        # Cached prefill, chunked prefill, decode, and left-padded batching past window.
+        with mx.stream(mx.cpu):
+            mx.random.seed(0)
+            cache_args = make_args(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                layer_types=[
+                    "conv",
+                    "full_attention",
+                    "conv",
+                    "sliding_attention",
+                    "conv",
+                    "sliding_attention",
+                ],
+                sliding_window=8,
+            )
+            cache_model = lfm3.Model(cache_args)
+            tokens = mx.random.randint(
+                0, cache_args.vocab_size, (1, 3 * cache_args.sliding_window)
+            )
+            full = cache_model(tokens)
+            for prefill in [
+                1,
+                cache_args.sliding_window,
+                cache_args.sliding_window + 4,
+            ]:
+                with self.subTest(prefill=prefill):
+                    cache = cache_model.make_cache()
+                    steps = [cache_model(tokens[:, :prefill], cache=cache)]
+                    for i in range(prefill, tokens.shape[1]):
+                        steps.append(cache_model(tokens[:, i : i + 1], cache=cache))
+                    cached = mx.concatenate(steps, axis=1)
+                    self.assertTrue(mx.allclose(full, cached, atol=1e-4))
+
+            # Multi-token chunked prefill on non-empty caches.
+            chunk_cache = cache_model.make_cache()
+            chunk_steps = [
+                cache_model(tokens[:, i : i + 6], cache=chunk_cache)
+                for i in range(0, tokens.shape[1], 6)
+            ]
+            self.assertTrue(
+                mx.allclose(full, mx.concatenate(chunk_steps, axis=1), atol=1e-4)
+            )
+
+            # Left-padded heterogeneous batching across conv, full, and sliding layers.
+            short = [5, 6, 7, 8, 9]
+            long = list(range(10, 23))
+            pad = len(long) - len(short)
+
+            single_cache = cache_model.make_cache()
+            single = cache_model(mx.array([short]), cache=single_cache)[0, -1]
+            next_tok = mx.argmax(single).item()
+            single_next = cache_model(mx.array([[next_tok]]), cache=single_cache)[0, -1]
+
+            batch_cache = []
+            for layer in cache_model.layers:
+                if layer.layer_type == "conv":
+                    batch_cache.append(ArraysCache(size=1, left_padding=[pad, 0]))
+                elif layer.layer_type == "sliding_attention":
+                    batch_cache.append(
+                        BatchRotatingKVCache(
+                            max_size=cache_args.sliding_window,
+                            left_padding=[pad, 0],
+                        )
+                    )
+                else:
+                    batch_cache.append(BatchKVCache(left_padding=[pad, 0]))
+            batch = mx.array([[0] * pad + short, long])
+            batched = cache_model(batch, cache=batch_cache)[0, -1]
+            batched_next = cache_model(mx.array([[next_tok], [0]]), cache=batch_cache)[
+                0, -1
+            ]
+            self.assertTrue(mx.allclose(single, batched, rtol=1e-4, atol=1e-4))
+            self.assertTrue(
+                mx.allclose(single_next, batched_next, rtol=1e-4, atol=1e-4)
+            )
+
     def test_lfm2_intermediate_size(self):
         from mlx_lm.models import lfm2
 
@@ -1292,6 +1462,70 @@ class TestModels(unittest.TestCase):
         del config["rope_parameters"]["rope_theta"]
         with self.assertRaises(ValueError):
             qwen3.ModelArgs.from_dict(config)
+
+    def test_rope_scaling_reaches_rope_layer(self):
+        # Regression test: these model types built nn.RoPE directly, so
+        # rope_scaling in the config had no effect.
+        llama3 = {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 16,
+        }
+        linear = {"rope_type": "linear", "factor": 4.0}
+        common = {
+            "vocab_size": 100,
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+        }
+        # model_type -> (extra config, rotary dims, traditional)
+        cases = {
+            "stablelm": (
+                {
+                    "rope_theta": 10000,
+                    "use_qkv_bias": False,
+                    "partial_rotary_factor": 0.25,
+                    "layer_norm_eps": 1e-5,
+                },
+                4,
+                False,
+            ),
+            "phi": ({"partial_rotary_factor": 0.5}, 8, False),
+            "mixtral": ({"num_local_experts": 4, "num_experts_per_tok": 2}, 16, False),
+            "starcoder2": ({}, 16, False),
+            "gemma": ({"head_dim": 16, "rms_norm_eps": 1e-5}, 16, False),
+            "cohere": ({}, 16, True),
+        }
+
+        def rope_of(module, config):
+            args = module.ModelArgs.from_dict(config)
+            return module.Model(args).layers[0].self_attn.rope
+
+        for model_type, (extra, dims, traditional) in cases.items():
+            with self.subTest(model_type=model_type):
+                module = importlib.import_module(f"mlx_lm.models.{model_type}")
+                config = {"model_type": model_type, **common, **extra}
+
+                rope = rope_of(module, {**config, "rope_scaling": llama3})
+                self.assertIsInstance(rope, rope_layers.Llama3RoPE)
+                self.assertEqual(rope.dims, dims)
+                self.assertEqual(rope.traditional, traditional)
+
+                rope = rope_of(module, {**config, "rope_scaling": linear})
+                self.assertIsInstance(rope, nn.RoPE)
+                self.assertEqual(rope.scale, 0.25)
+                self.assertEqual(rope.dims, dims)
+
+                # Without rope_scaling the rotary is unchanged.
+                rope = rope_of(module, config)
+                self.assertIsInstance(rope, nn.RoPE)
+                self.assertEqual(rope.scale, 1.0)
+                self.assertEqual(rope.dims, dims)
+                self.assertEqual(rope.traditional, traditional)
 
     def test_qwen3_5_family_sanitize(self):
         text_config = {
@@ -4255,6 +4489,115 @@ class TestModels(unittest.TestCase):
         )
         inputs = mx.array([[0, 1, 2, 3, 4, 5]])
         self.assertTrue(mx.allclose(model(inputs), scaled(inputs)))
+
+    def test_apertus1p5(self):
+        from mlx_lm.models import apertus, apertus1p5
+
+        self.assertEqual(model_package({"model_type": "apertus1p5_text"}), "apertus")
+
+        rope_parameters = {
+            "rope_type": "llama3",
+            "rope_theta": 4000000,
+            "factor": 32.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 64,
+        }
+        text_config = {
+            "model_type": "apertus1p5_text",
+            "hidden_size": 128,
+            "num_hidden_layers": 4,
+            "intermediate_size": 256,
+            "num_attention_heads": 8,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 1000,
+            "output_vocab_size": 600,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 2048,
+            "rope_parameters": rope_parameters,
+        }
+        args = apertus1p5.ModelArgs.from_dict(
+            {
+                "model_type": "apertus1p5",
+                "text_config": text_config,
+                "tie_word_embeddings": True,
+            }
+        )
+        self.assertTrue(args.text.tie_word_embeddings)
+
+        args = apertus1p5.ModelArgs.from_dict(
+            {"model_type": "apertus1p5", "text_config": text_config}
+        )
+        self.assertEqual(args.text.rope_theta, 4000000)
+        self.assertEqual(args.text.rope_scaling, rope_parameters)
+        self.assertFalse(args.text.tie_word_embeddings)
+
+        model = apertus1p5.Model(args)
+        # Image and audio codes can be read but only text tokens are generated.
+        self.assertEqual(model.model.language_model.embed_tokens.weight.shape[0], 1000)
+        self.model_test_runner(model, "apertus1p5", 600, 4)
+        logits = model(mx.array([[0, 999]]))
+        self.assertEqual(logits.shape, (1, 2, 600))
+
+        # The checkpoint's image and audio tokenizers are dropped, and the
+        # rest loads into the model as it is.
+        weights = dict(tree_flatten(model.parameters()))
+        checkpoint = {
+            **weights,
+            "model.vision_tokenizer.quant_conv.weight": mx.zeros((4, 4)),
+            "model.audio_tokenizer.head.linear.weight": mx.zeros((4, 4)),
+        }
+        for k in weights:
+            if k.endswith(("alpha_p", "alpha_n")):
+                checkpoint[k] = weights[k].reshape(1)
+        sanitized = model.sanitize(checkpoint)
+        self.assertEqual(set(sanitized), set(weights))
+        model.load_weights(list(sanitized.items()))
+
+        # The same text model, with Apertus 1.0's flat rope settings.
+        flat = dict(text_config, model_type="apertus")
+        flat.pop("rope_parameters")
+        flat["rope_theta"] = 4000000
+        flat["rope_scaling"] = rope_parameters
+        text = apertus.Model(apertus.ModelArgs.from_dict(flat))
+        text.load_weights(
+            [
+                (k.replace("model.language_model.", "model."), v)
+                for k, v in tree_flatten(model.parameters())
+            ]
+        )
+        inputs = mx.array([[0, 1, 2, 999]])
+        self.assertTrue(mx.allclose(text(inputs), model(inputs)))
+
+    def test_apertus_tied_output_vocab(self):
+        from mlx_lm.models import apertus
+
+        args = apertus.ModelArgs.from_dict(
+            {
+                "model_type": "apertus",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "intermediate_size": 128,
+                "mlp_bias": False,
+                "num_attention_heads": 4,
+                "attention_bias": False,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": 100,
+                "output_vocab_size": 60,
+                "num_key_value_heads": 2,
+                "max_position_embeddings": 128,
+                "rope_theta": 10000,
+                "post_norm": False,
+                "qk_norm": True,
+                "tie_word_embeddings": True,
+            }
+        )
+        model = apertus.Model(args)
+        inputs = mx.array([[0, 99]])
+        logits = model(inputs)
+        self.assertEqual(logits.shape, (1, 2, 60))
+        full = model.model.embed_tokens.as_linear(model.model(inputs))
+        self.assertTrue(mx.allclose(logits, full[..., :60]))
 
     def test_all_models(self):
         test_configs = [

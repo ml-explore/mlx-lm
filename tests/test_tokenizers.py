@@ -1,11 +1,15 @@
 # Copyright © 2024 Apple Inc.
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
+from mlx_lm import tokenizer_utils
+from mlx_lm.chat_templates import deepseek_v32
 from mlx_lm.tokenizer_utils import (
     BPEStreamingDetokenizer,
     NaiveStreamingDetokenizer,
@@ -179,6 +183,24 @@ class TestTokenizers(unittest.TestCase):
         self.assertEqual(tokenizer.think_start, "<think>")
         self.assertEqual(tokenizer.think_end, "</think>")
 
+    def test_thinking_markers_from_config(self):
+        markers = {"think_start": "[THINK]\n", "think_end": "[/THINK]"}
+        with tempfile.TemporaryDirectory() as path:
+            vocab = ["<think>", "</think>", "[THINK]", "[/THINK]"]
+            make_tokenizer(vocab).save_pretrained(path)
+            # The defaults win over the vocab, and the marker tokens drop the newline.
+            tokenizer = tokenizer_utils.load(Path(path), defaults=markers)
+            self.assertEqual(tokenizer.think_start, "[THINK]\n")
+            self.assertEqual(tokenizer.think_start_tokens, (3,))
+
+            config = {"think_start": "<think>", "think_end": "</think>"}
+            tokenizer = tokenizer_utils.load(Path(path), config, defaults=markers)
+            self.assertEqual(tokenizer.think_start, "<think>")
+
+            for bad in ({"think_start": "[THINK]"}, {**markers, "think_start": " "}):
+                with self.assertRaises(ValueError):
+                    tokenizer_utils.load(Path(path), defaults=bad)
+
     def test_thinking_kwarg_from_template(self):
         messages = [{"role": "user", "content": "hi"}]
         tokenizer = make_tokenizer(
@@ -207,6 +229,24 @@ class TestTokenizers(unittest.TestCase):
         prompt = [HI, THINK_START, THINK_END, THINK_START]
         self.assertEqual(find(prompt, [THINK_START], start=0), 1)
         self.assertEqual(find(prompt, [THINK_START], start=0, reverse=True), 3)
+
+    def test_deepseek_v32_dict_arguments(self):
+        call = {"name": "f", "arguments": {"a": 1}}
+        expected = deepseek_v32.encode_arguments_to_dsml(
+            {**call, "arguments": '{"a": 1}'}
+        )
+        self.assertEqual(deepseek_v32.encode_arguments_to_dsml(call), expected)
+
+    def test_deepseek_v32_unused_kwargs(self):
+        messages = [{"role": "user", "content": "Hi"}]
+        expected = deepseek_v32.apply_chat_template(
+            messages, add_generation_prompt=True
+        )
+        # E.g. reasoning_effort, which other templates read.
+        out = deepseek_v32.apply_chat_template(
+            messages, add_generation_prompt=True, reasoning_effort="low"
+        )
+        self.assertEqual(out, expected)
 
 
 if __name__ == "__main__":
