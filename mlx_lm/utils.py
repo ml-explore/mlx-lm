@@ -568,8 +568,11 @@ def load_model(
 
     model.eval()
     model.load_weights(list(weights.items()), strict=strict)
+    weights.clear()
 
     if not lazy:
+        for layer in getattr(model, "layers", ()):
+            mx.eval(layer.parameters())
         mx.eval(model.parameters())
 
     return model, config
@@ -971,6 +974,8 @@ def save_model(
         shard_name = shard_file_format.format(i + 1, shards_count)
         shard_path = save_path / shard_name
 
+        for v in shard.values():
+            mx.eval(v)
         mx.save_safetensors(str(shard_path), shard, metadata={"format": "mlx"})
 
         for weight_name in shard.keys():

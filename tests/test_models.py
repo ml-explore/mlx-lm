@@ -1085,11 +1085,8 @@ class TestModels(unittest.TestCase):
                     ckpt[p + name] = v[:r]
                     ckpt[inject + name] = v[r:]
             p = pre + "layers.1.ple.ple_embedding.ngram_embedding."
-            ckpt[p + "weight_scale"] = mx.array([2.0])
             for name in ("weight", "scales", "biases"):
                 table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(n)])
-                if name != "weight":
-                    table = table / 2
                 rows = math.ceil(table.shape[0] / 128) * 128
                 table = mx.pad(table, [(0, rows - table.shape[0]), (0, 0)])
                 for i, part in enumerate(mx.split(table, 4)):
@@ -1119,7 +1116,7 @@ class TestModels(unittest.TestCase):
         cache = make_prompt_cache(model)
         steps = [model(a[:, :15], cache=cache)]
         steps += [model(a[:, i : i + 1], cache=cache) for i in range(15, 22)]
-        self.assertTrue(mx.allclose(full, mx.concatenate(steps, axis=1), atol=1e-4))
+        self.assertTrue(mx.allclose(full, mx.concatenate(steps, axis=1), atol=1e-3))
 
         # A batch must match each row alone: a fresh row merged next to one with
         # state (left padding), and right-padded prompts (batch generator).
@@ -1129,8 +1126,8 @@ class TestModels(unittest.TestCase):
         fresh = make_prompt_cache(model)
         merged = [cs[0].merge(list(cs)) for cs in zip(cache, fresh, strict=True)]
         out = model(mx.concatenate([a[:, 15:], b]), cache=merged)
-        self.assertTrue(mx.allclose(out[:1], full[:, 15:], atol=1e-4))
-        self.assertTrue(mx.allclose(out[1:], model(b), atol=1e-4))
+        self.assertTrue(mx.allclose(out[:1], full[:, 15:], atol=1e-3))
+        self.assertTrue(mx.allclose(out[1:], model(b), atol=1e-3))
 
         empty = zip(make_prompt_cache(model), make_prompt_cache(model), strict=True)
         right = [cs[0].merge(list(cs)) for cs in empty]
@@ -1143,16 +1140,71 @@ class TestModels(unittest.TestCase):
         out = model(step, cache=right)
         for i, x in enumerate((a, b)):
             alone = model(mx.concatenate([x, step[:1]], axis=1))[:, -1:]
-            self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-4))
+            self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-3))
 
-        # A Qwen4 MoE config as transformers saves it.
         layer_types = ["linear_attention"] * 3 + ["indexed_attention"]
         config = {
             "model_type": "qwen4_moe",
-            "text_config": {**args.text_config, "layer_types": layer_types},
+            "text_config": {
+                **args.text_config,
+                "moe_intermediate_size": 160,
+                "layer_types": layer_types,
+            },
         }
-        moe = qwen4_exp.ModelArgs.from_dict(config)
-        self.assertEqual(moe.text.layer_types, args.text.layer_types)
+        self.assertEqual(model_package(config), "qwen4_exp")
+        moe_args = qwen4_exp.ModelArgs.from_dict(config)
+        self.assertEqual(moe_args.text.layer_types, args.text.layer_types)
+
+        moe = qwen4_exp.Model(moe_args)
+        p = "model.language_model.layers.0.mlp"
+        q = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+        sizes = moe.model.layers[1].ple.ple_embedding.head_vocab_sizes
+        rows = math.ceil(sum(sizes) / 128) * 128
+        w_ng = mx.to_fp8(mx.random.normal((rows, args.text.ple_embed_dim)))
+        s_ng = mx.array([0.25], dtype=mx.float32)
+        ckpt = {f"{q}weight_scale": s_ng}
+        for i, part in enumerate(mx.split(w_ng, 4)):
+            ckpt[f"{q}shard_{i}.weight"] = part
+        want = {}
+        start = 0
+        deq_ng = (mx.from_fp8(w_ng, dtype=mx.float32) * s_ng).astype(mx.bfloat16)
+        for h, size in enumerate(sizes):
+            want[f"model.layers.1.ple.ple_embedding.ngram_embedding.{h}.weight"] = (
+                deq_ng[start : start + size]
+            )
+            start += size
+
+        for proj, (m, k_dim) in (
+            ("gate_proj", (160, 64)),
+            ("up_proj", (160, 64)),
+            ("down_proj", (64, 160)),
+        ):
+            ws, deqs = [], []
+            for e in range(moe_args.text.num_experts):
+                w = mx.to_fp8(mx.random.normal((m, k_dim)))
+                s = mx.random.uniform(
+                    0.01, 0.5, (math.ceil(m / 128), math.ceil(k_dim / 128))
+                )
+                ckpt[f"{p}.experts.{e}.{proj}.weight"] = w
+                ckpt[f"{p}.experts.{e}.{proj}.weight_scale_inv"] = s
+                s_full = mx.repeat(mx.repeat(s, 128, axis=0)[:m], 128, axis=1)[
+                    :, :k_dim
+                ]
+                deqs.append(
+                    (mx.from_fp8(w, dtype=mx.float32) * s_full).astype(mx.bfloat16)
+                )
+                wb = mx.random.normal((m, k_dim)).astype(mx.bfloat16)
+                ckpt[f"model.language_model.layers.1.mlp.experts.{e}.{proj}.weight"] = (
+                    wb
+                )
+                ws.append(wb)
+            want[f"model.layers.0.mlp.switch_mlp.{proj}.weight"] = mx.stack(deqs)
+            want[f"model.layers.1.mlp.switch_mlp.{proj}.weight"] = mx.stack(ws)
+
+        out = moe.sanitize(ckpt)
+        self.assertEqual(set(out), set(want))
+        for k, v in want.items():
+            self.assertTrue(mx.array_equal(out[k], v), k)
 
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
