@@ -161,6 +161,8 @@ class TestSampleUtils(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             make_sampler(temp=1.0, top_k=4)(mx.zeros((1, 4)))
+        with self.assertRaises(ValueError):
+            make_sampler(temp=1.0, top_k=True)(mx.zeros((1, 4)))
 
     def test_make_sampler_top_k_top_p(self):
         probs = mx.array([0.5, 0.3, 0.15] + [0.05 / 2997] * 2997)
