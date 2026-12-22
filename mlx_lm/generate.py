@@ -2174,11 +2174,12 @@ def main():
         has_prefill = args.prefill_response is not None
         if has_prefill:
             messages.append({"role": "assistant", "content": args.prefill_response})
+        prefill_kwargs = {"continue_final_message": True} if has_prefill else {}
         prompt = tokenizer.apply_chat_template(
             messages,
             tokenize=False,
-            continue_final_message=has_prefill,
             add_generation_prompt=not has_prefill,
+            **prefill_kwargs,
             **template_kwargs,
         )
 
@@ -2189,8 +2190,8 @@ def main():
             test_prompt = tokenizer.apply_chat_template(
                 messages,
                 tokenize=False,
-                continue_final_message=has_prefill,
                 add_generation_prompt=not has_prefill,
+                **prefill_kwargs,
             )
             prompt = prompt[test_prompt.index("<query>") :]
 

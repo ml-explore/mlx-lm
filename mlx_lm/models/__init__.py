@@ -33,6 +33,7 @@ MODEL_REMAPPING = {
     "apertus1p5_text": "apertus",
     "qwen3_5_moe": "qwen3_5",
     "qwen3_vl_moe": "qwen3_vl",
+    "qwen4_moe": "qwen4_exp",
     "solar_open": "glm4_moe",
 }
 

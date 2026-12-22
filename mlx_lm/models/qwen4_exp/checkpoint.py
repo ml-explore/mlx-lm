@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import re
+from functools import partial
 
 import mlx.core as mx
 
@@ -27,6 +28,25 @@ _NGRAM_CONSTANTS = (
 )
 
 _NGRAM_SHARD_RE = re.compile(r"\.ngram_embedding\.shard_(\d+)\.")
+
+
+@partial(mx.compile, shapeless=True)
+def _apply_scale(w: mx.array, scale: mx.array) -> mx.array:
+    return (w.astype(mx.float32) * scale).astype(mx.bfloat16)
+
+
+def _dequant_fp8(weight: mx.array, scale_inv: mx.array) -> mx.array:
+    b = 128
+    *batch, m, n = weight.shape
+    pad_m, pad_n = (-m) % b, (-n) % b
+    if pad_m or pad_n:
+        weight = mx.pad(weight, [(0, 0)] * len(batch) + [(0, pad_m), (0, pad_n)])
+    rows, cols = m + pad_m, n + pad_n
+    w = mx.from_fp8(weight, dtype=mx.bfloat16).reshape(
+        *batch, rows // b, b, cols // b, b
+    )
+    out = _apply_scale(w, scale_inv[..., None, :, None])
+    return out.reshape(*batch, rows, cols)[..., :m, :n]
 
 
 def _check_ngram_constant(model, key: str, value: mx.array) -> None:
@@ -88,14 +108,16 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         # Not in this text-only port: the MTP head and the vision tower.
         if k.startswith(("mtp.", "model.mtp.")):
             continue
-        if k.startswith(("model.visual.", "visual.", "vision_tower.")):
+        if k.startswith(
+            ("model.visual.", "model.vision_tower.", "visual.", "vision_tower.")
+        ):
             continue
 
         # Prefixes: HF `model.language_model.`, mlx-vlm `language_model.`.
         if k.startswith("model.language_model."):
-            k = "model." + k[len("model.language_model.") :]
+            k = "model." + k.removeprefix("model.language_model.")
         elif k.startswith("language_model."):
-            k = k[len("language_model.") :]
+            k = k.removeprefix("language_model.")
 
         # The n-gram hash constants: check them against the config, then drop.
         if k.endswith(_NGRAM_CONSTANTS):
@@ -107,13 +129,13 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
 
         # The experts stack as (E, out, in); gate_up_proj holds gate, then up.
         if k.endswith("mlp.experts.gate_up_proj"):
-            base = k[: -len("experts.gate_up_proj")]
+            base = k.removesuffix("experts.gate_up_proj")
             mid = v.shape[-2] // 2
             out[base + "switch_mlp.gate_proj.weight"] = v[..., :mid, :]
             out[base + "switch_mlp.up_proj.weight"] = v[..., mid:, :]
             continue
         if k.endswith("mlp.experts.down_proj"):
-            base = k[: -len("experts.down_proj")]
+            base = k.removesuffix("experts.down_proj")
             out[base + "switch_mlp.down_proj.weight"] = v
             continue
 
@@ -124,15 +146,40 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
             v = 1.0 + v
         out[k] = v
 
+    args = model.args.text
+    for i in range(args.num_hidden_layers):
+        prefix = f"model.layers.{i}.mlp"
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            for name in ("weight", "weight_scale_inv"):
+                if f"{prefix}.experts.0.{proj}.{name}" not in out:
+                    continue
+                out[f"{prefix}.switch_mlp.{proj}.{name}"] = mx.stack(
+                    [
+                        out.pop(f"{prefix}.experts.{e}.{proj}.{name}")
+                        for e in range(args.num_experts)
+                    ]
+                )
+
+    for k in [k for k in out if k.endswith(".weight_scale_inv")]:
+        w = k.removesuffix("_scale_inv")
+        out[w] = _dequant_fp8(out[w], out.pop(k))
+
+    for k in [k for k in out if k.endswith("ngram_embedding.weight_scale")]:
+        p, scale = k.removesuffix("weight_scale"), out.pop(k)
+        n = sum(q.startswith(p + "shards.") and q.endswith(".weight") for q in out)
+        for i in range(n):
+            wk = f"{p}shards.{i}.weight"
+            out[wk] = _apply_scale(mx.from_fp8(out[wk], dtype=mx.bfloat16), scale)
+
     # Merge the checkpoint's block inject into the mix down.
     for k in [k for k in out if k.endswith("block_inject_weight.weight")]:
-        p = k[: -len("block_inject_weight.weight")]
+        p = k.removesuffix("block_inject_weight.weight")
         down = p + "input_mix_weight_down"
         _merge_linears(out, [down, p + "block_inject_weight"], target=down)
 
     # The checkpoint has equal row shards; the model keeps one table per head.
     for k in [k for k in out if k.endswith("ngram_embedding.shards.0.weight")]:
-        p = k[: -len("shards.0.weight")]
+        p = k.removesuffix("shards.0.weight")
         n = sum(q.startswith(p + "shards.") and q.endswith(".weight") for q in out)
         layer = int(k.split(".layers.")[1].split(".")[0])
         sizes = model.model.layers[layer].ple.ple_embedding.head_vocab_sizes
