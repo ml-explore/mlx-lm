@@ -2,7 +2,7 @@
 
 import math
 from functools import partial
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 
@@ -48,6 +48,26 @@ def make_sampler(
     """
     if temp == 0:
         return greedy_sampler
+
+    # Sample from the top k tokens without a full vocab sort
+    if top_k > 0 and min_p == 0.0 and xtc_probability == 0.0:
+
+        def top_k_sampler(logprobs: mx.array) -> mx.array:
+            vocab_size = logprobs.shape[-1]
+            if (
+                isinstance(top_k, bool)
+                or not isinstance(top_k, int)
+                or not (0 < top_k < vocab_size)
+            ):
+                raise ValueError(
+                    f"`top_k` has to be an integer in the (0, {vocab_size}) interval,"
+                    f" but is {top_k}."
+                )
+            if top_k == 1:
+                return mx.argmax(logprobs, axis=-1)
+            return _sample_top_k(logprobs, temp, top_k, top_p)
+
+        return top_k_sampler
 
     # Create sampler chain
     xtc_special_tokens = [] if xtc_special_tokens is None else xtc_special_tokens
@@ -157,6 +177,60 @@ def apply_top_k(
         logprobs, mask_idx, mx.array(-float("inf"), logprobs.dtype), axis=-1
     )
     return masked_logprobs
+
+
+def _select_top_k(logprobs: mx.array, top_k: int) -> Tuple[mx.array, mx.array]:
+    # Reduce in 1024-wide tiles so each partition fits in one block sort.
+    tile = 1024
+    vals, idx = logprobs, None
+    while vals.shape[-1] >= 2 * tile and top_k <= tile // 4:
+        *batch, n = vals.shape
+        n_tiles, rem = divmod(n, tile)
+        full = n_tiles * tile
+        blocks = vals[..., :full].reshape(*batch, n_tiles, tile)
+        local = mx.argpartition(blocks, kth=-top_k, axis=-1)[..., -top_k:]
+        new_vals = mx.take_along_axis(blocks, local, axis=-1).reshape(*batch, -1)
+        if idx is None:
+            offsets = mx.arange(0, full, tile, dtype=local.dtype)
+            new_idx = (local + offsets[:, None]).reshape(*batch, -1)
+        else:
+            blocks_idx = idx[..., :full].reshape(*batch, n_tiles, tile)
+            new_idx = mx.take_along_axis(blocks_idx, local, axis=-1)
+            new_idx = new_idx.reshape(*batch, -1)
+        if rem:
+            if idx is None:
+                tail_idx = mx.arange(full, n, dtype=local.dtype)
+                tail_idx = mx.broadcast_to(tail_idx, (*batch, rem))
+            else:
+                tail_idx = idx[..., full:]
+            new_vals = mx.concatenate([new_vals, vals[..., full:]], axis=-1)
+            new_idx = mx.concatenate([new_idx, tail_idx], axis=-1)
+        vals, idx = new_vals, new_idx
+    part = mx.argpartition(vals, kth=-top_k, axis=-1)[..., -top_k:]
+    top_vals = mx.take_along_axis(vals, part, axis=-1)
+    top_idx = part if idx is None else mx.take_along_axis(idx, part, axis=-1)
+    return top_vals, top_idx
+
+
+@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
+def _sample_top_k(
+    logprobs: mx.array, temp: float, top_k: int, top_p: float
+) -> mx.array:
+    top_vals, top_idx = _select_top_k(logprobs, top_k)
+    if 0 < top_p < 1.0:
+        # Same threshold as apply_top_p, with the mass of the full vocab.
+        total_mass = mx.exp(logprobs.astype(mx.float32)).sum(axis=-1, keepdims=True)
+        sorted_vals = mx.sort(top_vals, axis=-1)
+        sorted_probs = mx.exp(sorted_vals.astype(mx.float32))
+        mass_above = mx.cumsum(sorted_probs, axis=-1, reverse=True, inclusive=False)
+        num_dropped = (mass_above >= top_p * total_mass).sum(axis=-1, keepdims=True)
+        num_dropped = mx.minimum(num_dropped, top_k - 1)
+        threshold = mx.take_along_axis(sorted_vals, num_dropped, axis=-1)
+        top_vals = mx.where(
+            top_vals < threshold, mx.array(-float("inf"), top_vals.dtype), top_vals
+        )
+    pos = mx.random.categorical(top_vals * (1.0 / temp))
+    return mx.take_along_axis(top_idx, pos[..., None], axis=-1).squeeze(-1)
 
 
 @partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)

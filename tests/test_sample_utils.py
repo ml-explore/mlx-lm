@@ -143,6 +143,38 @@ class TestSampleUtils(unittest.TestCase):
             actual_probs.tolist(), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
         )
 
+    def test_make_sampler_top_k(self):
+        # Hot tokens in many tiles, the last one in the remainder
+        logits = mx.full((40000,), -10.0)
+        logits[mx.arange(624, 40000, 625)] = 0.0
+        sampler = make_sampler(temp=1.0, top_k=64)
+        devices = [mx.cpu, mx.gpu] if mx.metal.is_available() else [mx.cpu]
+        for d in devices:
+            with mx.stream(d):
+                tokens = sampler(mx.broadcast_to(logits, (2, 64, 40000)))
+                token = sampler(logits)
+            self.assertEqual(tokens.shape, (2, 64))
+            self.assertTrue(mx.all(tokens % 625 == 624).item())
+            self.assertGreater(len(set(tokens.flatten().tolist())), 1)
+            self.assertEqual(token.item() % 625, 624)
+        self.assertEqual(make_sampler(temp=1.0, top_k=1)(logits).item(), 624)
+
+        with self.assertRaises(ValueError):
+            make_sampler(temp=1.0, top_k=4)(mx.zeros((1, 4)))
+        with self.assertRaises(ValueError):
+            make_sampler(temp=1.0, top_k=True)(mx.zeros((1, 4)))
+
+    def test_make_sampler_top_k_top_p(self):
+        probs = mx.array([0.5, 0.3, 0.15] + [0.05 / 2997] * 2997)
+        logits = mx.broadcast_to(mx.log(probs), (256, 3000))
+        for top_k, top_p, expected in [
+            (3, 0.7, {0, 1}),
+            (2, 0.99, {0, 1}),
+            (3, 0.99, {0, 1, 2}),
+        ]:
+            sampler = make_sampler(temp=1.0, top_k=top_k, top_p=top_p)
+            self.assertEqual(set(sampler(logits).tolist()), expected)
+
     def test_apply_xtc(self):
         # Test the threshold
         probs = mx.array([[0.4, 0.3, 0.15, 0.15]])
