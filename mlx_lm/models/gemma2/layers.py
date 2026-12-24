@@ -68,8 +68,9 @@ class Attention(nn.Module):
             values = mx.expand_dims(values, 2)
 
         scores = queries @ keys.swapaxes(-1, -2)
-        scores = mx.tanh(scores / self.attn_logit_softcapping)
-        scores *= self.attn_logit_softcapping
+        if self.attn_logit_softcapping is not None:
+            scores = mx.tanh(scores / self.attn_logit_softcapping)
+            scores *= self.attn_logit_softcapping
 
         if mask is not None:
             if mask.dtype == mx.bool_:
