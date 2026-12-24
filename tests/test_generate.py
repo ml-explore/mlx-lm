@@ -2,8 +2,10 @@
 
 import concurrent.futures
 import random
+import threading
 import unittest
 from typing import List
+from unittest.mock import patch
 
 import mlx.core as mx
 
@@ -1085,6 +1087,35 @@ class TestGenerate(unittest.TestCase):
             stats.wall_time,
             places=6,
         )
+
+
+class TestBatchGeneratorTeardown(unittest.TestCase):
+    """The garbage collector can run teardown on a thread that doesn't own the stream."""
+
+    def _generator_with_stream_from_another_thread(self):
+        gen = BatchGenerator.__new__(BatchGenerator)
+        gen._old_wired_limit = 4096
+
+        def make_stream():
+            gen._stream = mx.new_stream(mx.default_device())
+
+        thread = threading.Thread(target=make_stream)
+        thread.start()
+        thread.join()
+        return gen
+
+    def test_close_restores_the_wired_limit(self):
+        gen = self._generator_with_stream_from_another_thread()
+        with patch("mlx_lm.generate.mx.set_wired_limit") as set_wired_limit:
+            gen.close()
+            gen.close()
+        set_wired_limit.assert_called_once_with(4096)
+
+    def test_del_restores_the_wired_limit(self):
+        gen = self._generator_with_stream_from_another_thread()
+        with patch("mlx_lm.generate.mx.set_wired_limit") as set_wired_limit:
+            gen.__del__()
+        set_wired_limit.assert_called_once_with(4096)
 
 
 if __name__ == "__main__":

@@ -1673,13 +1673,23 @@ class BatchGenerator:
         return self._stream
 
     def close(self):
-        if self._old_wired_limit is not None:
+        if self._old_wired_limit is None:
+            return
+        old_limit, self._old_wired_limit = self._old_wired_limit, None
+        try:
             mx.synchronize(self._stream)
-            mx.set_wired_limit(self._old_wired_limit)
-            self._old_wired_limit = None
+        except RuntimeError:
+            # The garbage collector can run this on a thread that doesn't own
+            # the stream, and only the owner can wait for it. The limit can be
+            # restored from any thread.
+            pass
+        mx.set_wired_limit(old_limit)
 
     def __del__(self):
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @contextlib.contextmanager
     def stats(self):
