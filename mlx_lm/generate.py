@@ -1570,15 +1570,15 @@ class BatchGenerator:
     def close(self):
         if self._old_wired_limit is None:
             return
-        old = self._old_wired_limit
-        self._old_wired_limit = None
+        old_limit, self._old_wired_limit = self._old_wired_limit, None
         try:
             mx.synchronize(self._stream)
-            mx.set_wired_limit(old)
         except RuntimeError:
-            # GC / another thread does not own this GPU stream. Dropping the
-            # restore is better than raising from a finalizer.
+            # The garbage collector can run this on a thread that doesn't own
+            # the stream, and only the owner can wait for it. The limit can be
+            # restored from any thread.
             pass
+        mx.set_wired_limit(old_limit)
 
     def __del__(self):
         try:
