@@ -10,7 +10,6 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_map
-
 from mlx_lm.kernels.gated_delta import gated_delta_kernel
 from mlx_lm.layers import rope as rope_layers
 from mlx_lm.layers.attention import create_causal_mask, scaled_dot_product_attention
@@ -6424,6 +6423,165 @@ class TestModels(unittest.TestCase):
         from_chunked = model(last, cache=chunked_cache)
         from_oneshot = model(last, cache=oneshot_cache)
         self.assertTrue(mx.allclose(from_chunked, from_oneshot, rtol=1e-4, atol=1e-4))
+
+    def test_quark(self):
+        from mlx_lm.models import quark
+        from mlx_lm.models.cache import CacheList
+
+        def make_args(**overrides):
+            cfg = dict(
+                model_type="quark",
+                vocab_size=256,
+                d_model=64,
+                n_prelude=2,
+                n_core=3,
+                n_coda=2,
+                n_head=4,
+                n_kv_head=2,
+                attn_every=3,
+                attn_indexing="global",
+                slot_conv_kernel=4,
+                d_ff_outer=128,
+                d_core_shared=64,
+                n_rooms=2,
+                n_benches_per_room=2,
+                d_bench=32,
+                context_ema_decay=0.9,
+                dynamic_layer_gate=True,
+                max_loops=4,
+                default_loops=3,
+                rms_eps=1e-5,
+                tie_embeddings=True,
+            )
+            cfg.update(overrides)
+            return quark.ModelArgs.from_dict(cfg)
+
+        args = make_args()
+        model = quark.Model(args)
+        self.model_test_runner(
+            model,
+            args.model_type,
+            args.vocab_size,
+            len(model.layers),
+        )
+
+        # Sanitize: HF modular FFN packing, MTP/ponder/tied-head stripping, idempotency.
+        expected_params = dict(tree_flatten(model.parameters()))
+        raw_hf = {
+            k: v
+            for k, v in expected_params.items()
+            if not k.startswith("core.") or ".ffn." not in k
+        }
+        for l in range(args.n_core):
+            pfx = f"core.{l}.ffn"
+            d_s = args.d_core_shared
+            d_b = args.d_bench
+            n_b = args.n_rooms * args.n_benches_per_room
+            gp = expected_params[f"{pfx}.gate_proj.weight"]
+            up = expected_params[f"{pfx}.up_proj.weight"]
+            dn = expected_params[f"{pfx}.down_proj.weight"]
+            rg_w = expected_params[f"{pfx}.room_gate.weight"]
+            rg_b = expected_params[f"{pfx}.room_gate.bias"]
+            bg_w = expected_params[f"{pfx}.bench_gate.weight"]
+            bg_b = expected_params[f"{pfx}.bench_gate.bias"]
+
+            raw_hf[f"{pfx}.core_gate_up.weight"] = mx.concatenate(
+                [gp[:d_s], up[:d_s]], axis=0
+            )
+            raw_hf[f"{pfx}.core_down.weight"] = dn[:, :d_s]
+            for b in range(n_b):
+                off = d_s + b * d_b
+                raw_hf[f"{pfx}.bench_gate_up.{b}.weight"] = mx.concatenate(
+                    [gp[off : off + d_b], up[off : off + d_b]], axis=0
+                )
+                raw_hf[f"{pfx}.bench_down.{b}.weight"] = dn[:, off : off + d_b]
+                raw_hf[f"{pfx}.bench_gate_weights.{b}"] = bg_w[b]
+                raw_hf[f"{pfx}.bench_gate_biases.{b}"] = bg_b[b : b + 1]
+            for r in range(args.n_rooms):
+                raw_hf[f"{pfx}.room_gate_weights.{r}"] = rg_w[r]
+                raw_hf[f"{pfx}.room_gate_biases.{r}"] = rg_b[r : r + 1]
+
+        raw_hf["mtp_blocks.0.proj.weight"] = mx.zeros((64, 128))
+        raw_hf["ponder_head.0.weight"] = mx.ones((64,))
+        raw_hf["lm_head.weight"] = mx.zeros((args.vocab_size, 64))
+
+        sanitized = model.sanitize(raw_hf)
+        self.assertEqual(sorted(sanitized), sorted(expected_params))
+        for k, v in expected_params.items():
+            self.assertTrue(mx.array_equal(sanitized[k], v), k)
+        sanitized_twice = model.sanitize(dict(sanitized))
+        self.assertEqual(sorted(sanitized_twice), sorted(sanitized))
+
+        # Cached prefill, chunked prefill, decode, and left-padded batching across K=3 loops.
+        with mx.stream(mx.cpu):
+            mx.random.seed(0)
+            cache_model = quark.Model(make_args())
+            tokens = mx.random.randint(0, args.vocab_size, (1, 18))
+            full = cache_model(tokens)
+            mx.eval(full)
+
+            for prefill in (1, 5, 11):
+                with self.subTest(prefill=prefill):
+                    cache = cache_model.make_cache()
+                    steps = [cache_model(tokens[:, :prefill], cache=cache)]
+                    for i in range(prefill, tokens.shape[1]):
+                        steps.append(cache_model(tokens[:, i : i + 1], cache=cache))
+                    cached = mx.concatenate(steps, axis=1)
+                    mx.eval(cached)
+                    self.assertTrue(mx.allclose(full, cached, atol=1e-4))
+
+            chunk_cache = cache_model.make_cache()
+            chunk_steps = [
+                cache_model(tokens[:, i : i + 5], cache=chunk_cache)
+                for i in range(0, tokens.shape[1], 5)
+            ]
+            chunked = mx.concatenate(chunk_steps, axis=1)
+            mx.eval(chunked)
+            self.assertTrue(mx.allclose(full, chunked, atol=1e-4))
+
+            short = [5, 6, 7, 8, 9]
+            long = list(range(10, 21))
+            pad = len(long) - len(short)
+
+            single_cache = cache_model.make_cache()
+            single = cache_model(mx.array([short]), cache=single_cache)[0, -1]
+            next_tok = mx.argmax(single).item()
+            single_next = cache_model(mx.array([[next_tok]]), cache=single_cache)[0, -1]
+
+            def make_batch_mixer(layer):
+                if layer.use_attention:
+                    return BatchKVCache(left_padding=[pad, 0])
+                return ArraysCache(size=2, left_padding=[pad, 0])
+
+            k_runs = cache_model.args.default_loops
+            batch_cache = [make_batch_mixer(l) for l in cache_model.prelude]
+            for i, layer in enumerate(cache_model.core):
+                if i == 0:
+                    batch_cache.append(
+                        CacheList(
+                            *(
+                                ArraysCache(size=1, left_padding=[pad, 0])
+                                for _ in range(k_runs)
+                            ),
+                            *(make_batch_mixer(layer) for _ in range(k_runs)),
+                        )
+                    )
+                else:
+                    batch_cache.append(
+                        CacheList(*(make_batch_mixer(layer) for _ in range(k_runs)))
+                    )
+            batch_cache.extend(make_batch_mixer(l) for l in cache_model.coda)
+
+            batch = mx.array([[0] * pad + short, long])
+            batched = cache_model(batch, cache=batch_cache)[0, -1]
+            batched_next = cache_model(mx.array([[next_tok], [0]]), cache=batch_cache)[
+                0, -1
+            ]
+            mx.eval(single, single_next, batched, batched_next)
+            self.assertTrue(mx.allclose(single, batched, rtol=1e-4, atol=1e-4))
+            self.assertTrue(
+                mx.allclose(single_next, batched_next, rtol=1e-4, atol=1e-4)
+            )
 
 
 class TestVLSanitize(unittest.TestCase):
