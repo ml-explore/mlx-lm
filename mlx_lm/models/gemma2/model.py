@@ -63,8 +63,9 @@ class Model(nn.Module):
     ):
         out = self.model(inputs, cache)
         out = self.model.embed_tokens.as_linear(out)
-        out = mx.tanh(out / self.final_logit_softcapping)
-        out = out * self.final_logit_softcapping
+        if self.final_logit_softcapping is not None:
+            out = mx.tanh(out / self.final_logit_softcapping)
+            out = out * self.final_logit_softcapping
         return out
 
     @property

@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 from dataclasses import dataclass
+from typing import Optional
 
 from mlx_lm.models.base import BaseModelArgs
 
@@ -22,6 +23,6 @@ class ModelArgs(BaseModelArgs):
     num_key_value_heads: int
     rope_theta: float = 10000
     rope_traditional: bool = False
-    attn_logit_softcapping: float = 50.0
-    final_logit_softcapping: float = 30.0
+    attn_logit_softcapping: Optional[float] = 50.0
+    final_logit_softcapping: Optional[float] = 30.0
     query_pre_attn_scalar: float = 144.0

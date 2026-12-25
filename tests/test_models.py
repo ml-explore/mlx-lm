@@ -3357,6 +3357,33 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_vaultgemma(self):
+        from mlx_lm.models import vaultgemma
+
+        args = vaultgemma.ModelArgs(
+            model_type="vaultgemma",
+            attn_logit_softcapping=None,
+            final_logit_softcapping=None,
+            hidden_size=128,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=4,
+            head_dim=32,
+            rms_norm_eps=1e-5,
+            vocab_size=10_000,
+            num_key_value_heads=2,
+        )
+        model = vaultgemma.Model(args)
+        names = [k for k, _ in tree_flatten(model.parameters())]
+        self.assertFalse(any("post_attention" in k for k in names))
+        self.assertFalse(any("post_feedforward" in k for k in names))
+        self.model_test_runner(
+            model,
+            args.model_type,
+            args.vocab_size,
+            args.num_hidden_layers,
+        )
+
     def test_gemma3_text(self):
         from mlx_lm.models import gemma3_text
 
