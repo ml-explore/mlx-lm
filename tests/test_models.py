@@ -2642,6 +2642,47 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_mamba2_group_norm(self):
+        from mlx_lm.models import mamba2
+
+        args = mamba2.ModelArgs(
+            model_type="mamba2",
+            num_heads=2,
+            head_dim=2,
+            vocab_size=32,
+            hidden_size=4,
+            intermediate_size=4,
+            state_size=4,
+            num_hidden_layers=1,
+            layer_norm_epsilon=1e-5,
+            conv_kernel=4,
+            n_groups=2,
+            use_bias=False,
+            use_conv_bias=True,
+            tie_word_embeddings=True,
+            time_step_limit=(0.001, 100.0),
+            time_step_rank="auto",
+        )
+        block = mamba2.layers.Mamba2Block(args, layer_idx=0)
+
+        x = mx.array(
+            [
+                [[1.0, 2.0, 10.0, 20.0], [2.0, 3.0, 20.0, 30.0]],
+                [[3.0, 1.0, 30.0, 10.0], [4.0, 2.0, 40.0, 20.0]],
+            ]
+        )
+        gate = mx.array(
+            [
+                [[1.0, 2.0, 1.0, 2.0], [2.0, 1.0, 2.0, 1.0]],
+                [[1.5, 0.5, 1.5, 0.5], [0.5, 1.5, 0.5, 1.5]],
+            ]
+        )
+
+        for g in (None, gate):
+            y = block.norm(x, g)
+            self.assertEqual(y.shape, x.shape)
+            self.assertTrue(mx.allclose(y[..., :2], y[..., 2:], atol=1e-4))
+
     def test_falcon_mamba_bcdt_normalization(self):
         from mlx_lm.models import mamba
 

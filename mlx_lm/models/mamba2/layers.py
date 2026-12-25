@@ -19,15 +19,20 @@ __all__ = [
 
 
 class MambaRMSNormGated(nn.Module):
-    def __init__(self, hidden_size: int, eps: float = 1e-6):
+    def __init__(self, hidden_size: int, eps: float, group_size: int):
         super().__init__()
         self.eps = eps
         self.weight = mx.ones(hidden_size)
+        self.group_size = group_size
 
     def __call__(self, hidden_states: mx.array, gate: mx.array = None) -> mx.array:
         if gate is not None:
             hidden_states = swiglu(gate, hidden_states)
-        return mx.fast.rms_norm(hidden_states, self.weight, self.eps)
+        hidden_states = mx.unflatten(
+            hidden_states, axis=-1, shape=(-1, self.group_size)
+        )
+        hidden_states = mx.fast.rms_norm(hidden_states, None, self.eps)
+        return self.weight * hidden_states.flatten(-2)
 
 
 class Mamba2Block(nn.Module):
@@ -65,7 +70,9 @@ class Mamba2Block(nn.Module):
         self.D = mx.ones(self.num_heads)
 
         self.norm = MambaRMSNormGated(
-            self.intermediate_size, eps=args.layer_norm_epsilon
+            self.intermediate_size,
+            eps=args.layer_norm_epsilon,
+            group_size=self.intermediate_size // self.n_groups,
         )
         self.out_proj = nn.Linear(
             self.intermediate_size, self.hidden_size, bias=args.use_bias
