@@ -3,6 +3,7 @@
 """The gated delta rule's Metal kernels."""
 
 import os
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import mlx.core as mx
@@ -358,6 +359,34 @@ _gated_delta_kernel_xtree = _make_gated_delta_kernel_xtree()
 _gated_delta_kernel_packed = _make_gated_delta_packed_kernel()
 
 
+@lru_cache(maxsize=None)
+def _min_packed_simdgroups() -> int:
+    """Minimum SIMD-groups required for the packed kernel to saturate the GPU.
+
+    The packed kernel cuts total launched SIMD-groups by 8x relative to the
+    unpacked kernel (Dv/8 instead of Dv per head) while raising per-lane
+    register footprint from 4 to 32 state floats. On wider Apple GPUs (Max /
+    Ultra), low-batch single-request prefills (e.g. B=1, Hv=16 or 32) leave
+    too few SIMD-groups per core to hide latency, making the packed kernel
+    1.3x-2.2x slower than the unpacked kernel.
+    """
+    if not mx.metal.is_available():
+        return 0
+    arch = mx.device_info(mx.gpu).get("architecture", "")
+    # Apple GPU architecture suffixes: d = Ultra, c = Max, s = Pro, g/p = Base.
+    if arch.endswith("d"):
+        return 768
+    if arch.endswith("c"):
+        return 384
+    if arch.endswith("s"):
+        return 192
+    return 128
+
+
+def _should_use_packed(B: int, Hv: int, Dv: int) -> bool:
+    return (B * Hv * (Dv // 8)) >= _min_packed_simdgroups()
+
+
 def _gated_delta_kernel_impl(
     q: mx.array,
     k: mx.array,
@@ -368,6 +397,7 @@ def _gated_delta_kernel_impl(
     mask: Optional[mx.array] = None,
     *,
     allow_packed: bool,
+    check_occupancy: bool = True,
 ) -> Tuple[mx.array, mx.array]:
     B, T, Hk, Dk = k.shape
     Hv, Dv = v.shape[2:]
@@ -386,8 +416,14 @@ def _gated_delta_kernel_impl(
         and g.dtype == mx.float32
         and state.dtype == mx.float32
     )
+    use_packed = (
+        packed_eligible
+        and allow_packed
+        and _ENABLE_GDN_PACKED
+        and (not check_occupancy or _should_use_packed(B, Hv, Dv))
+    )
 
-    if packed_eligible and allow_packed and _ENABLE_GDN_PACKED:
+    if use_packed:
         kernel = _gated_delta_kernel_packed
         inputs = [q, k, v, g, beta, state, T]
         grid = (32, Dv // 8, B * Hv)

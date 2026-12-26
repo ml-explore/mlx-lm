@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 
@@ -75,14 +76,22 @@ class TestGatedDelta(unittest.TestCase):
             for T in (1, 7, 64, 257):  # decode, ragged, aligned, spilling
                 with self.subTest(B=B, Hk=Hk, Hv=Hv, Dv=Dv, dtype=dtype, T=T):
                     args = self._inputs(B, T, Hk, Hv, Dk, Dv, dtype)
-                    y_p, s_p = gated_delta_kernel(*args, None)
+                    # Verify both the default occupancy-aware dispatch and the
+                    # packed kernel directly (even on wide GPUs where small
+                    # shapes route to the unpacked kernel for occupancy).
+                    y_d, s_d = gated_delta_kernel(*args, None)
+                    y_p, s_p = gated_delta._gated_delta_kernel_impl(
+                        *args, None, allow_packed=True, check_occupancy=False
+                    )
                     y_x, s_x = gated_delta_kernel_xtree(*args, None)
-                    mx.eval(y_p, s_p, y_x, s_x)
+                    mx.eval(y_d, s_d, y_p, s_p, y_x, s_x)
                     # The packed kernel reproduces the comparator's explicit
                     # reduction tree, so this holds on any device
                     # independently of how simd_sum lowers.
                     self.assertTrue(mx.array_equal(y_p, y_x))
                     self.assertTrue(mx.array_equal(s_p, s_x))
+                    self.assertTrue(mx.array_equal(y_d, y_x))
+                    self.assertTrue(mx.array_equal(s_d, s_x))
 
     def test_packed_matches_ops_reference(self):
         if mx.default_device() != mx.gpu:
@@ -168,6 +177,34 @@ class TestGatedDelta(unittest.TestCase):
         mx.eval(y_p, s_p, y_u, s_u)
         self.assertTrue(mx.array_equal(y_p, y_u))
         self.assertTrue(mx.array_equal(s_p, s_u))
+
+    def test_packed_occupancy_gate_thresholds(self):
+        cases = [
+            ("applegpu_g14d", 768),  # Ultra
+            ("applegpu_g17d", 768),  # M5 Ultra
+            ("applegpu_g15c", 384),  # Max
+            ("applegpu_g15s", 192),  # Pro
+            ("applegpu_g15g", 128),  # Base
+            ("applegpu_g18p", 128),  # Base/mobile
+        ]
+        for arch, expected in cases:
+            gated_delta._min_packed_simdgroups.cache_clear()
+            with (
+                patch.object(mx.metal, "is_available", return_value=True),
+                patch.object(mx, "device_info", return_value={"architecture": arch}),
+            ):
+                self.assertEqual(gated_delta._min_packed_simdgroups(), expected)
+                # B=1, Hv=16, Dv=128 -> 256 SIMD-groups: unpacked on Ultra/Max, packed on Pro/Base
+                self.assertEqual(
+                    gated_delta._should_use_packed(1, 16, 128), 256 >= expected
+                )
+                # B=1, Hv=32, Dv=128 -> 512 SIMD-groups: unpacked on Ultra, packed on Max/Pro/Base
+                self.assertEqual(
+                    gated_delta._should_use_packed(1, 32, 128), 512 >= expected
+                )
+                # B=4, Hv=16, Dv=128 -> 1024 SIMD-groups: packed everywhere
+                self.assertTrue(gated_delta._should_use_packed(4, 16, 128))
+        gated_delta._min_packed_simdgroups.cache_clear()
 
 
 if __name__ == "__main__":
