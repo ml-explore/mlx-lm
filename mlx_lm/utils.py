@@ -1249,3 +1249,18 @@ def does_model_support_input_embeddings(model: nn.Module) -> bool:
         return "input_embeddings" in signature.parameters
     except (ValueError, TypeError):
         return False
+
+
+def does_model_support_logits_to_keep(model: nn.Module) -> bool:
+    """
+    Check if the model supports logits_to_keep in its call signature.
+    Args:
+        model (nn.Module): The model to check.
+    Returns:
+        bool: True if the model supports logits_to_keep, False otherwise.
+    """
+    try:
+        signature = inspect.signature(model.__call__)
+        return "logits_to_keep" in signature.parameters
+    except (ValueError, TypeError):
+        return False
