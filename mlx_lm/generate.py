@@ -42,6 +42,7 @@ from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
     does_model_support_input_embeddings,
+    does_model_support_logits_to_keep,
     load,
     maybe_set_recommended_wired_limit,
 )
@@ -403,13 +404,25 @@ def generate_step(
 
     sampler = sampler or greedy_sampler
 
-    def _model_call(input_tokens: mx.array, input_embeddings: Optional[mx.array]):
+    # Prompt processing only fills the KV cache, so the LM head is needed
+    # for at most the last position of each chunk.
+    prefill_logits_to_keep = 1 if does_model_support_logits_to_keep(model) else 0
+
+    def _model_call(
+        input_tokens: mx.array,
+        input_embeddings: Optional[mx.array],
+        logits_to_keep: int = 0,
+    ):
+        kwargs = {"logits_to_keep": logits_to_keep} if logits_to_keep else {}
         if input_embeddings is not None:
             return model(
-                input_tokens, cache=prompt_cache, input_embeddings=input_embeddings
+                input_tokens,
+                cache=prompt_cache,
+                input_embeddings=input_embeddings,
+                **kwargs,
             )
         else:
-            return model(input_tokens, cache=prompt_cache)
+            return model(input_tokens, cache=prompt_cache, **kwargs)
 
     def _step(input_tokens: mx.array, input_embeddings: Optional[mx.array] = None):
         nonlocal tokens
@@ -456,6 +469,7 @@ def generate_step(
                     if input_embeddings is not None
                     else None
                 ),
+                logits_to_keep=prefill_logits_to_keep,
             )
             quantize_cache_fn(prompt_cache)
             mx.eval([c.state for c in prompt_cache])
@@ -596,9 +610,12 @@ def speculative_generate_step(
             return _process_and_sample(None, logits.squeeze(0))
 
     def _prefill(model, cache, y):
+        kwargs = (
+            {"logits_to_keep": 1} if does_model_support_logits_to_keep(model) else {}
+        )
         while y.size > 1:
             n_to_process = min(prefill_step_size, y.size - 1)
-            model(y[:n_to_process][None], cache=cache)
+            model(y[:n_to_process][None], cache=cache, **kwargs)
             quantize_cache_fn(cache)
             mx.eval([c.state for c in cache])
             y = y[n_to_process:]
@@ -1197,6 +1214,9 @@ class PromptProcessingBatch:
         self.prompt_cache = _merge_caches(caches)
         self.tokens = tokens if tokens is not None else [[] for _ in uids]
 
+        # Prompt processing only fills the KV cache; the logits are never
+        # read, so the LM head can be skipped for all but one position.
+        self.logits_to_keep = 1 if does_model_support_logits_to_keep(model) else 0
         self.prefill_step_size = prefill_step_size
         self.samplers = samplers if samplers is not None else []
         self.fallback_sampler = fallback_sampler or greedy_sampler
@@ -1235,6 +1255,7 @@ class PromptProcessingBatch:
         new_batch.uids = list(self.uids)
         new_batch.prompt_cache = copy.deepcopy(self.prompt_cache)
         new_batch.tokens = list(self.tokens)
+        new_batch.logits_to_keep = self.logits_to_keep
         new_batch.prefill_step_size = self.prefill_step_size
         new_batch.samplers = list(self.samplers)
         new_batch.fallback_sampler = self.fallback_sampler
@@ -1299,9 +1320,10 @@ class PromptProcessingBatch:
             tokens = mx.array(tokens)
 
         # Actual prompt processing loop
+        kwargs = {"logits_to_keep": self.logits_to_keep} if self.logits_to_keep else {}
         while tokens.shape[1] > 0:
             n_to_process = min(self.prefill_step_size, tokens.shape[1])
-            self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
+            self.model(tokens[:, :n_to_process], cache=self.prompt_cache, **kwargs)
             mx.eval([c.state for c in self.prompt_cache])
             mx.clear_cache()
             tokens = tokens[:, n_to_process:]

@@ -96,8 +96,11 @@ class Model(nn.Module):
         inputs: mx.array,
         cache=None,
         input_embeddings: Optional[mx.array] = None,
+        logits_to_keep: int = 0,
     ):
         out = self.model(inputs, cache, input_embeddings)
+        if logits_to_keep:
+            out = out[:, -logits_to_keep:, :]
         if self.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

@@ -42,9 +42,12 @@ class Model(nn.Module):
         inputs: mx.array,
         cache=None,
         input_embeddings: Optional[mx.array] = None,
+        logits_to_keep: int = 0,
     ):
         language_model = self.model.language_model
         out = language_model(inputs, cache, input_embeddings)
+        if logits_to_keep:
+            out = out[:, -logits_to_keep:, :]
         if self.tie_word_embeddings:
             return language_model.embed_tokens.as_linear(out)
         return self.lm_head(out)

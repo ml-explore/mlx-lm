@@ -59,8 +59,11 @@ class Model(nn.Module):
         self,
         inputs: mx.array,
         cache=None,
+        logits_to_keep: int = 0,
     ):
         out = self.model(inputs, cache)
+        if logits_to_keep:
+            out = out[:, -logits_to_keep:, :]
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:
