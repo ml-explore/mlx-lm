@@ -13,8 +13,9 @@ import mlx.optimizers as opt
 from mlx.utils import tree_flatten
 
 from mlx_lm import lora, tuner, utils
+from mlx_lm.layers.moe import SwitchLinear
 from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
-from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
+from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
 from mlx_lm.tuner.trainer import evaluate
 from mlx_lm.tuner.utils import build_schedule
 
@@ -194,6 +195,23 @@ class TestLora(unittest.TestCase):
         new_embedding = lora_emb.fuse(dequantize=True)
         self.assertFalse(mx.array_equal(dequantized_weight, new_embedding.weight))
         self.assertFalse(mx.array_equal(embedding(tokens), lora_emb(tokens)))
+
+    def test_lora_switch_fuse_global_scale(self):
+        switch = SwitchLinear(128, 64, 4, bias=False)
+        switch.weight = 50 * switch.weight
+        quantized = switch.to_quantized(
+            group_size=16, bits=4, mode="nvfp4", global_scale=True
+        )
+        lora_switch = LoRASwitchLinear.from_base(quantized, r=4)
+
+        x = mx.random.normal((2, 1, 128))
+        indices = mx.array([[1], [3]])
+        expected = quantized(x, indices)
+        for dequantize in (True, False):
+            fused = lora_switch.fuse(dequantize=dequantize)
+            error = mx.linalg.norm(fused(x, indices) - expected)
+            self.assertLess((error / mx.linalg.norm(expected)).item(), 1e-2)
+        self.assertIsNotNone(fused.global_scale)
 
 
 class TestDora(unittest.TestCase):
