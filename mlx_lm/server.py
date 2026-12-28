@@ -1123,6 +1123,7 @@ class ResponseGenerator:
                 sampler=sampler,
                 logits_processors=logits_processors,
                 prompt_cache=cache,
+                cached_tokens=prompt[: ctx.prompt_cache_count],
                 draft_model=draft_model,
                 num_draft_tokens=args.num_draft_tokens,
                 input_embeddings=input_embeddings,

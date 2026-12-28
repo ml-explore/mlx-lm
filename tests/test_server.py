@@ -27,6 +27,7 @@ from mlx_lm.server import (
     SamplingArguments,
     ToolCallFormatter,
     _apply_stop_words,
+    _make_logits_processors,
     _make_sampler,
 )
 from mlx_lm.tool_parsers import json_tools, pythonic
@@ -387,6 +388,38 @@ class TestServer(unittest.TestCase):
             first_text,
             json.loads(requests.post(url, json=post_data).text)["choices"][0]["text"],
         )
+
+    def test_handle_chat_completions_processors_see_cached_prompt(self):
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        # With a seed the request is not batched.
+        post_data = {
+            "model": "chat_model",
+            "max_tokens": 2,
+            "repetition_penalty": 1.2,
+            "seed": 0,
+            "messages": [{"role": "user", "content": "Repeat: the cat sat"}],
+        }
+        histories = []
+
+        def make_with_recorder(args):
+            calls = []
+            histories.append(calls)
+
+            def record_history(tokens, logits):
+                calls.append(tokens.tolist())
+                return logits
+
+            return _make_logits_processors(args) + [record_history]
+
+        with mock.patch(
+            "mlx_lm.server._make_logits_processors", side_effect=make_with_recorder
+        ):
+            # The second request gets the prompt from the prompt cache.
+            for _ in range(2):
+                response = requests.post(url, json=post_data)
+                self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(histories[0][0], histories[1][0])
 
     def test_handle_completions_logprob_only_when_requested(self):
         url = f"http://localhost:{self.port}/v1/completions"

@@ -337,6 +337,7 @@ def generate_step(
     quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
     input_embeddings: Optional[mx.array] = None,
+    cached_tokens: Optional[List[int]] = None,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
@@ -365,6 +366,9 @@ def generate_step(
            prompt tokens processed so far and the total number of prompt tokens.
         input_embeddings (mx.array, optional): Input embeddings to use instead of or in
           conjunction with prompt tokens. Default: ``None``.
+        cached_tokens (List[int], optional): The tokens that are already in
+          ``prompt_cache``. Logits processors get them as history before the
+          prompt. Default: ``None``.
 
     Yields:
         Tuple[mx.array, mx.array]: One token and a vector of log probabilities.
@@ -384,6 +388,8 @@ def generate_step(
         )
 
     tokens = None
+    if logits_processors and cached_tokens:
+        tokens = mx.array(cached_tokens)
 
     # Create the KV cache for generation
     if prompt_cache is None:
@@ -508,6 +514,7 @@ def speculative_generate_step(
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+    cached_tokens: Optional[List[int]] = None,
 ) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
@@ -533,6 +540,9 @@ def speculative_generate_step(
         kv_group_size (int): Group size for KV cache quantization. Default: ``64``.
         quantized_kv_start (int): Step to begin using a quantized KV cache.
            when ``kv_bits`` is non-None. Default: ``5000``.
+        cached_tokens (List[int], optional): The tokens that are already in
+          ``prompt_cache``. Logits processors get them as history before the
+          prompt. Default: ``None``.
 
     Yields:
         Tuple[mx.array, mx.array, bool]: One token, a vector of log probabilities,
@@ -541,6 +551,8 @@ def speculative_generate_step(
 
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
+    if prev_tokens is not None and cached_tokens:
+        prev_tokens = mx.concatenate([mx.array(cached_tokens, mx.uint32), prev_tokens])
 
     # Create the KV cache for generation
     if prompt_cache is None:
