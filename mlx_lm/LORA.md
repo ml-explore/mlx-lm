@@ -189,8 +189,6 @@ Use `--dequantize` when the base model is quantized, since
 `convert_hf_to_gguf.py` reads the full precision weights.
 
 
-## Data
-
 The LoRA command expects you to provide a dataset with `--data`. The MLX
 Examples GitHub repo has an [example of the WikiSQL
 data](https://github.com/ml-explore/mlx-examples/tree/main/lora/data) in the
