@@ -388,7 +388,7 @@ def generate_step(
         )
 
     tokens = None
-    if logits_processors and cached_tokens:
+    if logits_processors and cached_tokens is not None and len(cached_tokens) > 0:
         tokens = mx.array(cached_tokens)
 
     # Create the KV cache for generation
@@ -551,7 +551,7 @@ def speculative_generate_step(
 
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
-    if prev_tokens is not None and cached_tokens:
+    if prev_tokens is not None and cached_tokens is not None and len(cached_tokens) > 0:
         prev_tokens = mx.concatenate([mx.array(cached_tokens, mx.uint32), prev_tokens])
 
     # Create the KV cache for generation
