@@ -173,7 +173,21 @@ mlx_lm.fuse \
 This will save the GGUF model in `fused_model/ggml-model-f16.gguf`. You
 can specify the file name with `--gguf-path`.
 
-## Data
+For other model types, fuse a dequantized model and convert it with the
+`convert_hf_to_gguf.py` script from
+[llama.cpp](https://github.com/ggml-org/llama.cpp):
+
+```shell
+mlx_lm.fuse \
+    --model mlx-community/Qwen3-4B-Instruct-2507-4bit \
+    --dequantize
+
+python convert_hf_to_gguf.py fused_model --outtype f16 --outfile model-f16.gguf
+```
+
+Use `--dequantize` when the base model is quantized, since
+`convert_hf_to_gguf.py` reads the full precision weights.
+
 
 The LoRA command expects you to provide a dataset with `--data`. The MLX
 Examples GitHub repo has an [example of the WikiSQL
