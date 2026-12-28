@@ -1,9 +1,10 @@
 # Copyright © 2024 Apple Inc.
 
 
+import inspect
 import time
 from dataclasses import dataclass, field
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Optional
 
@@ -14,6 +15,7 @@ from mlx.nn.utils import average_gradients
 from mlx.utils import tree_flatten, tree_map
 
 from ..cli_ui import TrainUI, rprint
+from ..models.cache import _BaseCache
 from ..utils import maybe_set_recommended_wired_limit
 from .callbacks import TrainingCallback
 from .datasets import CacheDataset
@@ -24,20 +26,70 @@ def _clear_cache(threshold: int):
         mx.clear_cache()
 
 
+def _is_cache_object(arg) -> bool:
+    if isinstance(arg, _BaseCache) or hasattr(arg, "update_and_fetch"):
+        return True
+    if isinstance(arg, (list, tuple)) and arg:
+        return any(
+            isinstance(x, _BaseCache) or hasattr(x, "update_and_fetch") for x in arg
+        )
+    return False
+
+
+def _cache_arg_spec(fn) -> tuple[Optional[int], bool]:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return None, True
+    has_var_positional = False
+    for i, param in enumerate(params[1:]):
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_var_positional = True
+        if param.name == "cache":
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                return i, False
+            return None, has_var_positional
+    return None, has_var_positional
+
+
 def grad_checkpoint(layer):
     """
     Update all instances of type(layer) to use gradient checkpointing.
-    """
-    fn = type(layer).__call__
 
+    Checkpointing is skipped when a non-``None`` ``cache`` argument is
+    passed. Calling this function more than once for the same layer type
+    is a no-op.
+    """
+    cls = type(layer)
+    fn = cls.__call__
+    if getattr(fn, "_grad_checkpointed", False):
+        return
+
+    cache_idx, scan_varargs = _cache_arg_spec(fn)
+
+    @wraps(fn)
     def checkpointed_fn(model, *args, **kwargs):
+        has_cache = kwargs.get("cache") is not None or (
+            cache_idx is not None
+            and len(args) > cache_idx
+            and args[cache_idx] is not None
+        )
+        if not has_cache and scan_varargs:
+            has_cache = any(_is_cache_object(a) for a in args)
+        if has_cache:
+            return fn(model, *args, **kwargs)
+
         def inner_fn(params, *args, **kwargs):
             model.update(params)
             return fn(model, *args, **kwargs)
 
         return mx.checkpoint(inner_fn)(model.trainable_parameters(), *args, **kwargs)
 
-    type(layer).__call__ = checkpointed_fn
+    checkpointed_fn._grad_checkpointed = True
+    cls.__call__ = checkpointed_fn
 
 
 @dataclass
