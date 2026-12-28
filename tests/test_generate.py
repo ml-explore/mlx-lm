@@ -17,7 +17,7 @@ from mlx_lm.generate import (
     speculative_generate_step,
     stream_generate,
 )
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.utils import load
 
@@ -50,6 +50,56 @@ class TestGenerate(unittest.TestCase):
                 self.model,
                 max_tokens=1,
                 prefill_step_size=2,
+                logits_processors=[record_history],
+            )
+        )
+
+        self.assertEqual(histories[0], [2, 5, 7, 9])
+
+    def test_generate_step_processor_sees_cached_tokens(self):
+        # The tokens 2 and 5 are already in the cache.
+        prompt_cache = make_prompt_cache(self.model)
+        self.model(mx.array([[2, 5]]), cache=prompt_cache)
+        histories = []
+
+        def record_history(tokens, logits):
+            histories.append(tokens.tolist())
+            return logits
+
+        list(
+            generate_step(
+                mx.array([7, 9]),
+                self.model,
+                max_tokens=1,
+                prompt_cache=prompt_cache,
+                cached_tokens=[2, 5],
+                logits_processors=[record_history],
+            )
+        )
+
+        self.assertEqual(histories[0], [2, 5, 7, 9])
+
+    def test_speculative_generate_step_processor_sees_cached_tokens(self):
+        # The cache holds the model layers, then the draft model layers.
+        prompt_cache = make_prompt_cache(self.model) + make_prompt_cache(self.model)
+        n = len(self.model.layers)
+        self.model(mx.array([[2, 5]]), cache=prompt_cache[:n])
+        self.model(mx.array([[2, 5]]), cache=prompt_cache[n:])
+        histories = []
+
+        def record_history(tokens, logits):
+            histories.append(tokens.tolist())
+            return logits
+
+        list(
+            speculative_generate_step(
+                mx.array([7, 9]),
+                self.model,
+                self.model,
+                max_tokens=1,
+                num_draft_tokens=1,
+                prompt_cache=prompt_cache,
+                cached_tokens=[2, 5],
                 logits_processors=[record_history],
             )
         )
