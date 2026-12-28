@@ -414,6 +414,39 @@ class TestServer(unittest.TestCase):
             self.assertTrue(all(isinstance(lp, float) for lp in logprobs))
             self.assertIn("logprobs", body["choices"][0])
 
+    def test_handle_completions_top_logprobs_sampled_token(self):
+        # Always sample the second most likely token.
+        def sampler(logprobs):
+            return mx.argsort(-logprobs, axis=-1)[:, 1]
+
+        post_data = {
+            "max_tokens": 4,
+            "logprobs": True,
+            "top_logprobs": 3,
+        }
+        requests_data = [
+            ("completions", {"prompt": "Once upon a time"}),
+            ("chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+        ]
+
+        # Without a seed the request is batched, with a seed it is not.
+        for endpoint, data in requests_data:
+            for extra in ({}, {"seed": 0}):
+                url = f"http://localhost:{self.port}/v1/{endpoint}"
+                with (
+                    mock.patch("mlx_lm.server._make_sampler", return_value=sampler),
+                    mock.patch("mlx_lm.server.Response", wraps=Response) as response,
+                ):
+                    r = requests.post(url, json={**post_data, **data, **extra})
+                self.assertEqual(r.status_code, 200)
+                sampled = [c.args[1] for c in response.call_args_list]
+                content = r.json()["choices"][0]["logprobs"]["content"]
+                self.assertEqual([c["id"] for c in content], sampled)
+                for c in content:
+                    top = sorted(c["top_logprobs"], key=lambda t: -t["logprob"])
+                    self.assertEqual(len(top), 3)
+                    self.assertEqual(c["logprob"], top[1]["logprob"])
+
     def test_handle_chat_completions(self):
         url = f"http://localhost:{self.port}/v1/chat/completions"
         chat_post_data = {
