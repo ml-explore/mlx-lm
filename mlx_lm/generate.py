@@ -9,7 +9,6 @@ import sys
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import (
     Any,
     Callable,
@@ -39,8 +38,8 @@ from .models.cache import (
     trim_prompt_cache,
 )
 from .models.mongrelkv import (
-    _read_bounded_regular_file,
     enforce_mongrel_kv_thinking_disabled,
+    load_hmac_key_file,
     load_mongrelkv_page,
     prepare_and_hydrate_prompt_cache,
     verify_effective_system_prompt,
@@ -2173,9 +2172,7 @@ def main():
         if args.mongrel_kv_pos_offset < 0:
             raise ValueError("--mongrel-kv-pos-offset must be >= 0.")
         hmac_key = (
-            _read_bounded_regular_file(
-                Path(args.mongrel_kv_hmac_key_file), 64 * 1024
-            ).rstrip(b"\r\n")
+            load_hmac_key_file(args.mongrel_kv_hmac_key_file)
             if args.mongrel_kv_hmac_key_file
             else None
         )

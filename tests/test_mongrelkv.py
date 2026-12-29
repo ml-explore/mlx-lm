@@ -63,6 +63,7 @@ from mlx_lm.models.mongrelkv import (
     compute_combined_page_checksum,
     compute_crc32,
     compute_mongrelkv_cache_key,
+    compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     compute_system_prompt_sha256,
     dequantize_recurrent_state,
@@ -73,6 +74,7 @@ from mlx_lm.models.mongrelkv import (
     encode_mkkv_v1,
     encode_mkkv_v2,
     enforce_mongrel_kv_thinking_disabled,
+    escape_standard_cache_salt,
     extract_chat_system_prompt,
     extract_chsp_page,
     extract_mhsp_page,
@@ -80,6 +82,7 @@ from mlx_lm.models.mongrelkv import (
     extract_mongrelkv_page,
     hydrate_prompt_cache,
     is_global_layer,
+    load_hmac_key_file,
     load_mongrelkv_page,
     parse_chsp,
     parse_mhsp,
@@ -117,6 +120,38 @@ def _fp(seed: int) -> bytes:
 
 def _dyadic(i: int, bias: int, scale_pow2: float) -> np.float32:
     return np.float32(((i % 17) - bias) * scale_pow2)
+
+
+def _make_manifest(**overrides):
+    base = {
+        "memory_id": 1,
+        "revision_id": 1,
+        "parent_id": None,
+        "lineage_id": 1,
+        "principal_scope": [0, 0],
+        "policy_generation": 0,
+        "transaction_generation": 0,
+        "valid_from_ts": 0,
+        "valid_to_ts": 0,
+        "content_hash": "",
+        "source_byte_ranges": [],
+        "tokenizer_fingerprint": "",
+        "token_ids": [],
+        "byte_token_map": [],
+        "embedder_fingerprint": "",
+        "representation_kind": "",
+        "model_fingerprint": "",
+        "adapter_fingerprint": None,
+        "layer_set": [],
+        "shape": [],
+        "dtype": "",
+        "quantization": "",
+        "position_contract": "",
+        "payload_reference": "",
+        "checksum": "",
+    }
+    base.update(overrides)
+    return base
 
 
 def _build_rust_parity_mhsp(n_pos: int = 8) -> Qwen4StatePage:
@@ -1189,22 +1224,22 @@ class TestMongrelKVFailClosedSecurity(unittest.TestCase):
             man_path = root / "doc1.manifest.json"
             page_path.write_bytes(blob)
             raw_path.write_bytes(raw_text)
-            manifest = {
-                "content_hash": compute_sha256_hex(raw_text),
-                "checksum": compute_combined_page_checksum(raw_text, blob),
-                "payload_crc32": f"{compute_crc32(blob):08x}",
-                "payload_sha256": compute_sha256_hex(blob),
-                "layer_set": [5, 11, 17, 23],
-                "system_prompt_sha256": sys_sha,
-                "vo_basis_sha256": base_fp,
-                "enable_thinking": False,
-            }
+            manifest = _make_manifest(
+                content_hash=compute_sha256_hex(raw_text),
+                checksum=compute_combined_page_checksum(raw_text, blob),
+                representation_kind="mongrel_kv",
+                layer_set=[5, 11, 17, 23],
+                system_prompt_sha256=sys_sha,
+                base_fingerprint={"vo_basis_sha256": base_fp},
+                enable_thinking=False,
+            )
             man_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             loaded = load_mongrelkv_page(
                 "doc1.mkkv",
                 allowed_dir=root,
                 expected_crc32=compute_crc32(blob),
+                expected_sha256=compute_sha256_hex(blob),
                 expected_system_prompt_sha256=sys_sha,
                 expected_base_fingerprint=base_fp,
                 strict_bolt_geometry=True,
@@ -1227,10 +1262,15 @@ class TestMongrelKVFailClosedSecurity(unittest.TestCase):
                     allowed_dir=root,
                     expected_base_fingerprint=hashlib.sha256(b"other").hexdigest(),
                 )
-            # Corrupt manifest CRC32 fails closed.
-            bad_man = dict(manifest, payload_crc32=f"{compute_crc32(blob) ^ 0xFF:08x}")
+            # Corrupt manifest combined checksum fails closed.
+            bad_man = dict(manifest, checksum=hashlib.sha256(b"corrupt").hexdigest())
             man_path.write_text(json.dumps(bad_man), encoding="utf-8")
             with self.assertRaises(MongrelKVIntegrityError):
+                load_mongrelkv_page("doc1.mkkv", allowed_dir=root)
+            # Unknown / unsigned manifest field fails closed.
+            unknown_man = dict(manifest, payload_crc32=f"{compute_crc32(blob):08x}")
+            man_path.write_text(json.dumps(unknown_man), encoding="utf-8")
+            with self.assertRaises(MongrelKVSecurityError):
                 load_mongrelkv_page("doc1.mkkv", allowed_dir=root)
 
             # Missing manifest fails closed when system_prompt_sha256 or base_fingerprint required.
@@ -1850,7 +1890,8 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             p = Path(td) / "sys.mkkv"
             p.write_bytes(blob)
             (Path(td) / "sys.manifest.json").write_text(
-                json.dumps({"system_prompt_sha256": s1_sha}), encoding="utf-8"
+                json.dumps(_make_manifest(system_prompt_sha256=s1_sha)),
+                encoding="utf-8",
             )
             loaded = load_mongrelkv_page(p)
 
@@ -1899,7 +1940,11 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             p_empty = Path(td) / "empty_sys.mkkv"
             p_empty.write_bytes(blob)
             (Path(td) / "empty_sys.manifest.json").write_text(
-                json.dumps({"system_prompt_sha256": compute_system_prompt_sha256("")}),
+                json.dumps(
+                    _make_manifest(
+                        system_prompt_sha256=compute_system_prompt_sha256("")
+                    )
+                ),
                 encoding="utf-8",
             )
             verify_effective_system_prompt(load_mongrelkv_page(p_empty), None)
@@ -2027,11 +2072,17 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             )
             (page_dir / "ok.mkkv").write_bytes(mkkv_blob)
             (page_dir / "ok.manifest.json").write_text(
-                json.dumps({"vo_basis_sha256": good_fp}), encoding="utf-8"
+                json.dumps(
+                    _make_manifest(base_fingerprint={"vo_basis_sha256": good_fp})
+                ),
+                encoding="utf-8",
             )
             (page_dir / "bad_fp.mkkv").write_bytes(mkkv_blob)
             (page_dir / "bad_fp.manifest.json").write_text(
-                json.dumps({"vo_basis_sha256": bad_fp}), encoding="utf-8"
+                json.dumps(
+                    _make_manifest(base_fingerprint={"vo_basis_sha256": bad_fp})
+                ),
+                encoding="utf-8",
             )
 
             # Matching local fingerprint passes; mismatched fails closed even without explicit flag!
@@ -2215,7 +2266,9 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
         for bad_et in (True, 1, 0, "false", "true"):
             with self.assertRaises(MongrelKVSecurityError):
                 verify_page_security(
-                    mkkv_blob, mkkv_page, manifest={"enable_thinking": bad_et}
+                    mkkv_blob,
+                    mkkv_page,
+                    manifest=_make_manifest(enable_thinking=bad_et),
                 )
 
         # Standalone content_hash verified even without combined checksum.
@@ -2224,26 +2277,25 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             verify_page_security(
                 mkkv_blob,
                 mkkv_page,
-                manifest={"content_hash": "0" * 64},
+                manifest=_make_manifest(content_hash="0" * 64),
                 raw_sidecar_bytes=raw_bytes,
             )
 
         # Valid MKKV manifest metadata passes; mismatches fail closed.
-        valid_mkkv_manifest = {
-            "representation_kind": "mongrel_kv",
-            "scope": "fa_5_11_17_23",
-            "layer_set": [5, 11, 17, 23],
-            "quantization": "mixed_v2",
-            "dtype": "mixed_v2",
-            "shape": [4, 2, 2],
-            "enable_thinking": False,
-        }
+        valid_mkkv_manifest = _make_manifest(
+            representation_kind="mongrel_kv",
+            layer_set=[5, 11, 17, 23],
+            quantization="mixed_v2",
+            dtype="mixed_v2",
+            shape=[4, 2, 2],
+            enable_thinking=False,
+        )
         verify_page_security(mkkv_blob, mkkv_page, manifest=valid_mkkv_manifest)
         for bad_patch in (
             {"quantization": "int4_g32"},
             {"dtype": "bf16"},
             {"shape": [4, 99, 2]},
-            {"scope": "full_0_23"},
+            {"layer_set": [0, 1, 2, 3]},
             {"representation_kind": "qwen4_hybrid_state"},
         ):
             with self.assertRaises(MongrelKVSecurityError):
@@ -2258,13 +2310,13 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             _build_rust_parity_mhsp(), HybridRecurrentQuant.INT8_G32
         )
         mhsp_page = parse_mhsp(mhsp_blob)
-        valid_mhsp_manifest = {
-            "family": "qwen4",
-            "representation_kind": "qwen4_hybrid_state",
-            "n_pos": mhsp_page.envelope.n_pos,
-            "tmax": mhsp_page.envelope.tmax,
-            "prefix_token_sha256": mhsp_page.envelope.prefix_token_sha256.hex(),
-        }
+        valid_mhsp_manifest = _make_manifest(
+            family="qwen4",
+            representation_kind="qwen4_hybrid_state",
+            n_pos=mhsp_page.envelope.n_pos,
+            tmax=mhsp_page.envelope.tmax,
+            prefix_token_sha256=mhsp_page.envelope.prefix_token_sha256.hex(),
+        )
         verify_page_security(mhsp_blob, mhsp_page, manifest=valid_mhsp_manifest)
         for bad_patch in (
             {"family": "cascade"},
@@ -2272,6 +2324,7 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             {"n_pos": mhsp_page.envelope.n_pos + 1},
             {"tmax": mhsp_page.envelope.tmax + 1},
             {"prefix_token_sha256": "f" * 64},
+            {"captured_token_origin": 4},
         ):
             with self.assertRaises(MongrelKVSecurityError):
                 verify_page_security(
@@ -2585,12 +2638,12 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             (pages / "signed.mkkv").write_bytes(mkkv_blob)
             raw_evidence = b"verified raw payload"
             (pages / "signed.raw").write_bytes(raw_evidence)
-            man = {
-                "content_hash": compute_sha256_hex(raw_evidence),
-                "checksum": compute_combined_page_checksum(raw_evidence, mkkv_blob),
-                "payload_sha256": compute_sha256_hex(mkkv_blob),
-                "enable_thinking": False,
-            }
+            man = _make_manifest(
+                content_hash=compute_sha256_hex(raw_evidence),
+                checksum=compute_combined_page_checksum(raw_evidence, mkkv_blob),
+                representation_kind="mongrel_kv",
+                enable_thinking=False,
+            )
             sig = sign_manifest_hmac(man, hmac_key)
             man["manifest_hmac_hex"] = sig
             self.assertTrue(isinstance(canonical_manifest_signing_bytes(man), bytes))
@@ -2671,7 +2724,11 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             pdir = Path(td)
             (pdir / "empty_sys.chsp").write_bytes(chsp_blob)
             (pdir / "empty_sys.manifest.json").write_text(
-                json.dumps({"system_prompt_sha256": compute_system_prompt_sha256("")}),
+                json.dumps(
+                    _make_manifest(
+                        system_prompt_sha256=compute_system_prompt_sha256("")
+                    )
+                ),
                 encoding="utf-8",
             )
 
@@ -2842,6 +2899,240 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             _infer_layer_rope_params(nope_model, 0, 64),
             (0, 10000.0, "none", 1.0),
         )
+
+    def test_pass2_security_conformance_and_hardening(self):
+        """Regression tests for Mindfall canonical HMAC, closed schema, 0600 keyfile, and local BFP fail-closed."""
+        # 1. Official security conformance fixtures (canonical Mindfall HMAC order + closed schema + bound bundle).
+        conf_env = os.environ.get("MONGRELKV_CONFORMANCE_DIR")
+        if conf_env:
+            sec_dir = Path(conf_env) / "security"
+            if sec_dir.is_dir():
+                for fname in ("golden_manifest.json", "golden_manifest_pretty.json"):
+                    man = json.loads((sec_dir / fname).read_text(encoding="utf-8"))
+                    verify_manifest_hmac(man, b"mindfall-hmac-golden-key")
+                    with self.assertRaises(MongrelKVSecurityError):
+                        verify_manifest_hmac(man, b"wrong-key")
+
+                loaded_bound = load_mongrelkv_page(
+                    "bound_page.mkkv",
+                    allowed_dir=sec_dir,
+                    hmac_key=b"mongrelkv-conformance-bundle-key",
+                )
+                self.assertEqual(loaded_bound.page.n_tokens, 4)
+
+                # unknown_field_manifest.json MUST fail closed!
+                unknown_man = json.loads(
+                    (sec_dir / "unknown_field_manifest.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                with self.assertRaises(MongrelKVSecurityError):
+                    verify_page_security(
+                        (sec_dir / "bound_page.mkkv").read_bytes(),
+                        loaded_bound.page,
+                        manifest=unknown_man,
+                    )
+
+                # unbound_hmac_manifest.json (empty content_hash/checksum) MUST fail closed under HMAC!
+                unbound_man = json.loads(
+                    (sec_dir / "unbound_hmac_manifest.json").read_text(encoding="utf-8")
+                )
+                verify_manifest_hmac(unbound_man, b"mongrelkv-conformance-bundle-key")
+                with self.assertRaises(MongrelKVSecurityError):
+                    verify_page_security(
+                        (sec_dir / "bound_page.mkkv").read_bytes(),
+                        loaded_bound.page,
+                        manifest=unbound_man,
+                        raw_sidecar_bytes=(sec_dir / "bound_page.raw").read_bytes(),
+                        hmac_key=b"mongrelkv-conformance-bundle-key",
+                    )
+
+                # duplicate_key_manifest.json MUST fail closed on load!
+                with tempfile.TemporaryDirectory() as td:
+                    tdir = Path(td)
+                    (tdir / "dup.mkkv").write_bytes(
+                        (sec_dir / "bound_page.mkkv").read_bytes()
+                    )
+                    (tdir / "dup.manifest.json").write_bytes(
+                        (sec_dir / "duplicate_key_manifest.json").read_bytes()
+                    )
+                    with self.assertRaises(MongrelKVSecurityError):
+                        load_mongrelkv_page("dup.mkkv", allowed_dir=tdir)
+
+                # mindfall_base_fingerprint.json loads cleanly via read_base_fingerprint.
+                bfp = read_base_fingerprint(sec_dir)
+                self.assertIsNotNone(bfp)
+                self.assertIn("vo_basis_sha256", bfp)
+
+        # 2. Local model base_fingerprint MUST NOT be bypassed by manifest-less pages or mismatched client expected_base_fingerprint!
+        tiny_kv = {
+            lid: (
+                np.zeros((2, 2, 32), dtype=np.float32),
+                np.zeros((2, 2, 32), dtype=np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        page_blob = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=2,
+            layers_kv=tiny_kv,
+            layer_quants={
+                5: KvQuantKind.INT4_G32,
+                11: KvQuantKind.INT4_G32,
+                17: KvQuantKind.INT4_G32,
+                23: KvQuantKind.INT8_G32,
+            },
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mdir = root / "model"
+            pdir = root / "pages"
+            mdir.mkdir()
+            pdir.mkdir()
+            local_vo = hashlib.sha256(b"local-model-vo").hexdigest()
+            other_vo = hashlib.sha256(b"attacker-model-vo").hexdigest()
+            (mdir / BASE_FINGERPRINT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                        "vo_basis_sha256": local_vo,
+                        "is_oscar_rv_folded": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Manifest-less page MUST fail closed against local model base_fingerprint!
+            (pdir / "noman.mkkv").write_bytes(page_blob)
+            loaded_noman = load_mongrelkv_page("noman.mkkv", allowed_dir=pdir)
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_local_model_base_fingerprint(loaded_noman, mdir)
+
+            # Client expected_base_fingerprint mismatching local model MUST fail closed!
+            (pdir / "attacker.mkkv").write_bytes(page_blob)
+            (pdir / "attacker.manifest.json").write_text(
+                json.dumps(
+                    _make_manifest(
+                        base_fingerprint={
+                            "vo_basis_sha256": other_vo,
+                            "is_oscar_rv_folded": True,
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            loaded_att = load_mongrelkv_page(
+                "attacker.mkkv",
+                allowed_dir=pdir,
+                expected_base_fingerprint=other_vo,
+            )
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_local_model_base_fingerprint(
+                    loaded_att, mdir, expected_base_fingerprint=other_vo
+                )
+
+            # Mismatched is_oscar_rv_folded fails closed; matching vo + fold passes.
+            (pdir / "unfolded.mkkv").write_bytes(page_blob)
+            (pdir / "unfolded.manifest.json").write_text(
+                json.dumps(
+                    _make_manifest(
+                        base_fingerprint={
+                            "vo_basis_sha256": local_vo,
+                            "is_oscar_rv_folded": False,
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_local_model_base_fingerprint(
+                    load_mongrelkv_page("unfolded.mkkv", allowed_dir=pdir), mdir
+                )
+
+            (pdir / "good.mkkv").write_bytes(page_blob)
+            (pdir / "good.manifest.json").write_text(
+                json.dumps(
+                    _make_manifest(
+                        base_fingerprint={
+                            "vo_basis_sha256": local_vo,
+                            "is_oscar_rv_folded": True,
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                verify_local_model_base_fingerprint(
+                    load_mongrelkv_page("good.mkkv", allowed_dir=pdir), mdir
+                ),
+                local_vo,
+            )
+
+            # Symlinked local page path (allowed_dir=None) MUST fail closed!
+            sym_page = root / "sym.mkkv"
+            sym_page.symlink_to(pdir / "good.mkkv")
+            with self.assertRaises(MongrelKVSecurityError):
+                load_mongrelkv_page(sym_page)
+
+            # 3. load_hmac_key_file enforces 0600, regular file, <= 4096 B, non-empty, no symlinks/FIFOs.
+            kf = root / "hmac.key"
+            kf.write_bytes(b"  secret-hmac-key\n")
+            os.chmod(kf, 0o644)
+            with self.assertRaises(MongrelKVSecurityError):
+                load_hmac_key_file(kf)
+            os.chmod(kf, 0o600)
+            self.assertEqual(load_hmac_key_file(kf), b"secret-hmac-key")
+
+            kf_empty = root / "empty.key"
+            kf_empty.write_bytes(b"  \r\n")
+            os.chmod(kf_empty, 0o600)
+            with self.assertRaises(MongrelKVSecurityError):
+                load_hmac_key_file(kf_empty)
+
+            kf_big = root / "big.key"
+            kf_big.write_bytes(b"k" * 4097)
+            os.chmod(kf_big, 0o600)
+            with self.assertRaises(MongrelKVSecurityError):
+                load_hmac_key_file(kf_big)
+
+            kf_link = root / "link.key"
+            kf_link.symlink_to(kf)
+            with self.assertRaises(MongrelKVSecurityError):
+                load_hmac_key_file(kf_link)
+
+            kf_fifo = root / "fifo.key"
+            os.mkfifo(kf_fifo, 0o600)
+            with self.assertRaises(MongrelKVSecurityError):
+                load_hmac_key_file(kf_fifo)
+
+        # 4. Developer system role + extra thinking controls + normative §5 salt escaping.
+        self.assertEqual(
+            extract_chat_system_prompt(
+                [
+                    {"role": "developer", "content": "Be concise."},
+                    {
+                        "role": "system",
+                        "content": [{"type": "input_text", "text": "No leaks."}],
+                    },
+                    {"role": "user", "content": "hi"},
+                ]
+            ),
+            "Be concise.\nNo leaks.",
+        )
+        for bad_body in (
+            {"effort_name": "high"},
+            {"thinking_mode": "enabled"},
+            {"reasoning_budget_tokens": 512},
+        ):
+            with self.assertRaises(MongrelKVCompatibilityError):
+                enforce_mongrel_kv_thinking_disabled(body=bad_body)
+
+        salt = compute_prefix_cache_isolation_salt("tenant-a", ["a" * 64], pos_offset=4)
+        self.assertTrue(salt.startswith("mongrelkv:"))
+        self.assertEqual(
+            escape_standard_cache_salt("mongrelkv:spoof"), "standard:mongrelkv:spoof"
+        )
+        self.assertEqual(escape_standard_cache_salt("normal"), "normal")
 
 
 if __name__ == "__main__":

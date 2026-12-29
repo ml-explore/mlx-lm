@@ -50,10 +50,10 @@ from .models.mongrelkv import (
     MongrelKVCompatibilityError,
     MongrelKVError,
     MongrelKVPage,
-    _read_bounded_regular_file,
     describe_mongrelkv_capabilities,
     enforce_mongrel_kv_thinking_disabled,
     extract_chat_system_prompt,
+    load_hmac_key_file,
     load_mongrelkv_page,
     prepare_and_hydrate_prompt_cache,
     resolve_mongrelkv_page_path,
@@ -1151,13 +1151,7 @@ class ResponseGenerator:
                         "Per-request mongrel_kv_page requires starting the server with --mongrel-kv-dir."
                     )
                 hmac_key_file = getattr(self.cli_args, "mongrel_kv_hmac_key_file", None)
-                hmac_key = (
-                    _read_bounded_regular_file(Path(hmac_key_file), 64 * 1024).rstrip(
-                        b"\r\n"
-                    )
-                    if hmac_key_file
-                    else None
-                )
+                hmac_key = load_hmac_key_file(hmac_key_file) if hmac_key_file else None
                 loaded_page = load_mongrelkv_page(
                     mongrel_kv.page,
                     allowed_dir=allowed_dir if mongrel_kv.from_request else None,
