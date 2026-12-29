@@ -46,6 +46,20 @@ from .generate import (
     stream_generate,
 )
 from .models.cache import LRUPromptCache, make_prompt_cache
+from .models.mongrelkv import (
+    MongrelKVCompatibilityError,
+    MongrelKVError,
+    MongrelKVPage,
+    _read_bounded_regular_file,
+    describe_mongrelkv_capabilities,
+    enforce_mongrel_kv_thinking_disabled,
+    extract_chat_system_prompt,
+    load_mongrelkv_page,
+    prepare_and_hydrate_prompt_cache,
+    resolve_mongrelkv_page_path,
+    verify_effective_system_prompt,
+    verify_local_model_base_fingerprint,
+)
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
@@ -289,6 +303,15 @@ class LogitsProcessorArguments:
 
 
 @dataclass
+class MongrelKVArguments:
+    page: str
+    pos_offset: int = 0
+    system_prompt_sha256: Optional[str] = None
+    base_fingerprint: Optional[str] = None
+    from_request: bool = False
+
+
+@dataclass
 class GenerationArguments:
     model: ModelDescription
     sampling: SamplingArguments
@@ -302,6 +325,7 @@ class GenerationArguments:
     top_logprobs: int
     seed: Optional[int]
     chat_template_kwargs: Optional[Dict[str, Any]]
+    mongrel_kv: Optional[MongrelKVArguments] = None
 
 
 @dataclass
@@ -770,6 +794,7 @@ class ResponseGenerator:
             self.model_provider.is_batchable
             and args.seed is None
             and self.cli_args.kv_bits is None
+            and getattr(args, "mongrel_kv", None) is None
         )
 
     def _generate(self):
@@ -1062,16 +1087,130 @@ class ResponseGenerator:
             tokenizer = self.model_provider.tokenizer
             draft_model = self.model_provider.draft_model
 
+            # Extract raw chat system prompt before `_tokenize` mutates content lists.
+            mongrel_kv_cache = None
+            mongrel_kv_prompt = None
+            mongrel_kv = getattr(args, "mongrel_kv", None)
+            effective_sys_prompt = None
+            if mongrel_kv is not None:
+                effective_sys_prompt = (
+                    extract_chat_system_prompt(request.messages)
+                    if request.request_type == "chat"
+                    else ""
+                )
+                effective_tpl_kwargs = enforce_mongrel_kv_thinking_disabled(
+                    chat_template_kwargs=args.chat_template_kwargs,
+                    server_template_args=getattr(
+                        self.cli_args, "chat_template_args", None
+                    ),
+                )
+                tokenize_args = GenerationArguments(
+                    model=args.model,
+                    sampling=args.sampling,
+                    logits=args.logits,
+                    stop_words=args.stop_words,
+                    max_tokens=args.max_tokens,
+                    num_draft_tokens=args.num_draft_tokens,
+                    logprobs=args.logprobs,
+                    top_logprobs=args.top_logprobs,
+                    seed=args.seed,
+                    chat_template_kwargs=effective_tpl_kwargs,
+                    mongrel_kv=mongrel_kv,
+                )
+            else:
+                tokenize_args = args
+
             # Prepare the prompt and state machine
             prompt, _, _, initial_state, vision = self._tokenize(
-                tokenizer, request, args
+                tokenizer, request, tokenize_args
             )
+            if mongrel_kv is not None and str(initial_state or "").strip().lower() in (
+                "reasoning",
+                "thinking",
+            ):
+                raise MongrelKVCompatibilityError(
+                    "Reasoning/thinking generation state is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+                )
             stop_sm = TextStateMachine.from_stop_words(args.stop_words)
             text_sm = TextStateMachine.from_tokenizer(tokenizer)
 
+            # Hydrate opt-in MongrelKV page into an isolated fresh cache before
+            # sending ctx so validation/security errors fail closed as HTTP 400.
+            if mongrel_kv is not None:
+                if draft_model is not None:
+                    raise MongrelKVError(
+                        "MongrelKV page hydration is not supported with speculative draft models."
+                    )
+                if vision is not None and mongrel_kv.pos_offset > 0:
+                    raise MongrelKVCompatibilityError(
+                        "Non-zero mongrel_kv_pos_offset is not supported with image inputs."
+                    )
+                allowed_dir = getattr(self.cli_args, "mongrel_kv_dir", None)
+                if mongrel_kv.from_request and allowed_dir is None:
+                    raise MongrelKVError(
+                        "Per-request mongrel_kv_page requires starting the server with --mongrel-kv-dir."
+                    )
+                hmac_key_file = getattr(self.cli_args, "mongrel_kv_hmac_key_file", None)
+                hmac_key = (
+                    _read_bounded_regular_file(Path(hmac_key_file), 64 * 1024).rstrip(
+                        b"\r\n"
+                    )
+                    if hmac_key_file
+                    else None
+                )
+                loaded_page = load_mongrelkv_page(
+                    mongrel_kv.page,
+                    allowed_dir=allowed_dir if mongrel_kv.from_request else None,
+                    expected_system_prompt_sha256=mongrel_kv.system_prompt_sha256,
+                    expected_base_fingerprint=mongrel_kv.base_fingerprint,
+                    hmac_key=hmac_key,
+                )
+                if request.request_type != "chat" and (
+                    loaded_page.system_prompt_sha256 is not None
+                    or mongrel_kv.system_prompt_sha256 is not None
+                ):
+                    raise MongrelKVCompatibilityError(
+                        "MongrelKV pages binding system_prompt_sha256 cannot be used on /v1/completions; "
+                        "use /v1/chat/completions"
+                    )
+                if vision is not None and (
+                    not isinstance(loaded_page.page, MongrelKVPage)
+                    or loaded_page.captured_token_origin != 0
+                ):
+                    raise MongrelKVCompatibilityError(
+                        "Hybrid pages or non-zero captured_token_origin are not supported with image inputs."
+                    )
+                verify_effective_system_prompt(
+                    loaded_page,
+                    effective_sys_prompt,
+                    expected_system_prompt_sha256=mongrel_kv.system_prompt_sha256,
+                )
+                model_key = getattr(self.model_provider, "model_key", None)
+                model_key_path = (
+                    model_key[0] if isinstance(model_key, tuple) and model_key else None
+                )
+                verify_local_model_base_fingerprint(
+                    loaded_page,
+                    model_key_path,
+                    expected_base_fingerprint=mongrel_kv.base_fingerprint,
+                    fallback_model_path=getattr(self.cli_args, "model", None),
+                )
+                with mx.stream(stream):
+                    mongrel_kv_cache, mongrel_kv_prompt, _ = (
+                        prepare_and_hydrate_prompt_cache(
+                            model,
+                            prompt,
+                            loaded_page,
+                            pos_offset=mongrel_kv.pos_offset,
+                            prefill_step_size=self.cli_args.prefill_step_size,
+                        )
+                    )
+
             # Start the generation context
             ctx = GenerationContext(
-                has_thinking=tokenizer.has_thinking,
+                has_thinking=(
+                    False if mongrel_kv is not None else tokenizer.has_thinking
+                ),
                 has_tool_calling=tokenizer.has_tool_calling,
                 tool_parser=tokenizer.tool_parser,
                 text_sm=text_sm,
@@ -1088,18 +1227,25 @@ class ResponseGenerator:
             sampler = _make_sampler(args, tokenizer)
             logits_processors = _make_logits_processors(args)
 
-            # Load the KV cache
-            self._log_cache_stats()
-            cache_key = vision.cache_key if vision is not None else prompt[:]
-            cache, rest = self.prompt_cache.fetch_nearest_cache(
-                self.model_provider.model_key, cache_key
-            )
-            ctx.prompt_cache_count = len(prompt) - len(rest)
-            rest = prompt[ctx.prompt_cache_count :]
-            if cache is None:
-                cache = make_prompt_cache(self.model_provider.model)
-                if self.model_provider.draft_model is not None:
-                    cache += make_prompt_cache(self.model_provider.draft_model)
+            # Load the KV cache. MongrelKV turns stay strictly isolated from
+            # the shared text-prefix LRUPromptCache.
+            if mongrel_kv_cache is not None:
+                cache = mongrel_kv_cache
+                cache_key = None
+                ctx.prompt_cache_count = 0
+                rest = mongrel_kv_prompt
+            else:
+                self._log_cache_stats()
+                cache_key = vision.cache_key if vision is not None else prompt[:]
+                cache, rest = self.prompt_cache.fetch_nearest_cache(
+                    self.model_provider.model_key, cache_key
+                )
+                ctx.prompt_cache_count = len(prompt) - len(rest)
+                rest = prompt[ctx.prompt_cache_count :]
+                if cache is None:
+                    cache = make_prompt_cache(self.model_provider.model)
+                    if self.model_provider.draft_model is not None:
+                        cache += make_prompt_cache(self.model_provider.draft_model)
 
             # The images after the cached tokens.
             input_embeddings = None
@@ -1148,7 +1294,8 @@ class ResponseGenerator:
                         ),
                     )
                 )
-                cache_key.append(gen.token)
+                if cache_key is not None:
+                    cache_key.append(gen.token)
 
                 if ctx._should_stop:
                     if self._is_distributed:
@@ -1160,10 +1307,11 @@ class ResponseGenerator:
 
             rqueue.put(None)
 
-            # Save the KV cache again
-            self.prompt_cache.insert_cache(
-                self.model_provider.model_key, cache_key, cache
-            )
+            # Save the KV cache again (never cache MongrelKV turns into the shared text trie).
+            if cache_key is not None:
+                self.prompt_cache.insert_cache(
+                    self.model_provider.model_key, cache_key, cache
+                )
 
         except Exception as e:
             rqueue.put(e)
@@ -1348,9 +1496,18 @@ class APIHandler(BaseHTTPRequestHandler):
         self.seed = self.body.get("seed", None)
         self.stop = self.body.get("stop", None)
         self.chat_template_kwargs = self.body.get("chat_template_kwargs")
+        self.mongrel_kv_page = self.body.get("mongrel_kv_page", None)
+        self.mongrel_kv_pos_offset = self.body.get("mongrel_kv_pos_offset", None)
+        self.mongrel_kv_system_prompt_sha256 = self.body.get(
+            "mongrel_kv_system_prompt_sha256", None
+        )
+        self.mongrel_kv_base_fingerprint = self.body.get(
+            "mongrel_kv_base_fingerprint", None
+        )
+        self.mongrel_kv_args = None
         try:
             self.validate_model_parameters()
-        except ValueError as e:
+        except (ValueError, MongrelKVError) as e:
             self._set_completion_headers(400)
             self.end_headers()
             self.wfile.write(json.dumps({"error": str(e)}).encode())
@@ -1430,6 +1587,112 @@ class APIHandler(BaseHTTPRequestHandler):
             isinstance(w, str) for w in self.stop
         ):
             raise ValueError("stop must be a list of strings")
+
+        self._validate_mongrel_kv_parameters()
+
+    def _validate_mongrel_kv_parameters(self) -> None:
+        cli_args = self.response_generator.cli_args
+        default_page = getattr(cli_args, "mongrel_kv_page", None)
+        allowed_dir = getattr(cli_args, "mongrel_kv_dir", None)
+        server_sys_sha = getattr(cli_args, "mongrel_kv_system_prompt_sha256", None)
+        server_base_fp = getattr(cli_args, "mongrel_kv_base_fingerprint", None)
+
+        req_page = self.mongrel_kv_page
+        req_offset = self.mongrel_kv_pos_offset
+        req_sys_sha = self.mongrel_kv_system_prompt_sha256
+        req_base_fp = self.mongrel_kv_base_fingerprint
+
+        if req_page is not None:
+            if not isinstance(req_page, str) or not req_page.strip():
+                raise ValueError("mongrel_kv_page must be a non-empty string")
+            if allowed_dir is None:
+                raise ValueError(
+                    "Per-request mongrel_kv_page is disabled; start server with --mongrel-kv-dir"
+                )
+            # Fail closed on path traversal or missing file before queueing.
+            resolve_mongrelkv_page_path(req_page, allowed_dir)
+            effective_page = req_page
+            from_request = True
+        elif default_page is not None:
+            effective_page = default_page
+            from_request = False
+        else:
+            if (
+                req_offset is not None
+                or req_sys_sha is not None
+                or req_base_fp is not None
+            ):
+                raise ValueError(
+                    "mongrel_kv_pos_offset, mongrel_kv_system_prompt_sha256, and "
+                    "mongrel_kv_base_fingerprint require mongrel_kv_page"
+                )
+            self.mongrel_kv_args = None
+            return
+
+        if req_offset is None:
+            pos_offset = 0
+        else:
+            if (
+                isinstance(req_offset, bool)
+                or not isinstance(req_offset, int)
+                or req_offset < 0
+            ):
+                raise ValueError("mongrel_kv_pos_offset must be a non-negative integer")
+            pos_offset = req_offset
+
+        if req_sys_sha is not None:
+            if not isinstance(req_sys_sha, str) or not req_sys_sha.strip():
+                raise ValueError(
+                    "mongrel_kv_system_prompt_sha256 must be a non-empty string"
+                )
+            if (
+                server_sys_sha is not None
+                and req_sys_sha.strip().lower() != server_sys_sha.strip().lower()
+            ):
+                raise ValueError(
+                    "mongrel_kv_system_prompt_sha256 conflicts with server policy"
+                )
+            effective_sys_sha = req_sys_sha
+        else:
+            effective_sys_sha = server_sys_sha
+
+        if req_base_fp is not None:
+            if not isinstance(req_base_fp, str) or not req_base_fp.strip():
+                raise ValueError(
+                    "mongrel_kv_base_fingerprint must be a non-empty string"
+                )
+            if (
+                server_base_fp is not None
+                and req_base_fp.strip().lower() != server_base_fp.strip().lower()
+            ):
+                raise ValueError(
+                    "mongrel_kv_base_fingerprint conflicts with server policy"
+                )
+            effective_base_fp = req_base_fp
+        else:
+            effective_base_fp = server_base_fp
+
+        try:
+            body_obj = getattr(self, "body", None)
+            enforce_mongrel_kv_thinking_disabled(
+                chat_template_kwargs=(
+                    body_obj.get("chat_template_kwargs")
+                    if isinstance(body_obj, dict)
+                    else None
+                ),
+                server_template_args=getattr(cli_args, "chat_template_args", None),
+                body=body_obj if isinstance(body_obj, dict) else None,
+            )
+        except MongrelKVError as e:
+            raise ValueError(str(e)) from e
+
+        self.mongrel_kv_args = MongrelKVArguments(
+            page=effective_page,
+            pos_offset=pos_offset,
+            system_prompt_sha256=effective_sys_sha,
+            base_fingerprint=effective_base_fp,
+            from_request=from_request,
+        )
 
     def generate_response(
         self,
@@ -1581,6 +1844,7 @@ class APIHandler(BaseHTTPRequestHandler):
             top_logprobs=self.top_logprobs,
             seed=self.seed,
             chat_template_kwargs=self.chat_template_kwargs,
+            mongrel_kv=getattr(self, "mongrel_kv_args", None),
         )
 
         # Keep connection allive during long prompt processing (and also log
@@ -1599,6 +1863,11 @@ class APIHandler(BaseHTTPRequestHandler):
                 args,
                 progress_callback=keepalive_callback,
             )
+        except MongrelKVError as e:
+            self._set_completion_headers(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": str(e)}).encode())
+            return
         except Exception as e:
             self._set_completion_headers(404)
             self.end_headers()
@@ -1787,12 +2056,33 @@ class APIHandler(BaseHTTPRequestHandler):
         """
         if self.path.startswith("/v1/models"):
             self.handle_models_request()
+        elif self.path.startswith("/v1/mongrelkv/capabilities"):
+            self.handle_mongrelkv_capabilities_request()
         elif self.path == "/health":
             self.handle_health_check()
         else:
             self._set_completion_headers(404)
             self.end_headers()
             self.wfile.write(b"Not Found")
+
+    def handle_mongrelkv_capabilities_request(self):
+        """Return dynamic MongrelKV + Hybrid (MKKV/MHSP/CHSP) capabilities for the active model."""
+        cli_args = self.response_generator.cli_args
+        provider = getattr(self.response_generator, "model_provider", None)
+        model = getattr(provider, "model", None) if provider is not None else None
+        caps = describe_mongrelkv_capabilities(model).to_dict()
+        payload = {
+            "enabled": bool(
+                getattr(cli_args, "mongrel_kv_dir", None)
+                or getattr(cli_args, "mongrel_kv_page", None)
+            ),
+            "hmac_required": getattr(cli_args, "mongrel_kv_hmac_key_file", None)
+            is not None,
+            "model": caps,
+        }
+        self._set_completion_headers(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
 
     def handle_health_check(self):
         """
@@ -1923,7 +2213,7 @@ def run(
         response_generator.join()
 
 
-def main():
+def setup_arg_parser():
     parser = argparse.ArgumentParser(description="MLX Http Server.")
     parser.add_argument(
         "--model",
@@ -2080,6 +2370,41 @@ def main():
         action="store_true",
         help="Use pipelining instead of tensor parallelism",
     )
+    parser.add_argument(
+        "--mongrel-kv-page",
+        type=str,
+        default=None,
+        help="Optional default Mindfall MongrelKV (.mkkv/.mhsp/.chsp) page to hydrate per request.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-dir",
+        type=str,
+        default=None,
+        help="Allowlisted root directory for per-request mongrel_kv_page paths (fail closed when unset).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-system-prompt-sha256",
+        type=str,
+        default=None,
+        help="Expected system_prompt_sha256 hex digest enforced on MongrelKV pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-base-fingerprint",
+        type=str,
+        default=None,
+        help="Expected base/model fingerprint hex digest enforced on MongrelKV pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        type=str,
+        default=None,
+        help="Optional path to a regular file holding the HMAC-SHA256 key for sidecar manifests.",
+    )
+    return parser
+
+
+def main():
+    parser = setup_arg_parser()
     args = parser.parse_args()
     _ = maybe_set_recommended_wired_limit()
 

@@ -1,0 +1,5873 @@
+# Copyright © 2026 Apple Inc.
+
+"""MongrelKV v1/v2 sparse KV and hybrid recurrent-state (MHSP/CHSP) support for mlx-lm."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import stat
+import struct
+import zlib
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import mlx.core as mx
+import numpy as np
+
+from .cache import ArraysCache, CacheList, KVCache, RotatingKVCache, make_prompt_cache
+
+__all__ = [
+    "BASE_FINGERPRINT_FILENAME",
+    "BASE_FINGERPRINT_SCHEMA_V1",
+    "BASE_FINGERPRINT_SCHEMA_V2",
+    "BOLT_KV_HEADS",
+    "CHSP_FIXED_HEADER_BYTES",
+    "CHSP_MAGIC",
+    "GLOBAL_LAYERS",
+    "HYBRID_ENVELOPE_BYTES",
+    "HYBRID_FINGERPRINT_BYTES",
+    "HYBRID_FLAG_ENABLE_THINKING",
+    "HYBRID_FLAG_RECURRENT_QUANT_BF16",
+    "HYBRID_FLAG_RECURRENT_QUANT_INT8_G32",
+    "HYBRID_FLAG_RECURRENT_QUANT_MASK",
+    "HYBRID_RECURRENT_GROUP_SIZE",
+    "HYBRID_STATE_PAGE_VERSION_V1",
+    "HYBRID_STATE_PAGE_VERSION_V2",
+    "MAX_DECODED_BYTES",
+    "MAX_HYBRID_PAGE_BYTES",
+    "MAX_MONGREL_KV_BLOB_BYTES",
+    "MHSP_FIXED_HEADER_BYTES",
+    "MHSP_INDEXER_RING_ENTRIES",
+    "MHSP_LAYER_ROW_BYTES",
+    "MHSP_MAGIC",
+    "MHSP_PRESENCE_CONV",
+    "MHSP_PRESENCE_GDN",
+    "MHSP_PRESENCE_INDEXER",
+    "MHSP_PRESENCE_KV",
+    "MKKV_HEADER_BYTES",
+    "MKKV_MAGIC",
+    "MKKV_QUANT_MIXED_V2",
+    "MKKV_V1_LAYER_DESC_BYTES",
+    "MKKV_V2_LAYER_DESC_BYTES",
+    "MKKV_VERSION_V1",
+    "MKKV_VERSION_V2",
+    "SCOPE_LAYERS",
+    "SCOPE_TO_WIRE_ID",
+    "WIRE_ID_TO_SCOPE",
+    "CascadeAttnLayer",
+    "CascadeHeader",
+    "CascadeKvType",
+    "CascadeMambaLayer",
+    "CascadeStatePage",
+    "HybridEnvelope",
+    "HybridRecurrentQuant",
+    "KvQuantKind",
+    "LoadedMongrelKVPage",
+    "MongrelKVCompatibilityError",
+    "MongrelKVError",
+    "MongrelKVHydrationResult",
+    "MongrelKVCapabilities",
+    "MongrelKVIntegrityError",
+    "MongrelKVLayer",
+    "MongrelKVPage",
+    "MongrelKVSecurityError",
+    "MongrelKVValidationError",
+    "Qwen4GdnState",
+    "Qwen4Header",
+    "Qwen4IndexerState",
+    "Qwen4KvType",
+    "Qwen4LayerRow",
+    "Qwen4LayerState",
+    "Qwen4StatePage",
+    "bf16_bytes_to_f32",
+    "canonical_manifest_signing_bytes",
+    "compute_base_vo_fingerprint",
+    "compute_combined_page_checksum",
+    "compute_crc32",
+    "compute_mongrelkv_cache_key",
+    "compute_sha256_hex",
+    "compute_system_prompt_sha256",
+    "decode_hybrid_kv_tensor",
+    "dequantize_mkkv_tensor",
+    "dequantize_recurrent_state",
+    "describe_mongrelkv_capabilities",
+    "encode_chsp",
+    "encode_hybrid_kv_tensor",
+    "encode_mhsp",
+    "encode_mkkv_v1",
+    "encode_mkkv_v2",
+    "enforce_mongrel_kv_thinking_disabled",
+    "extract_chat_system_prompt",
+    "extract_chsp_page",
+    "extract_mhsp_page",
+    "extract_mkkv_page",
+    "extract_mongrelkv_page",
+    "f16_u16_to_f32",
+    "f32_to_bf16_bytes",
+    "f32_to_f16_u16",
+    "hydrate_prompt_cache",
+    "is_global_layer",
+    "load_mongrelkv_page",
+    "parse_chsp",
+    "parse_mhsp",
+    "parse_mkkv",
+    "parse_mongrelkv_page",
+    "prepare_and_hydrate_prompt_cache",
+    "quantize_mkkv_tensor",
+    "quantize_recurrent_state",
+    "read_base_fingerprint",
+    "rebase_partial_rope_keys",
+    "resolve_local_model_base_fingerprint",
+    "resolve_mongrelkv_page_path",
+    "scope_has_local_layers",
+    "sign_manifest_hmac",
+    "verify_crc32",
+    "verify_effective_system_prompt",
+    "verify_local_model_base_fingerprint",
+    "verify_manifest_hmac",
+    "verify_page_security",
+]
+
+# Wire format constants matching Mindfall's canonical Rust codecs.
+MKKV_MAGIC = b"MKKV"
+MKKV_VERSION_V1 = 1
+MKKV_VERSION_V2 = 2
+MKKV_QUANT_MIXED_V2 = 0xFF
+MKKV_HEADER_FMT = "<4sHBBHHIHH"
+MKKV_HEADER_BYTES = struct.calcsize(MKKV_HEADER_FMT)  # 20
+MKKV_V1_LAYER_DESC_FMT = "<HHBBIIII"
+MKKV_V1_LAYER_DESC_BYTES = struct.calcsize(MKKV_V1_LAYER_DESC_FMT)  # 22
+MKKV_V2_LAYER_DESC_FMT = "<HHBBBBIIII"
+MKKV_V2_LAYER_DESC_BYTES = struct.calcsize(MKKV_V2_LAYER_DESC_FMT)  # 24
+
+MAX_MONGREL_KV_BLOB_BYTES = 256 * 1024 * 1024
+MAX_DECODED_BYTES = 512 * 1024 * 1024
+MAX_HEAD_DIM = 2048
+BOLT_KV_HEADS = 2
+BOLT_LOCAL_HEAD_DIM = 256
+BOLT_GLOBAL_HEAD_DIM = 512
+
+GLOBAL_LAYERS = frozenset({5, 11, 17, 23, 29, 35, 41})
+
+SCOPE_LAYERS: Dict[str, Tuple[int, ...]] = {
+    "full_0_23": tuple(range(24)),
+    "top_17_23": (17, 18, 19, 20, 21, 22, 23),
+    "donor_22_23": (22, 23),
+    "donor_23_only": (23,),
+    "fa_5_11_17_23": (5, 11, 17, 23),
+    "fa_plus_22": (5, 11, 17, 22, 23),
+    "fa_plus_top17": (5, 11, 17, 18, 19, 20, 21, 22, 23),
+    "top_11_23": tuple(range(11, 24)),
+}
+
+SCOPE_TO_WIRE_ID: Dict[str, int] = {
+    "full_0_23": 0,
+    "top_17_23": 1,
+    "donor_22_23": 2,
+    "donor_23_only": 3,
+    "fa_5_11_17_23": 4,
+    "fa_plus_22": 5,
+    "fa_plus_top17": 6,
+    "top_11_23": 7,
+}
+WIRE_ID_TO_SCOPE: Dict[int, str] = {v: k for k, v in SCOPE_TO_WIRE_ID.items()}
+
+# Hybrid state page (CHSP / MHSP) wire constants.
+CHSP_MAGIC = b"CHSP"
+MHSP_MAGIC = b"MHSP"
+HYBRID_STATE_PAGE_VERSION_V1 = 1
+HYBRID_STATE_PAGE_VERSION_V2 = 2
+MAX_HYBRID_PAGE_BYTES = 256 * 1024 * 1024
+HYBRID_ENVELOPE_FMT = "<4sHHIIII32s32s32s32s"
+HYBRID_ENVELOPE_BYTES = struct.calcsize(HYBRID_ENVELOPE_FMT)  # 152
+HYBRID_FINGERPRINT_BYTES = 32
+HYBRID_RECURRENT_GROUP_SIZE = 32
+
+HYBRID_FLAG_ENABLE_THINKING = 0x0001
+HYBRID_FLAG_RECURRENT_QUANT_MASK = 0x000E
+HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 = 0x0002
+HYBRID_FLAG_RECURRENT_QUANT_BF16 = 0x0004
+
+MHSP_FIXED_HEADER_FMT = "<18IBBBB"
+MHSP_FIXED_HEADER_BYTES = struct.calcsize(MHSP_FIXED_HEADER_FMT)  # 76
+MHSP_LAYER_ROW_FMT = "<HBBIII"
+MHSP_LAYER_ROW_BYTES = struct.calcsize(MHSP_LAYER_ROW_FMT)  # 16
+MHSP_INDEXER_RING_ENTRIES = 64
+
+MHSP_PRESENCE_KV = 0b0001
+MHSP_PRESENCE_INDEXER = 0b0010
+MHSP_PRESENCE_GDN = 0b0100
+MHSP_PRESENCE_CONV = 0b1000
+
+MHSP_LAYER_TYPE_GDN = 1
+MHSP_LAYER_TYPE_QSA = 2
+MHSP_LAYER_TYPE_MTP = 3
+
+CHSP_FIXED_HEADER_FMT = "<13IBBHH"
+CHSP_FIXED_HEADER_BYTES = struct.calcsize(CHSP_FIXED_HEADER_FMT)  # 58
+
+BASE_FINGERPRINT_FILENAME = "mindfall_base_fingerprint.json"
+BASE_FINGERPRINT_SCHEMA_V1 = "mindfall.base_vo_fingerprint.v1"
+BASE_FINGERPRINT_SCHEMA_V2 = "mindfall.base_vo_fingerprint.v2"
+SUPPORTED_BASE_FINGERPRINT_SCHEMAS = (
+    BASE_FINGERPRINT_SCHEMA_V1,
+    BASE_FINGERPRINT_SCHEMA_V2,
+)
+
+_VO_WEIGHT_NAME_RE = re.compile(
+    r"(?:^|\.)layers\.(?:5|11|17|23|29|35|41)\.self_attn\.(?:q_proj|k_proj|v_proj|o_proj)\.weight$"
+)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX8_RE = re.compile(r"^(?:0x)?[0-9a-f]{1,8}$")
+
+
+class MongrelKVError(ValueError):
+    """Base fail-closed error for MongrelKV parsing, verification, and hydration."""
+
+
+class MongrelKVValidationError(MongrelKVError):
+    """Malformed binary wire payload, out-of-bounds length, or non-finite value."""
+
+
+class MongrelKVIntegrityError(MongrelKVError):
+    """CRC32, SHA-256, or manifest checksum verification failed."""
+
+
+class MongrelKVSecurityError(MongrelKVError):
+    """Path allowlist, fingerprint, or system_prompt_sha256 verification failed."""
+
+
+class MongrelKVCompatibilityError(MongrelKVError):
+    """Page geometry, layer type, RoPE contract, or cache state mismatches model."""
+
+
+class KvQuantKind(IntEnum):
+    """MKKV tensor quantization kinds (v1 wire IDs are 0/1/2; v2 IDs are 1/2/3)."""
+
+    BF16 = 0
+    INT8_G32 = 1
+    INT4_G32 = 2
+
+    @classmethod
+    def from_v1_u8(cls, value: int) -> "KvQuantKind":
+        if value == 0:
+            return cls.BF16
+        if value == 1:
+            return cls.INT8_G32
+        if value == 2:
+            return cls.INT4_G32
+        raise MongrelKVValidationError(f"Unknown MKKV v1 quant_id {value}")
+
+    @classmethod
+    def from_v2_u8(cls, value: int) -> "KvQuantKind":
+        if value == 1:
+            return cls.BF16
+        if value == 2:
+            return cls.INT8_G32
+        if value == 3:
+            return cls.INT4_G32
+        raise MongrelKVValidationError(
+            f"Invalid MKKV v2 layer_quant_id {value} (expected 1=bf16, 2=int8_g32, 3=int4_g32)"
+        )
+
+    @classmethod
+    def from_str(cls, raw: str) -> "KvQuantKind":
+        norm = str(raw).strip().lower()
+        if norm == "bf16":
+            return cls.BF16
+        if norm == "int8_g32":
+            return cls.INT8_G32
+        if norm == "int4_g32":
+            return cls.INT4_G32
+        raise MongrelKVValidationError(f"Unknown MKKV quantization kind {raw!r}")
+
+    def as_v1_u8(self) -> int:
+        return int(self.value)
+
+    def as_v2_u8(self) -> int:
+        return int(self.value) + 1
+
+    @property
+    def group_size(self) -> int:
+        return 0 if self == KvQuantKind.BF16 else 32
+
+    @property
+    def label(self) -> str:
+        if self == KvQuantKind.BF16:
+            return "bf16"
+        if self == KvQuantKind.INT8_G32:
+            return "int8_g32"
+        return "int4_g32"
+
+
+class HybridRecurrentQuant(IntEnum):
+    """Disk storage layout for MHSP/CHSP recurrent state matrices."""
+
+    FP32 = 0
+    INT8_G32 = 1
+    BF16 = 2
+
+    @property
+    def wire_version(self) -> int:
+        return (
+            HYBRID_STATE_PAGE_VERSION_V1
+            if self == HybridRecurrentQuant.FP32
+            else HYBRID_STATE_PAGE_VERSION_V2
+        )
+
+    @property
+    def wire_flags(self) -> int:
+        if self == HybridRecurrentQuant.FP32:
+            return 0
+        if self == HybridRecurrentQuant.INT8_G32:
+            return HYBRID_FLAG_RECURRENT_QUANT_INT8_G32
+        return HYBRID_FLAG_RECURRENT_QUANT_BF16
+
+    @property
+    def label(self) -> str:
+        if self == HybridRecurrentQuant.FP32:
+            return "fp32"
+        if self == HybridRecurrentQuant.INT8_G32:
+            return "int8_g32"
+        return "bf16"
+
+    def encoded_byte_len(self, n_elements: int, what: str) -> int:
+        if n_elements < 0:
+            raise MongrelKVValidationError(
+                f"{what} negative element count {n_elements}"
+            )
+        if self == HybridRecurrentQuant.FP32:
+            return _checked_hybrid_byte_len((n_elements, 4), what)
+        if self == HybridRecurrentQuant.BF16:
+            return _checked_hybrid_byte_len((n_elements, 2), what)
+        n_groups = (
+            n_elements + HYBRID_RECURRENT_GROUP_SIZE - 1
+        ) // HYBRID_RECURRENT_GROUP_SIZE
+        total = n_groups * 2 + n_elements
+        if total > MAX_HYBRID_PAGE_BYTES:
+            raise MongrelKVValidationError(
+                f"{what} byte size {total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            )
+        return total
+
+
+class Qwen4KvType(IntEnum):
+    """Attention KV layout for MHSP pages."""
+
+    F16 = 0
+    Q8_0 = 1
+
+    @classmethod
+    def from_u8(cls, value: int) -> "Qwen4KvType":
+        if value == 0:
+            return cls.F16
+        if value == 1:
+            return cls.Q8_0
+        raise MongrelKVValidationError(f"Unknown MHSP kv_type {value}")
+
+    def head_bytes(self, head_dim: int) -> int:
+        if head_dim <= 0:
+            raise MongrelKVValidationError(
+                f"MHSP head_dim must be >= 1, got {head_dim}"
+            )
+        if self == Qwen4KvType.F16:
+            return _checked_hybrid_byte_len((head_dim, 2), "MHSP FP16 head bytes")
+        if head_dim % 32 != 0:
+            raise MongrelKVValidationError(
+                f"MHSP Q8_0 head_dim ({head_dim}) must be a multiple of 32"
+            )
+        return _checked_hybrid_byte_len((head_dim // 32, 34), "MHSP Q8_0 head bytes")
+
+
+class CascadeKvType(IntEnum):
+    """Attention KV layout for CHSP pages (kv_type=2 F32 is explicitly rejected)."""
+
+    F16 = 0
+    Q8_0 = 1
+
+    @classmethod
+    def from_u8(cls, value: int) -> "CascadeKvType":
+        if value == 0:
+            return cls.F16
+        if value == 1:
+            return cls.Q8_0
+        if value == 2:
+            raise MongrelKVValidationError(
+                "CHSP kv_type 2 (F32) is rejected; served Cascade KV is F16 or Q8_0"
+            )
+        raise MongrelKVValidationError(f"Unknown CHSP kv_type {value}")
+
+    def head_bytes(self, head_dim: int) -> int:
+        if head_dim <= 0:
+            raise MongrelKVValidationError(
+                f"CHSP head_dim must be >= 1, got {head_dim}"
+            )
+        if self == CascadeKvType.F16:
+            return _checked_hybrid_byte_len((head_dim, 2), "CHSP F16 head bytes")
+        if head_dim % 32 != 0:
+            raise MongrelKVValidationError(
+                f"CHSP Q8_0 head_dim ({head_dim}) must be a multiple of 32"
+            )
+        return _checked_hybrid_byte_len((head_dim // 32, 34), "CHSP Q8_0 head bytes")
+
+
+def is_global_layer(layer_id: int) -> bool:
+    """Return True for global full-attention layers in Bolt E4B (42L)."""
+    return int(layer_id) in GLOBAL_LAYERS
+
+
+def scope_has_local_layers(scope: str) -> bool:
+    """Return True if the named MKKV scope contains any local SWA layer."""
+    if scope not in SCOPE_LAYERS:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    return any(not is_global_layer(lid) for lid in SCOPE_LAYERS[scope])
+
+
+def _checked_hybrid_byte_len(factors: Sequence[int], what: str) -> int:
+    total = 1
+    for f in factors:
+        if f < 0:
+            raise MongrelKVValidationError(f"{what} negative factor {f}")
+        total *= int(f)
+        if total > MAX_HYBRID_PAGE_BYTES:
+            raise MongrelKVValidationError(
+                f"{what} byte size {total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            )
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Exact IEEE-754 conversions & quantization primitives
+# ---------------------------------------------------------------------------
+
+
+def f16_u16_to_f32(bits: int) -> float:
+    """Exact IEEE-754 binary16 bit pattern to float32."""
+    return float(struct.unpack("<e", struct.pack("<H", int(bits) & 0xFFFF))[0])
+
+
+def f32_to_f16_u16(val: float) -> int:
+    """Exact IEEE-754 float32 -> binary16 RNE matching Rust `f32_to_f16`."""
+    try:
+        raw = struct.pack("<f", float(val))
+    except OverflowError:
+        return 0xFC00 if float(val) < 0 else 0x7C00
+    bits = struct.unpack("<I", raw)[0]
+    sign = ((bits >> 31) & 1) << 15
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x007FFFFF
+    if exp == 0xFF:
+        return sign | (0x7E00 if frac != 0 else 0x7C00)
+    unb = exp - 127 + 15
+    if unb >= 0x1F:
+        return sign | 0x7C00
+    if unb <= 0:
+        if unb < -10:
+            return sign
+        mant = frac | 0x00800000
+        shift = 14 - unb
+        half_lsb = 1 << (shift - 1)
+        rem_mask = (1 << shift) - 1
+        out = mant >> shift
+        rem = mant & rem_mask
+        if rem > half_lsb or (rem == half_lsb and (out & 1) == 1):
+            out += 1
+        return sign | (out & 0xFFFF)
+    h_exp = unb
+    h_frac = frac >> 13
+    rem = frac & 0x1FFF
+    if rem > 0x1000 or (rem == 0x1000 and (h_frac & 1) == 1):
+        h_frac += 1
+        if h_frac == 0x0400:
+            h_frac = 0
+            h_exp += 1
+            if h_exp >= 0x1F:
+                return sign | 0x7C00
+    return sign | (h_exp << 10) | h_frac
+
+
+def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
+    """Round-to-nearest-even FP32 -> BF16 LE bytes, rejecting non-finite or RNE overflow."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError("BF16 input contains non-finite FP32 value")
+    u32 = f32.view(np.uint32)
+    rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    bf16 = ((u32 + rounding_bias) >> np.uint32(16)).astype("<u2")
+    if np.any((bf16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+        raise MongrelKVValidationError("BF16 RNE conversion overflowed to non-finite")
+    return bf16.tobytes()
+
+
+def bf16_bytes_to_f32(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
+    """Decode BF16 LE bytes into FP32 array, rejecting any NaN/Inf."""
+    expected_elems = math.prod(shape)
+    if len(data) != expected_elems * 2:
+        raise MongrelKVValidationError(
+            f"BF16 buffer length {len(data)} != expected {expected_elems * 2}"
+        )
+    u16 = np.frombuffer(data, dtype="<u2")
+    if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+        raise MongrelKVValidationError("BF16 payload contains non-finite value")
+    u32 = u16.astype(np.uint32) << np.uint32(16)
+    return u32.view(np.float32).reshape(shape).copy()
+
+
+def _expected_mkkv_layer_lengths(
+    quant: KvQuantKind, n_tokens: int, n_kv_heads: int, head_dim: int
+) -> Tuple[int, int]:
+    if n_tokens <= 0 or n_kv_heads <= 0 or head_dim <= 0:
+        raise MongrelKVValidationError(
+            f"Invalid MKKV geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads} head_dim={head_dim}"
+        )
+    if head_dim > MAX_HEAD_DIM or head_dim % 2 != 0:
+        raise MongrelKVValidationError(
+            f"Invalid MKKV head_dim {head_dim} (must be even and <= {MAX_HEAD_DIM})"
+        )
+    n_el = n_tokens * n_kv_heads * head_dim
+    if quant == KvQuantKind.BF16:
+        return n_el * 2, 0
+    if head_dim % 32 != 0:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} head_dim ({head_dim}) must be a multiple of 32"
+        )
+    scales_len = (n_el // 32) * 2
+    if quant == KvQuantKind.INT8_G32:
+        return n_el, scales_len
+    if n_el % 2 != 0:
+        raise MongrelKVValidationError("MKKV int4_g32 element count must be even")
+    return n_el // 2, scales_len
+
+
+def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> Tuple[bytes, bytes]:
+    """Pack a contiguous FP32 tensor into canonical MKKV `(data, scales_f16)` bytes."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError(
+            "MKKV quantization input contains non-finite value"
+        )
+    if quant == KvQuantKind.BF16:
+        return f32_to_bf16_bytes(f32), b""
+    flat = f32.reshape(-1)
+    if flat.size % 32 != 0:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} element count {flat.size} must be divisible by 32"
+        )
+    groups = flat.reshape(-1, 32)
+    amax = np.max(np.abs(groups), axis=1)
+    qmax = np.float32(127.0 if quant == KvQuantKind.INT8_G32 else 7.0)
+    raw_scales = np.where(amax > 0.0, amax / qmax, np.float32(1.0)).astype(np.float32)
+    scales_f16 = raw_scales.astype("<f2")
+    scales_u16 = scales_f16.view("<u2")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("MKKV quantization scale overflowed FP16")
+    underflow = (amax > 0.0) & ((scales_u16 & np.uint16(0x7FFF)) == 0)
+    scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16)
+    scales_f16 = scales_u16.view("<f2")
+    eff_scales = scales_f16.astype(np.float32)[:, None]
+    eff_scales = np.where(eff_scales > 0.0, eff_scales, np.float32(1.0))
+    scaled = np.rint(groups / eff_scales)
+    if quant == KvQuantKind.INT8_G32:
+        q_i8 = np.clip(scaled, -127.0, 127.0).astype(np.int8)
+        return q_i8.tobytes(), scales_f16.tobytes()
+    q_i8 = np.clip(scaled, -8.0, 7.0).astype(np.int8).reshape(-1)
+    even = q_i8[0::2].astype(np.uint8) & np.uint8(0x0F)
+    odd = q_i8[1::2].astype(np.uint8) & np.uint8(0x0F)
+    packed = (even | (odd << np.uint8(4))).astype(np.uint8)
+    return packed.tobytes(), scales_f16.tobytes()
+
+
+def dequantize_mkkv_tensor(
+    data: bytes,
+    scales_f16: bytes,
+    quant: KvQuantKind,
+    shape: Tuple[int, int, int],
+) -> np.ndarray:
+    """Dequantize canonical MKKV `(data, scales_f16)` bytes to finite FP32 `[T, H_kv, D]`."""
+    if len(shape) != 3:
+        raise MongrelKVValidationError(
+            f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
+        )
+    exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(
+        quant, shape[0], shape[1], shape[2]
+    )
+    if len(data) != exp_data_len or len(scales_f16) != exp_scales_len:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} buffer length mismatch: got ({len(data)}, {len(scales_f16)}), "
+            f"expected ({exp_data_len}, {exp_scales_len})"
+        )
+    if quant == KvQuantKind.BF16:
+        return bf16_bytes_to_f32(data, shape)
+    scales_u16 = np.frombuffer(scales_f16, dtype="<u2")
+    if np.any((scales_u16 & np.uint16(0x8000)) != 0):
+        raise MongrelKVValidationError("MKKV scales contain negative FP16 value")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("MKKV scales contain non-finite FP16 value")
+    scales = scales_u16.view("<f2").astype(np.float32)
+    zero_scales = scales_u16 == 0
+    if quant == KvQuantKind.INT8_G32:
+        q_i8 = np.frombuffer(data, dtype=np.int8).reshape(-1, 32)
+        if np.any(q_i8 == np.int8(-128)):
+            raise MongrelKVValidationError(
+                "MKKV int8_g32 contains non-canonical quantized value -128"
+            )
+        if np.any(zero_scales[:, None] & (q_i8 != 0)):
+            raise MongrelKVValidationError(
+                "MKKV int8_g32 has zero scale with non-zero quantized element"
+            )
+        out = (q_i8.astype(np.float32) * scales[:, None]).reshape(shape)
+    else:
+        packed = np.frombuffer(data, dtype=np.uint8)
+        lo = (packed & np.uint8(0x0F)).astype(np.int8)
+        hi = ((packed >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int8)
+        lo = np.where(lo >= 8, lo - 16, lo)
+        hi = np.where(hi >= 8, hi - 16, hi)
+        n_el = shape[0] * shape[1] * shape[2]
+        q_i8 = np.empty(n_el, dtype=np.int8)
+        q_i8[0::2] = lo
+        q_i8[1::2] = hi
+        q_groups = q_i8.reshape(-1, 32)
+        if np.any(zero_scales[:, None] & (q_groups != 0)):
+            raise MongrelKVValidationError(
+                "MKKV int4_g32 has zero scale with non-zero quantized element"
+            )
+        out = (q_groups.astype(np.float32) * scales[:, None]).reshape(shape)
+    if not np.all(np.isfinite(out)):
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} dequantization produced non-finite value"
+        )
+    return out
+
+
+def encode_hybrid_kv_tensor(
+    arr: np.ndarray, kv_type: Union[Qwen4KvType, CascadeKvType]
+) -> bytes:
+    """Encode `[n_pos, n_kv_heads, head_dim]` FP32 KV array into F16 or GGML Q8_0 bytes."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if f32.ndim != 3:
+        raise MongrelKVValidationError(
+            f"Hybrid KV tensor must be 3D [n_pos, n_kv_heads, head_dim], got {f32.shape}"
+        )
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError(
+            "Hybrid KV tensor contains non-finite FP32 value"
+        )
+    head_dim = f32.shape[2]
+    if int(kv_type) == 0:  # F16
+        f16 = f32.astype("<f2")
+        if np.any((f16.view("<u2") & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+            raise MongrelKVValidationError("Hybrid F16 KV encode overflowed to Inf/NaN")
+        return f16.tobytes()
+    if head_dim % 32 != 0:
+        raise MongrelKVValidationError(
+            f"Hybrid Q8_0 KV head_dim ({head_dim}) must be a multiple of 32"
+        )
+    blocks = f32.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    scales_f32 = np.where(amax > 0.0, amax / np.float32(127.0), np.float32(0.0)).astype(
+        np.float32
+    )
+    scales_f16 = scales_f32.astype("<f2")
+    scales_u16 = scales_f16.view("<u2")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("Hybrid Q8_0 KV scale overflowed FP16")
+    # Clamp subnormal underflow on non-zero blocks to smallest positive FP16 subnormal.
+    underflow = (amax > 0.0) & ((scales_u16 & np.uint16(0x7FFF)) == 0)
+    scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16)
+    scales_eff = scales_u16.view("<f2").astype(np.float32)[:, None]
+    safe_s = np.where(scales_eff > 0.0, scales_eff, np.float32(1.0))
+    q_i8 = np.where(
+        scales_eff > 0.0,
+        np.clip(np.rint(blocks / safe_s), -127.0, 127.0),
+        0.0,
+    ).astype(np.int8)
+    n_blocks = blocks.shape[0]
+    out = np.empty((n_blocks, 34), dtype=np.uint8)
+    out[:, :2] = scales_u16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:] = q_i8.view(np.uint8)
+    return out.tobytes()
+
+
+def decode_hybrid_kv_tensor(
+    raw: bytes,
+    kv_type: Union[Qwen4KvType, CascadeKvType],
+    shape: Tuple[int, int, int],
+) -> np.ndarray:
+    """Decode MHSP/CHSP F16 or Q8_0 KV bytes into finite FP32 `[n_pos, n_kv_heads, head_dim]`."""
+    n_pos, n_kv_heads, head_dim = shape
+    if n_pos <= 0 or n_kv_heads <= 0 or head_dim <= 0:
+        raise MongrelKVValidationError(f"Invalid hybrid KV shape {shape}")
+    if int(kv_type) == 0:  # F16
+        exp_bytes = n_pos * n_kv_heads * head_dim * 2
+        if len(raw) != exp_bytes:
+            raise MongrelKVValidationError(
+                f"Hybrid F16 KV length {len(raw)} != expected {exp_bytes}"
+            )
+        u16 = np.frombuffer(raw, dtype="<u2")
+        if np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+            raise MongrelKVValidationError("Hybrid F16 KV contains non-finite value")
+        return u16.view("<f2").astype(np.float32).reshape(shape).copy()
+    if int(kv_type) != 1:
+        raise MongrelKVValidationError(f"Unsupported hybrid kv_type {kv_type}")
+    if head_dim % 32 != 0:
+        raise MongrelKVValidationError(
+            f"Hybrid Q8_0 KV head_dim ({head_dim}) must be a multiple of 32"
+        )
+    n_blocks = n_pos * n_kv_heads * (head_dim // 32)
+    exp_bytes = n_blocks * 34
+    if len(raw) != exp_bytes:
+        raise MongrelKVValidationError(
+            f"Hybrid Q8_0 KV length {len(raw)} != expected {exp_bytes}"
+        )
+    buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
+    scales_u16 = np.ascontiguousarray(buf[:, :2]).view("<u2").reshape(-1)
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("Hybrid Q8_0 KV contains non-finite FP16 scale")
+    scales = scales_u16.view("<f2").astype(np.float32)
+    q = buf[:, 2:].view(np.int8).astype(np.float32)
+    out = (q * scales[:, None]).reshape(shape)
+    if not np.all(np.isfinite(out)):
+        raise MongrelKVValidationError(
+            "Hybrid Q8_0 KV dequant produced non-finite value"
+        )
+    return out
+
+
+def quantize_recurrent_state(
+    values: Union[np.ndarray, Sequence[float]],
+    quant: HybridRecurrentQuant,
+) -> bytes:
+    """Disk-only recurrent-state encoder matching Rust `push_recurrent_state` bit-for-bit."""
+    arr = np.ascontiguousarray(values, dtype=np.float32).reshape(-1)
+    if not np.all(np.isfinite(arr)):
+        raise MongrelKVValidationError("Recurrent state contains non-finite FP32 value")
+    if quant == HybridRecurrentQuant.FP32:
+        return arr.astype("<f4").tobytes()
+    if quant == HybridRecurrentQuant.BF16:
+        return f32_to_bf16_bytes(arr)
+    if quant != HybridRecurrentQuant.INT8_G32:
+        raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
+
+    n = int(arr.size)
+    if n == 0:
+        return b""
+    n_full = n // HYBRID_RECURRENT_GROUP_SIZE
+    tail = n % HYBRID_RECURRENT_GROUP_SIZE
+    out = bytearray(quant.encoded_byte_len(n, "recurrent state"))
+    cursor = 0
+
+    if n_full > 0:
+        full_blocks = arr[: n_full * HYBRID_RECURRENT_GROUP_SIZE].reshape(
+            n_full, HYBRID_RECURRENT_GROUP_SIZE
+        )
+        amax = np.max(np.abs(full_blocks), axis=1)
+        nonzero = amax > 0.0
+        raw_scales = np.where(
+            nonzero, amax / np.float32(127.0), np.float32(0.0)
+        ).astype(np.float32)
+        scales_u16 = raw_scales.astype("<f2").view("<u2")
+        if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+            raise MongrelKVValidationError("Int8Group32 scale overflowed FP16")
+        # Clamp non-zero underflowing scale to smallest positive FP16 subnormal (2^-24).
+        underflow = nonzero & (scales_u16 == 0)
+        scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16)
+        s_eff = scales_u16.view("<f2").astype(np.float32)[:, None]
+        # Avoid divide-by-zero on zero blocks; results are masked to 0 below.
+        safe_s = np.where(s_eff > 0.0, s_eff, np.float32(1.0))
+        q_i8 = np.where(
+            nonzero[:, None],
+            np.clip(np.rint(full_blocks / safe_s), -127.0, 127.0),
+            0.0,
+        ).astype(np.int8)
+        # Canonicalize all-zero quantized blocks so scale == 0 iff all q == 0.
+        all_zero_q = ~np.any(q_i8 != 0, axis=1)
+        scales_u16 = np.where(all_zero_q, np.uint16(0), scales_u16)
+        q_i8 = np.where(all_zero_q[:, None], np.int8(0), q_i8)
+
+        packed = np.empty((n_full, 2 + HYBRID_RECURRENT_GROUP_SIZE), dtype=np.uint8)
+        packed[:, :2] = scales_u16.view(np.uint8).reshape(n_full, 2)
+        packed[:, 2:] = q_i8.view(np.uint8)
+        raw_full = packed.tobytes()
+        out[cursor : cursor + len(raw_full)] = raw_full
+        cursor += len(raw_full)
+
+    if tail > 0:
+        chunk = arr[n_full * HYBRID_RECURRENT_GROUP_SIZE :]
+        amax_t = float(np.max(np.abs(chunk)))
+        if amax_t == 0.0:
+            out[cursor : cursor + 2 + tail] = b"\x00" * (2 + tail)
+        else:
+            raw_s = float(np.float32(amax_t) / np.float32(127.0))
+            s_bits = f32_to_f16_u16(raw_s)
+            if (s_bits & 0x7C00) == 0x7C00:
+                raise MongrelKVValidationError("Int8Group32 tail scale overflowed FP16")
+            if s_bits == 0:
+                s_bits = 0x0001
+            s_eff_t = np.float32(f16_u16_to_f32(s_bits))
+            q_tail = np.clip(np.rint(chunk / s_eff_t), -127.0, 127.0).astype(np.int8)
+            if not np.any(q_tail != 0):
+                out[cursor : cursor + 2 + tail] = b"\x00" * (2 + tail)
+            else:
+                struct.pack_into("<H", out, cursor, s_bits)
+                out[cursor + 2 : cursor + 2 + tail] = q_tail.tobytes()
+    return bytes(out)
+
+
+def dequantize_recurrent_state(
+    raw: bytes,
+    n_elements: int,
+    quant: HybridRecurrentQuant,
+    what: str = "recurrent state",
+) -> np.ndarray:
+    """Restore disk-quantized MHSP/CHSP recurrent state once to finite FP32."""
+    exp_len = quant.encoded_byte_len(n_elements, what)
+    if len(raw) != exp_len:
+        raise MongrelKVValidationError(
+            f"{what} length {len(raw)} != expected {exp_len} for {quant.label}"
+        )
+    if n_elements == 0:
+        return np.empty((0,), dtype=np.float32)
+    if quant == HybridRecurrentQuant.FP32:
+        out = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
+        if not np.all(np.isfinite(out)):
+            raise MongrelKVValidationError(f"{what} contains non-finite FP32 value")
+        return out
+    if quant == HybridRecurrentQuant.BF16:
+        return bf16_bytes_to_f32(raw, (n_elements,))
+    if quant != HybridRecurrentQuant.INT8_G32:
+        raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
+
+    out = np.empty((n_elements,), dtype=np.float32)
+    n_full = n_elements // HYBRID_RECURRENT_GROUP_SIZE
+    tail = n_elements % HYBRID_RECURRENT_GROUP_SIZE
+    cursor = 0
+
+    if n_full > 0:
+        full_bytes = n_full * (2 + HYBRID_RECURRENT_GROUP_SIZE)
+        buf = np.frombuffer(raw, dtype=np.uint8, count=full_bytes, offset=0).reshape(
+            n_full, 2 + HYBRID_RECURRENT_GROUP_SIZE
+        )
+        scales_u16 = np.ascontiguousarray(buf[:, :2]).view("<u2").reshape(-1)
+        if np.any((scales_u16 & np.uint16(0x8000)) != 0):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains negative FP16 scale"
+            )
+        if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-finite FP16 scale"
+            )
+        q_i8 = buf[:, 2:].view(np.int8)
+        if np.any(q_i8 == np.int8(-128)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-canonical quantized value -128"
+            )
+        zero_scales = scales_u16 == 0
+        if np.any(zero_scales[:, None] & (q_i8 != 0)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 has zero scale with non-zero quantized element"
+            )
+        scales = scales_u16.view("<f2").astype(np.float32)
+        decoded = q_i8.astype(np.float32) * scales[:, None]
+        if not np.all(np.isfinite(decoded)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 decoded non-finite FP32 value"
+            )
+        out[: n_full * HYBRID_RECURRENT_GROUP_SIZE] = decoded.reshape(-1)
+        cursor = full_bytes
+
+    if tail > 0:
+        s_bits = struct.unpack_from("<H", raw, cursor)[0]
+        if s_bits & 0x8000:
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains negative FP16 scale (0x{s_bits:04x})"
+            )
+        if (s_bits & 0x7C00) == 0x7C00:
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-finite FP16 scale (0x{s_bits:04x})"
+            )
+        q_tail = np.frombuffer(raw, dtype=np.int8, count=tail, offset=cursor + 2)
+        if np.any(q_tail == np.int8(-128)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-canonical quantized value -128"
+            )
+        if s_bits == 0 and np.any(q_tail != 0):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 has zero scale with non-zero quantized element"
+            )
+        scale_t = np.float32(f16_u16_to_f32(s_bits))
+        dec_tail = q_tail.astype(np.float32) * scale_t
+        if not np.all(np.isfinite(dec_tail)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 decoded non-finite FP32 value"
+            )
+        out[n_full * HYBRID_RECURRENT_GROUP_SIZE :] = dec_tail
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Integrity, CRC32, fingerprints, and path security
+# ---------------------------------------------------------------------------
+
+
+def compute_crc32(data: bytes) -> int:
+    """Compute unsigned IEEE 802.3 CRC32 over raw page bytes."""
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _parse_expected_crc32(expected: Union[int, str]) -> int:
+    if isinstance(expected, bool):
+        raise MongrelKVIntegrityError("expected_crc32 must be an int or hex string")
+    if isinstance(expected, int):
+        if expected < 0 or expected > 0xFFFFFFFF:
+            raise MongrelKVIntegrityError(
+                f"expected_crc32 {expected} out of uint32 range"
+            )
+        return expected
+    if isinstance(expected, str):
+        norm = expected.strip().lower()
+        if not _HEX8_RE.match(norm):
+            raise MongrelKVIntegrityError(f"Invalid CRC32 hex string {expected!r}")
+        return int(norm, 16)
+    raise MongrelKVIntegrityError("expected_crc32 must be an int or hex string")
+
+
+def verify_crc32(data: bytes, expected_crc32: Union[int, str]) -> int:
+    """Verify CRC32 over the full serialized page blob; fail closed on mismatch."""
+    want = _parse_expected_crc32(expected_crc32)
+    got = compute_crc32(data)
+    if not hmac.compare_digest(f"{got:08x}", f"{want:08x}"):
+        raise MongrelKVIntegrityError(
+            f"MongrelKV CRC32 mismatch: got 0x{got:08x}, expected 0x{want:08x}"
+        )
+    return got
+
+
+def compute_sha256_hex(data: bytes) -> str:
+    """Compute lowercase 64-char hex SHA-256."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_system_prompt_sha256(system_prompt: Optional[str]) -> str:
+    """Compute canonical SHA-256 hex of a system prompt string (empty string when None)."""
+    return hashlib.sha256((system_prompt or "").encode("utf-8")).hexdigest()
+
+
+def compute_combined_page_checksum(
+    raw_bytes: bytes, latent_blob: Optional[bytes]
+) -> str:
+    """Match Mindfall `MemoryPageStore` combined SHA-256 checksum byte-for-byte."""
+    h = hashlib.sha256()
+    h.update(raw_bytes)
+    if latent_blob is not None:
+        h.update(b"\x01")
+        h.update(latent_blob)
+    else:
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _normalize_fingerprint_value(value: Union[str, bytes], label: str) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 32:
+            raise MongrelKVSecurityError(f"{label} bytes length {len(value)} != 32")
+        return bytes(value).hex()
+    if not isinstance(value, str) or not value.strip():
+        raise MongrelKVSecurityError(f"{label} must be a non-empty string or 32 bytes")
+    stripped = value.strip()
+    low = stripped.lower()
+    return low if _HEX64_RE.match(low) else stripped
+
+
+def _infer_model_dtype(model: Optional[Any]) -> mx.Dtype:
+    """Infer activation/KV floating dtype from model embeddings or linear weights."""
+    if model is None:
+        return mx.float32
+    candidates = []
+    for attr in ("model", "backbone"):
+        sub = getattr(model, attr, None)
+        if sub is not None:
+            candidates.append(sub)
+            lm = getattr(sub, "language_model", None)
+            if lm is not None:
+                candidates.append(lm)
+    candidates.append(model)
+    for obj in candidates:
+        for emb_name in ("embed_tokens", "embeddings"):
+            emb = getattr(obj, emb_name, None)
+            w = getattr(emb, "weight", None)
+            if isinstance(w, mx.array) and w.dtype in (
+                mx.float32,
+                mx.float16,
+                mx.bfloat16,
+            ):
+                return w.dtype
+        norm = getattr(obj, "norm", None) or getattr(obj, "norm_f", None)
+        w = getattr(norm, "weight", None)
+        if isinstance(w, mx.array) and w.dtype in (
+            mx.float32,
+            mx.float16,
+            mx.bfloat16,
+        ):
+            return w.dtype
+    return mx.float32
+
+
+def _normalize_hex_digest(value: Union[str, bytes], label: str) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 32:
+            raise MongrelKVSecurityError(f"{label} bytes length {len(value)} != 32")
+        return bytes(value).hex()
+    if not isinstance(value, str):
+        raise MongrelKVSecurityError(
+            f"{label} must be a 64-char hex string or 32 bytes"
+        )
+    norm = value.strip().lower()
+    if not _HEX64_RE.match(norm):
+        raise MongrelKVSecurityError(f"{label} must be a 64-char lowercase hex SHA-256")
+    return norm
+
+
+def compute_base_vo_fingerprint(
+    model_dir: Union[str, Path],
+    *,
+    max_bytes_per_tensor: Optional[int] = None,
+) -> Optional[str]:
+    """Compute Mindfall V/O basis SHA-256 over global Q/K/V/O weights in a local model dir."""
+    root = Path(model_dir)
+    if not root.is_dir():
+        return None
+    index_path = root / "model.safetensors.index.json"
+    shard_to_tensors: Dict[Path, List[str]] = {}
+    if index_path.is_file():
+        try:
+            idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
+            wmap = idx_obj.get("weight_map") or {}
+        except Exception:
+            return None
+        vo_names = sorted(k for k in wmap if _VO_WEIGHT_NAME_RE.search(str(k)))
+        if not vo_names:
+            vo_names = sorted(str(k) for k in wmap)[:8]
+        for tname in vo_names:
+            shard = root / str(wmap[tname])
+            shard_to_tensors.setdefault(shard, []).append(tname)
+    else:
+        st_files = sorted(root.glob("*.safetensors"))
+        if not st_files:
+            return None
+        for sf in st_files:
+            shard_to_tensors[sf] = []
+
+    h = hashlib.sha256()
+    cfg_path = root / "config.json"
+    if cfg_path.is_file():
+        h.update(b"config:")
+        h.update(cfg_path.read_bytes())
+
+    hashed_any = False
+    for shard_path in sorted(shard_to_tensors.keys()):
+        if not shard_path.is_file():
+            return None
+        with shard_path.open("rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) != 8:
+                return None
+            hdr_len = int(struct.unpack("<Q", raw_len)[0])
+            if hdr_len <= 0 or hdr_len > 64 * 1024 * 1024:
+                return None
+            hdr_bytes = f.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                return None
+            hdr = json.loads(hdr_bytes.decode("utf-8"))
+            data_base = 8 + hdr_len
+            targets = shard_to_tensors[shard_path]
+            if not targets:
+                all_keys = [k for k in hdr.keys() if k != "__metadata__"]
+                targets = sorted(
+                    k for k in all_keys if _VO_WEIGHT_NAME_RE.search(str(k))
+                )
+                if not targets:
+                    targets = sorted(all_keys)[:8]
+            for tname in sorted(targets):
+                meta = hdr.get(tname)
+                if not isinstance(meta, dict):
+                    continue
+                offs = meta.get("data_offsets")
+                if not isinstance(offs, list) or len(offs) != 2:
+                    continue
+                st_off, en_off = int(offs[0]), int(offs[1])
+                if st_off < 0 or en_off < st_off:
+                    continue
+                f.seek(data_base + st_off)
+                h.update(tname.encode("utf-8"))
+                h.update(str(meta.get("dtype", "")).encode("utf-8"))
+                h.update(json.dumps(meta.get("shape", [])).encode("utf-8"))
+                h.update(struct.pack("<QQ", st_off, en_off))
+                total_len = en_off - st_off
+                remaining = (
+                    min(int(max_bytes_per_tensor), total_len)
+                    if max_bytes_per_tensor is not None
+                    else total_len
+                )
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        return None
+                    h.update(chunk)
+                    remaining -= len(chunk)
+                hashed_any = True
+    return h.hexdigest() if hashed_any else None
+
+
+def read_base_fingerprint(model_dir: Union[str, Path]) -> Optional[Dict[str, Any]]:
+    """Read `mindfall_base_fingerprint.json` from `model_dir`, failing closed if malformed."""
+    fp_path = Path(model_dir) / BASE_FINGERPRINT_FILENAME
+    if not fp_path.is_file():
+        return None
+    try:
+        obj = json.loads(fp_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise MongrelKVSecurityError(
+            f"Malformed {BASE_FINGERPRINT_FILENAME}: {exc}"
+        ) from exc
+    if (
+        not isinstance(obj, dict)
+        or obj.get("schema") not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS
+    ):
+        raise MongrelKVSecurityError(
+            f"Unsupported {BASE_FINGERPRINT_FILENAME} schema {obj.get('schema') if isinstance(obj, dict) else None!r}"
+        )
+    return obj
+
+
+def _open_confined_parent_dirfd(
+    raw_path: str, allowed_dir: Union[str, Path]
+) -> Tuple[int, str]:
+    """Open `allowed_dir` and walk every intermediate directory with `O_NOFOLLOW | O_DIRECTORY`.
+
+    Returns `(parent_dir_fd, leaf_name)` so the page, `.manifest.json`, and `.raw`
+    sidecars are all opened from the SAME pinned parent directory descriptor.
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise MongrelKVSecurityError("mongrel_kv_page path must be a non-empty string")
+    if "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("~"):
+        raise MongrelKVSecurityError(
+            "mongrel_kv_page path contains forbidden characters"
+        )
+    rel = Path(raw_path)
+    if rel.is_absolute() or any(part in ("..", "", ".") for part in rel.parts):
+        raise MongrelKVSecurityError(
+            f"mongrel_kv_page must be a safe relative path without '..': {raw_path!r}"
+        )
+    parts = rel.parts
+    if not parts:
+        raise MongrelKVSecurityError("mongrel_kv_page path must not be empty")
+    try:
+        root = Path(allowed_dir).resolve(strict=True)
+    except OSError as exc:
+        raise MongrelKVSecurityError(
+            f"Allowed MongrelKV directory does not exist: {allowed_dir}"
+        ) from exc
+    if not root.is_dir():
+        raise MongrelKVSecurityError(
+            f"Allowed MongrelKV path is not a directory: {allowed_dir}"
+        )
+
+    dir_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+    step_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(str(root), dir_flags)
+    except OSError as exc:
+        raise MongrelKVSecurityError(
+            f"Cannot open allowed MongrelKV directory {allowed_dir}: {exc}"
+        ) from exc
+    try:
+        for comp in parts[:-1]:
+            try:
+                next_fd = os.open(comp, step_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise MongrelKVSecurityError(
+                        f"Refusing symlink or non-directory component {comp!r} in {raw_path!r}"
+                    ) from exc
+                raise MongrelKVSecurityError(
+                    f"MongrelKV directory component not accessible ({comp!r}): {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd, parts[-1]
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _read_confined_leaf_fd(
+    parent_fd: int, leaf: str, max_bytes: int, *, optional: bool = False
+) -> Optional[bytes]:
+    """Read a regular file inside pinned `parent_fd` with `O_NOFOLLOW | O_NONBLOCK | fstat(S_ISREG)`."""
+    if not leaf or "/" in leaf or "\\" in leaf or "\x00" in leaf or leaf in (".", ".."):
+        raise MongrelKVSecurityError(f"Invalid leaf filename: {leaf!r}")
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(leaf, leaf_flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and optional:
+            return None
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {leaf!r}"
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            raise MongrelKVSecurityError(
+                f"Refusing to open non-regular file (FIFO/device): {leaf!r}"
+            ) from exc
+        raise MongrelKVValidationError(f"Cannot open {leaf!r}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVSecurityError(f"Path is not a regular file: {leaf!r}")
+        if st.st_size > max_bytes:
+            raise MongrelKVValidationError(
+                f"File {leaf!r} size {st.st_size} exceeds {max_bytes}-byte ceiling"
+            )
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise MongrelKVValidationError(
+            f"File {leaf!r} exceeded {max_bytes}-byte ceiling during read"
+        )
+    return data
+
+
+def resolve_mongrelkv_page_path(
+    raw_path: str,
+    allowed_dir: Union[str, Path],
+) -> Path:
+    """Resolve an untrusted HTTP/API page path strictly inside `allowed_dir` (fail closed)."""
+    dir_fd, leaf = _open_confined_parent_dirfd(raw_path, allowed_dir)
+    try:
+        leaf_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(leaf, leaf_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise MongrelKVSecurityError(
+                    f"Refusing symlinked MongrelKV page: {raw_path!r}"
+                ) from exc
+            raise MongrelKVSecurityError(
+                f"MongrelKV page file not found or inaccessible: {raw_path!r}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV page path is not a regular file: {raw_path!r}"
+                )
+            if st.st_size <= 0 or st.st_size > MAX_MONGREL_KV_BLOB_BYTES:
+                raise MongrelKVValidationError(
+                    f"MongrelKV page file size {st.st_size} outside [1, {MAX_MONGREL_KV_BLOB_BYTES}]"
+                )
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    root = Path(allowed_dir).resolve(strict=True)
+    return root / Path(raw_path)
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+    """Atomically open without following final-component symlinks or blocking on FIFOs, fstat, and bound read."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {path}"
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            raise MongrelKVSecurityError(
+                f"Refusing to open non-regular file (FIFO/device): {path}"
+            ) from exc
+        raise MongrelKVValidationError(f"Cannot open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVSecurityError(f"Path is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise MongrelKVValidationError(
+                f"File {path} size {st.st_size} exceeds {max_bytes}-byte ceiling"
+            )
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise MongrelKVValidationError(
+            f"File {path} exceeded {max_bytes}-byte ceiling during read"
+        )
+    return data
+
+
+_LOCAL_MODEL_FP_CACHE: Dict[
+    Tuple[str, Tuple[Tuple[str, int, int], ...]], Optional[str]
+] = {}
+
+
+def resolve_local_model_base_fingerprint(
+    model_path: Optional[Union[str, Path]],
+) -> Optional[str]:
+    """Return cached local model base/VO fingerprint from `mindfall_base_fingerprint.json` or `.safetensors`."""
+    if model_path is None:
+        return None
+    p = Path(model_path)
+    if not p.is_dir():
+        return None
+    try:
+        root = p.resolve(strict=True)
+    except OSError:
+        return None
+    fp_file = root / BASE_FINGERPRINT_FILENAME
+    sig_items: List[Tuple[str, int, int]] = []
+    if fp_file.is_file():
+        st = fp_file.stat()
+        sig_items.append((BASE_FINGERPRINT_FILENAME, st.st_size, st.st_mtime_ns))
+    else:
+        for name in ("config.json", "model.safetensors.index.json"):
+            cand = root / name
+            if cand.is_file():
+                st = cand.stat()
+                sig_items.append((name, st.st_size, st.st_mtime_ns))
+        for sf in sorted(root.glob("*.safetensors")):
+            if sf.is_file():
+                st = sf.stat()
+                sig_items.append((sf.name, st.st_size, st.st_mtime_ns))
+    cache_key = (str(root), tuple(sig_items))
+    if cache_key in _LOCAL_MODEL_FP_CACHE:
+        return _LOCAL_MODEL_FP_CACHE[cache_key]
+
+    result: Optional[str] = None
+    if fp_file.is_file():
+        obj = read_base_fingerprint(root)
+        if obj is not None:
+            for key in ("vo_basis_sha256", "base_fingerprint", "model_fingerprint"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    result = _normalize_fingerprint_value(val, key)
+                    break
+            if result is None:
+                raise MongrelKVSecurityError(
+                    f"{BASE_FINGERPRINT_FILENAME} missing vo_basis_sha256/base_fingerprint"
+                )
+    else:
+        result = compute_base_vo_fingerprint(root)
+
+    if len(_LOCAL_MODEL_FP_CACHE) >= 32:
+        _LOCAL_MODEL_FP_CACHE.pop(next(iter(_LOCAL_MODEL_FP_CACHE)))
+    _LOCAL_MODEL_FP_CACHE[cache_key] = result
+    return result
+
+
+def verify_local_model_base_fingerprint(
+    loaded_page: "LoadedMongrelKVPage",
+    model_path: Optional[Union[str, Path]],
+    *,
+    expected_base_fingerprint: Optional[Union[str, bytes]] = None,
+    fallback_model_path: Optional[Union[str, Path]] = None,
+) -> Optional[str]:
+    """Enforce local model `mindfall_base_fingerprint.json`/safetensors V/O basis equality when unset."""
+    if expected_base_fingerprint is not None:
+        return None
+    local_fp = resolve_local_model_base_fingerprint(model_path)
+    if local_fp is None and fallback_model_path is not None:
+        local_fp = resolve_local_model_base_fingerprint(fallback_model_path)
+    if local_fp is None or loaded_page.base_fingerprint is None:
+        return local_fp
+    page_fp = _normalize_fingerprint_value(
+        loaded_page.base_fingerprint, "page.base_fingerprint"
+    )
+    if not hmac.compare_digest(page_fp, local_fp):
+        raise MongrelKVSecurityError(
+            "MongrelKV page base/model fingerprint does not match local model fingerprint"
+        )
+    return local_fp
+
+
+def extract_chat_system_prompt(messages: Sequence[Any]) -> str:
+    """Extract canonical chat system prompt text (handling OpenAI text fragments; fail closed)."""
+    parts: List[str] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping) or msg.get("role") != "system":
+            continue
+        content = msg.get("content")
+        if content is None:
+            parts.append("")
+        elif isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            frags: List[str] = []
+            for item in content:
+                if (
+                    not isinstance(item, Mapping)
+                    or item.get("type") != "text"
+                    or not isinstance(item.get("text"), str)
+                ):
+                    raise MongrelKVSecurityError(
+                        "System message content list must contain only text blocks for MongrelKV verification"
+                    )
+                frags.append(item["text"])
+            parts.append("".join(frags))
+        else:
+            raise MongrelKVSecurityError(
+                "System message content must be a string or list of text blocks"
+            )
+    return "\n".join(parts)
+
+
+def verify_effective_system_prompt(
+    loaded_page: "LoadedMongrelKVPage",
+    system_prompt: Optional[str],
+    *,
+    expected_system_prompt_sha256: Optional[str] = None,
+) -> None:
+    """Always verify the effective system prompt SHA-256 against policy and page manifest."""
+    effective_sha = compute_system_prompt_sha256(system_prompt)
+    if expected_system_prompt_sha256 is not None:
+        exp_sha = _normalize_hex_digest(
+            expected_system_prompt_sha256, "expected_system_prompt_sha256"
+        )
+        if not hmac.compare_digest(effective_sha, exp_sha):
+            raise MongrelKVSecurityError(
+                "Effective system prompt SHA-256 does not match expected system_prompt_sha256"
+            )
+    if loaded_page.system_prompt_sha256 is not None:
+        page_sha = _normalize_hex_digest(
+            loaded_page.system_prompt_sha256, "manifest.system_prompt_sha256"
+        )
+        if not hmac.compare_digest(effective_sha, page_sha):
+            raise MongrelKVSecurityError(
+                "Effective system prompt SHA-256 does not match MongrelKV page system_prompt_sha256"
+            )
+
+
+def compute_mongrelkv_cache_key(
+    *,
+    model_key: Any,
+    page_sha256: str,
+    system_prompt_sha256: Optional[str] = None,
+    base_fingerprint: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    pos_offset: int = 0,
+) -> Tuple[Any, str]:
+    """Build an isolated cache namespace key that never collides with text-prefix keys."""
+    payload = json.dumps(
+        {
+            "kind": "mongrelkv_v1",
+            "page_sha256": _normalize_hex_digest(page_sha256, "page_sha256"),
+            "system_prompt_sha256": (
+                _normalize_hex_digest(system_prompt_sha256, "system_prompt_sha256")
+                if system_prompt_sha256 is not None
+                else None
+            ),
+            "base_fingerprint": (
+                _normalize_hex_digest(base_fingerprint, "base_fingerprint")
+                if base_fingerprint is not None
+                else None
+            ),
+            "tenant_id": tenant_id,
+            "pos_offset": int(pos_offset),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return (model_key, "mongrelkv:" + hashlib.sha256(payload).hexdigest())
+
+
+# ---------------------------------------------------------------------------
+# MKKV v1 / v2 dataclasses, parser, and encoder
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MongrelKVLayer:
+    """One decoded MKKV layer with finite FP32 K and V arrays of shape `[T, H_kv, D]`."""
+
+    layer_id: int
+    head_dim: int
+    is_global: bool
+    quant: KvQuantKind
+    k: np.ndarray
+    v: np.ndarray
+
+
+@dataclass(frozen=True)
+class MongrelKVPage:
+    """Decoded and validated MKKV v1 or v2 binary page."""
+
+    version: int
+    is_mixed_v2: bool
+    scope: str
+    page_quant: KvQuantKind
+    group_size: int
+    n_kv_heads: int
+    n_tokens: int
+    layers: Tuple[MongrelKVLayer, ...]
+
+    @property
+    def magic(self) -> bytes:
+        return MKKV_MAGIC
+
+    @property
+    def layer_ids(self) -> Tuple[int, ...]:
+        return tuple(layer.layer_id for layer in self.layers)
+
+    @property
+    def has_local_layers(self) -> bool:
+        return any(not layer.is_global for layer in self.layers)
+
+
+def encode_mkkv_v1(
+    *,
+    scope: str,
+    quant: Union[KvQuantKind, str],
+    n_tokens: int,
+    layers_kv: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    n_kv_heads: int = BOLT_KV_HEADS,
+    strict_bolt_geometry: bool = False,
+) -> bytes:
+    """Encode layer KV tensors `{layer_id: (k, v)}` into canonical MKKV v1 bytes."""
+    if scope not in SCOPE_LAYERS:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    qkind = quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(quant)
+    if n_tokens <= 0 or n_kv_heads <= 0:
+        raise MongrelKVValidationError("MKKV n_tokens and n_kv_heads must be >= 1")
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVValidationError(
+            f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
+        )
+    exp_layers = SCOPE_LAYERS[scope]
+    extra = sorted(set(layers_kv.keys()) - set(exp_layers))
+    if extra:
+        raise MongrelKVValidationError(
+            f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
+        )
+
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V1,
+            SCOPE_TO_WIRE_ID[scope],
+            qkind.as_v1_u8(),
+            qkind.group_size,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid in exp_layers:
+        if lid not in layers_kv:
+            raise MongrelKVValidationError(f"Missing layer {lid} for scope {scope!r}")
+        k_arr, v_arr = layers_kv[lid]
+        k_f32 = np.ascontiguousarray(k_arr, dtype=np.float32)
+        v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
+        if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
+            raise MongrelKVValidationError(
+                f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+            )
+        if k_f32.shape[0] != n_tokens or k_f32.shape[1] != n_kv_heads:
+            raise MongrelKVValidationError(
+                f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
+            )
+        hd = int(k_f32.shape[2])
+        is_glob = is_global_layer(lid)
+        if strict_bolt_geometry:
+            exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise MongrelKVValidationError(
+                    f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
+                )
+        _expected_mkkv_layer_lengths(qkind, n_tokens, n_kv_heads, hd)
+        k_data, k_scales = quantize_mkkv_tensor(k_f32, qkind)
+        v_data, v_scales = quantize_mkkv_tensor(v_f32, qkind)
+        out.extend(
+            struct.pack(
+                MKKV_V1_LAYER_DESC_FMT,
+                lid,
+                hd,
+                1 if is_glob else 0,
+                0,
+                len(k_data),
+                len(v_data),
+                len(k_scales),
+                len(v_scales),
+            )
+        )
+        out.extend(k_data)
+        out.extend(v_data)
+        out.extend(k_scales)
+        out.extend(v_scales)
+        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v1 blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            )
+    return bytes(out)
+
+
+def encode_mkkv_v2(
+    *,
+    scope: str,
+    n_tokens: int,
+    layers_kv: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    layer_quants: Mapping[int, Union[KvQuantKind, str]],
+    n_kv_heads: int = BOLT_KV_HEADS,
+    strict_bolt_geometry: bool = False,
+) -> bytes:
+    """Encode mixed per-layer precision KV tensors into canonical MKKV v2 bytes."""
+    if scope not in SCOPE_LAYERS:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    if n_tokens <= 0 or n_kv_heads <= 0:
+        raise MongrelKVValidationError("MKKV v2 n_tokens and n_kv_heads must be >= 1")
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVValidationError(
+            f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
+        )
+    exp_layers = SCOPE_LAYERS[scope]
+    exp_set = set(exp_layers)
+    extra_q = sorted(set(layer_quants.keys()) - exp_set)
+    extra_kv = sorted(set(layers_kv.keys()) - exp_set)
+    if extra_q or extra_kv:
+        raise MongrelKVValidationError(
+            f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
+        )
+
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V2,
+            SCOPE_TO_WIRE_ID[scope],
+            MKKV_QUANT_MIXED_V2,
+            0,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid in exp_layers:
+        if lid not in layers_kv or lid not in layer_quants:
+            raise MongrelKVValidationError(
+                f"Missing KV tensors or quant kind for layer {lid} in scope {scope!r}"
+            )
+        raw_q = layer_quants[lid]
+        lq = raw_q if isinstance(raw_q, KvQuantKind) else KvQuantKind.from_str(raw_q)
+        k_arr, v_arr = layers_kv[lid]
+        k_f32 = np.ascontiguousarray(k_arr, dtype=np.float32)
+        v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
+        if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
+            raise MongrelKVValidationError(
+                f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+            )
+        if k_f32.shape[0] != n_tokens or k_f32.shape[1] != n_kv_heads:
+            raise MongrelKVValidationError(
+                f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
+            )
+        hd = int(k_f32.shape[2])
+        is_glob = is_global_layer(lid)
+        if strict_bolt_geometry:
+            exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise MongrelKVValidationError(
+                    f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
+                )
+        _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+        k_data, k_scales = quantize_mkkv_tensor(k_f32, lq)
+        v_data, v_scales = quantize_mkkv_tensor(v_f32, lq)
+        out.extend(
+            struct.pack(
+                MKKV_V2_LAYER_DESC_FMT,
+                lid,
+                hd,
+                lq.as_v2_u8(),
+                lq.group_size,
+                0,
+                0,
+                len(k_data),
+                len(v_data),
+                len(k_scales),
+                len(v_scales),
+            )
+        )
+        out.extend(k_data)
+        out.extend(v_data)
+        out.extend(k_scales)
+        out.extend(v_scales)
+        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v2 blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            )
+    return bytes(out)
+
+
+def parse_mkkv(
+    blob: bytes,
+    *,
+    strict_bolt_geometry: bool = False,
+) -> MongrelKVPage:
+    """Strictly parse and dequantize an MKKV v1 or v2 binary page (fail closed)."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVValidationError("MKKV payload must be bytes")
+    data = bytes(blob)
+    if len(data) > MAX_MONGREL_KV_BLOB_BYTES:
+        raise MongrelKVValidationError(
+            f"MKKV blob length {len(data)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+        )
+    if len(data) < MKKV_HEADER_BYTES:
+        raise MongrelKVValidationError(
+            f"MKKV blob truncated: {len(data)} < {MKKV_HEADER_BYTES}-byte header"
+        )
+    (
+        magic,
+        version,
+        scope_id,
+        quant_byte,
+        group_size,
+        n_kv_heads,
+        n_tokens,
+        n_layers,
+        flags,
+    ) = struct.unpack_from(MKKV_HEADER_FMT, data, 0)
+    if magic != MKKV_MAGIC:
+        raise MongrelKVValidationError(
+            f"MKKV magic mismatch: got {magic!r}, expected {MKKV_MAGIC!r}"
+        )
+    if flags != 0:
+        raise MongrelKVValidationError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
+    if scope_id not in WIRE_ID_TO_SCOPE:
+        raise MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
+    scope = WIRE_ID_TO_SCOPE[scope_id]
+    exp_layers = SCOPE_LAYERS[scope]
+    if n_layers != len(exp_layers):
+        raise MongrelKVValidationError(
+            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
+        )
+    if n_tokens == 0 or n_kv_heads == 0:
+        raise MongrelKVValidationError(
+            f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
+        )
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVValidationError(
+            f"MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({BOLT_KV_HEADS})"
+        )
+
+    if version == MKKV_VERSION_V1:
+        is_mixed_v2 = False
+        page_quant = KvQuantKind.from_v1_u8(quant_byte)
+        if group_size != page_quant.group_size:
+            raise MongrelKVValidationError(
+                f"MKKV v1 group_size ({group_size}) != expected {page_quant.group_size}"
+            )
+        desc_size = MKKV_V1_LAYER_DESC_BYTES
+    elif version == MKKV_VERSION_V2:
+        is_mixed_v2 = True
+        page_quant = KvQuantKind.BF16
+        if quant_byte != MKKV_QUANT_MIXED_V2:
+            raise MongrelKVValidationError(
+                f"MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0xFF"
+            )
+        if group_size != 0:
+            raise MongrelKVValidationError(
+                f"MKKV v2 header group_size ({group_size}) must be 0"
+            )
+        desc_size = MKKV_V2_LAYER_DESC_BYTES
+    else:
+        raise MongrelKVValidationError(
+            f"Unsupported MKKV version {version} (expected 1 or 2)"
+        )
+
+    # First pass: validate all descriptors and total decoded memory before dequantizing.
+    pos = MKKV_HEADER_BYTES
+    specs = []
+    total_decoded_bytes = 0
+    for idx, exp_lid in enumerate(exp_layers):
+        if pos + desc_size > len(data):
+            raise MongrelKVValidationError(
+                f"MKKV truncated layer descriptor at index {idx}"
+            )
+        if not is_mixed_v2:
+            lid, hd, is_glob_b, res, k_len, v_len, ks_len, vs_len = struct.unpack_from(
+                MKKV_V1_LAYER_DESC_FMT, data, pos
+            )
+            if is_glob_b > 1:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 invalid is_global byte {is_glob_b}"
+                )
+            if res != 0:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}"
+                )
+            exp_glob = is_global_layer(exp_lid)
+            if (is_glob_b == 1) != exp_glob:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
+                )
+            lq = page_quant
+        else:
+            lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = (
+                struct.unpack_from(MKKV_V2_LAYER_DESC_FMT, data, pos)
+            )
+            lq = KvQuantKind.from_v2_u8(lq_byte)
+            if lgs != lq.group_size:
+                raise MongrelKVValidationError(
+                    f"MKKV v2 layer {lid} layer_group_size ({lgs}) != expected {lq.group_size}"
+                )
+            if res0 != 0 or res1 != 0:
+                raise MongrelKVValidationError(
+                    f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
+                )
+            exp_glob = is_global_layer(exp_lid)
+        pos += desc_size
+
+        if lid != exp_lid:
+            raise MongrelKVValidationError(
+                f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
+            )
+        if strict_bolt_geometry:
+            exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_glob else BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise MongrelKVValidationError(
+                    f"MKKV layer {lid} head_dim ({hd}) != expected Bolt E4B {exp_hd}"
+                )
+        exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(
+            lq, n_tokens, n_kv_heads, hd
+        )
+        if k_len != exp_data_len or v_len != exp_data_len:
+            raise MongrelKVValidationError(
+                f"MKKV layer {lid} k/v byte lengths ({k_len}/{v_len}) != expected {exp_data_len}"
+            )
+        if ks_len != exp_scales_len or vs_len != exp_scales_len:
+            raise MongrelKVValidationError(
+                f"MKKV layer {lid} scale byte lengths ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+            )
+        need = k_len + v_len + ks_len + vs_len
+        if pos + need > len(data):
+            raise MongrelKVValidationError(
+                f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
+            )
+        layer_decoded = n_tokens * n_kv_heads * hd * 2 * 4
+        total_decoded_bytes += layer_decoded
+        if total_decoded_bytes > MAX_DECODED_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+            )
+        k_start = pos
+        v_start = k_start + k_len
+        ks_start = v_start + v_len
+        vs_start = ks_start + ks_len
+        pos = vs_start + vs_len
+        specs.append(
+            (
+                lid,
+                hd,
+                exp_glob,
+                lq,
+                k_start,
+                k_len,
+                v_start,
+                v_len,
+                ks_start,
+                ks_len,
+                vs_start,
+                vs_len,
+            )
+        )
+
+    if pos != len(data):
+        raise MongrelKVValidationError(
+            f"MKKV trailing bytes after payload: {len(data) - pos} unexpected byte(s)"
+        )
+
+    layers: List[MongrelKVLayer] = []
+    for lid, hd, is_glob, lq, ks, kl, vs, vl, kss, ksl, vss, vsl in specs:
+        shape = (n_tokens, n_kv_heads, hd)
+        k_f32 = dequantize_mkkv_tensor(
+            data[ks : ks + kl], data[kss : kss + ksl], lq, shape
+        )
+        v_f32 = dequantize_mkkv_tensor(
+            data[vs : vs + vl], data[vss : vss + vsl], lq, shape
+        )
+        layers.append(
+            MongrelKVLayer(
+                layer_id=lid,
+                head_dim=hd,
+                is_global=is_glob,
+                quant=lq,
+                k=k_f32,
+                v=v_f32,
+            )
+        )
+
+    return MongrelKVPage(
+        version=version,
+        is_mixed_v2=is_mixed_v2,
+        scope=scope,
+        page_quant=page_quant,
+        group_size=group_size,
+        n_kv_heads=n_kv_heads,
+        n_tokens=n_tokens,
+        layers=tuple(layers),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hybrid state common envelope, MHSP v1/v2 (Qwen4), CHSP v1/v2 (Cascade 3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HybridEnvelope:
+    """Common 152-byte envelope shared by CHSP and MHSP v1/v2 pages."""
+
+    magic: bytes
+    version: int
+    flags: int
+    header_bytes: int
+    payload_bytes: int
+    n_pos: int
+    tmax: int
+    model_fingerprint: bytes
+    tokenizer_fingerprint: bytes
+    adapter_fingerprint: bytes
+    prefix_token_sha256: bytes
+
+    @property
+    def recurrent_quant(self) -> HybridRecurrentQuant:
+        if self.flags & HYBRID_FLAG_ENABLE_THINKING:
+            raise MongrelKVValidationError(
+                "hybrid-state page flags bit 0 (enable_thinking) must be 0"
+            )
+        if self.version == HYBRID_STATE_PAGE_VERSION_V1:
+            if self.flags != 0:
+                raise MongrelKVValidationError(
+                    f"hybrid-state v1 reserved flag bits must be zero (flags=0x{self.flags:04x})"
+                )
+            return HybridRecurrentQuant.FP32
+        if self.version == HYBRID_STATE_PAGE_VERSION_V2:
+            if self.flags & ~(
+                HYBRID_FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK
+            ):
+                raise MongrelKVValidationError(
+                    f"hybrid-state v2 reserved flag bits must be zero (flags=0x{self.flags:04x})"
+                )
+            qbits = self.flags & HYBRID_FLAG_RECURRENT_QUANT_MASK
+            if qbits == HYBRID_FLAG_RECURRENT_QUANT_INT8_G32:
+                return HybridRecurrentQuant.INT8_G32
+            if qbits == HYBRID_FLAG_RECURRENT_QUANT_BF16:
+                return HybridRecurrentQuant.BF16
+            raise MongrelKVValidationError(
+                f"hybrid-state v2 requires valid recurrent quant flag (got 0x{qbits:04x})"
+            )
+        raise MongrelKVValidationError(
+            f"Unsupported hybrid-state page version {self.version}"
+        )
+
+    def validate(self) -> HybridRecurrentQuant:
+        if self.magic not in (CHSP_MAGIC, MHSP_MAGIC):
+            raise MongrelKVValidationError(
+                f"Unknown hybrid-state page magic {self.magic!r}"
+            )
+        rq = self.recurrent_quant
+        if self.header_bytes < HYBRID_ENVELOPE_BYTES:
+            raise MongrelKVValidationError(
+                f"hybrid-state header_bytes {self.header_bytes} < {HYBRID_ENVELOPE_BYTES}"
+            )
+        if self.n_pos <= 0:
+            raise MongrelKVValidationError("hybrid-state page n_pos must be >= 1")
+        if self.tmax <= 0:
+            raise MongrelKVValidationError("hybrid-state page tmax must be >= 1")
+        if self.n_pos > self.tmax:
+            raise MongrelKVValidationError(
+                f"hybrid-state page n_pos {self.n_pos} exceeds tmax {self.tmax}"
+            )
+        total = self.header_bytes + self.payload_bytes
+        if total > MAX_HYBRID_PAGE_BYTES:
+            raise MongrelKVValidationError(
+                f"hybrid-state page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
+            )
+        for name, fp in (
+            ("model_fingerprint", self.model_fingerprint),
+            ("tokenizer_fingerprint", self.tokenizer_fingerprint),
+            ("adapter_fingerprint", self.adapter_fingerprint),
+            ("prefix_token_sha256", self.prefix_token_sha256),
+        ):
+            if (
+                not isinstance(fp, (bytes, bytearray))
+                or len(fp) != HYBRID_FINGERPRINT_BYTES
+            ):
+                raise MongrelKVValidationError(
+                    f"hybrid-state {name} must be {HYBRID_FINGERPRINT_BYTES} bytes"
+                )
+        return rq
+
+    def encode(self) -> bytes:
+        self.validate()
+        return struct.pack(
+            HYBRID_ENVELOPE_FMT,
+            self.magic,
+            self.version,
+            self.flags,
+            self.header_bytes,
+            self.payload_bytes,
+            self.n_pos,
+            self.tmax,
+            self.model_fingerprint,
+            self.tokenizer_fingerprint,
+            self.adapter_fingerprint,
+            self.prefix_token_sha256,
+        )
+
+    @classmethod
+    def decode(cls, data: bytes) -> "HybridEnvelope":
+        if len(data) < HYBRID_ENVELOPE_BYTES:
+            raise MongrelKVValidationError(
+                f"hybrid-state page truncated: {len(data)} < {HYBRID_ENVELOPE_BYTES}"
+            )
+        if len(data) > MAX_HYBRID_PAGE_BYTES:
+            raise MongrelKVValidationError(
+                f"hybrid-state page {len(data)} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            )
+        fields = struct.unpack_from(HYBRID_ENVELOPE_FMT, data, 0)
+        env = cls(*fields)
+        env.validate()
+        total = env.header_bytes + env.payload_bytes
+        if total != len(data):
+            raise MongrelKVValidationError(
+                f"hybrid-state page size mismatch: declared {total}, got {len(data)}"
+            )
+        return env
+
+    def verify_fingerprints(
+        self,
+        *,
+        expected_model: Optional[Union[str, bytes]],
+        expected_tokenizer: Optional[Union[str, bytes]] = None,
+        expected_adapter: Optional[Union[str, bytes]] = None,
+    ) -> None:
+        """Fail closed unless every supplied fingerprint matches in constant time."""
+        if expected_model is not None:
+            want_m = _normalize_hex_digest(expected_model, "expected_model")
+            if not hmac.compare_digest(self.model_fingerprint.hex(), want_m):
+                raise MongrelKVSecurityError(
+                    "hybrid-state page model_fingerprint mismatch"
+                )
+        if expected_tokenizer is not None:
+            want_t = _normalize_hex_digest(expected_tokenizer, "expected_tokenizer")
+            if not hmac.compare_digest(self.tokenizer_fingerprint.hex(), want_t):
+                raise MongrelKVSecurityError(
+                    "hybrid-state page tokenizer_fingerprint mismatch"
+                )
+        if expected_adapter is not None:
+            want_a = _normalize_hex_digest(expected_adapter, "expected_adapter")
+            if not hmac.compare_digest(self.adapter_fingerprint.hex(), want_a):
+                raise MongrelKVSecurityError(
+                    "hybrid-state page adapter_fingerprint mismatch"
+                )
+
+
+class _BinaryReader:
+    """Bounds-checked little-endian binary reader over untrusted bytes."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+        self._pos = 0
+
+    @property
+    def remaining(self) -> int:
+        return len(self._data) - self._pos
+
+    def take(self, n: int, what: str) -> bytes:
+        if n < 0 or self._pos + n > len(self._data):
+            raise MongrelKVValidationError(
+                f"{what} truncated: need {n} bytes, {self.remaining} remain"
+            )
+        out = self._data[self._pos : self._pos + n]
+        self._pos += n
+        return out
+
+    def unpack(self, fmt: str, what: str) -> Tuple[Any, ...]:
+        sz = struct.calcsize(fmt)
+        return struct.unpack(fmt, self.take(sz, what))
+
+    def f32_array(self, n: int, what: str) -> np.ndarray:
+        raw = self.take(n * 4, what)
+        arr = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
+        if not np.all(np.isfinite(arr)):
+            raise MongrelKVValidationError(f"{what} contains non-finite FP32 value")
+        return arr
+
+    def expect_end(self, what: str) -> None:
+        if self.remaining != 0:
+            raise MongrelKVValidationError(
+                f"{what} has {self.remaining} trailing unparsed byte(s)"
+            )
+
+
+def _pack_finite_f32(arr: np.ndarray, what: str) -> bytes:
+    f32 = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError(f"{what} contains non-finite FP32 value")
+    return f32.astype("<f4").tobytes()
+
+
+# --- Qwen4 MHSP v1 / v2 ---
+
+
+@dataclass(frozen=True)
+class Qwen4Header:
+    hidden: int
+    n_layers: int
+    n_qsa: int
+    n_gdn: int
+    n_kv_heads: int
+    head_dim: int
+    idx_hd: int
+    idx_kpool: int
+    ple_index: int
+    hc: int
+    gdn_nk: int
+    gdn_nv: int
+    gdn_dk: int
+    gdn_dv: int
+    gdn_dconv: int
+    ple_conv_k: int
+    ple_ngram: int
+    vocab: int
+    kv_type: Qwen4KvType
+    has_mtp: int = 0
+    enable_thinking: int = 0
+    reserved: int = 0
+
+    def gdn_c(self) -> int:
+        return 2 * self.gdn_nk * self.gdn_dk + self.gdn_nv * self.gdn_dv
+
+    def gdn_conv_elements(self) -> int:
+        if self.gdn_dconv == 0:
+            raise MongrelKVValidationError("MHSP gdn_dconv must be >= 1")
+        return _checked_hybrid_byte_len(
+            (self.gdn_dconv - 1, self.gdn_c()), "MHSP GDN conv elements"
+        )
+
+    def gdn_state_elements(self) -> int:
+        return _checked_hybrid_byte_len(
+            (self.gdn_nv, self.gdn_dk, self.gdn_dv), "MHSP GDN state elements"
+        )
+
+    def ple_conv_elements(self) -> int:
+        if self.ple_conv_k == 0:
+            raise MongrelKVValidationError("MHSP ple_conv_k must be >= 1")
+        return _checked_hybrid_byte_len(
+            (self.ple_conv_k - 1, self.ple_ngram, self.hc, self.hidden),
+            "MHSP PLE conv elements",
+        )
+
+    def nextn_elements(self) -> int:
+        return _checked_hybrid_byte_len((self.hc, self.hidden), "MHSP last_h_nextn")
+
+    def kv_tensor_bytes(self, n_pos: int) -> int:
+        return _checked_hybrid_byte_len(
+            (n_pos, self.n_kv_heads, self.kv_type.head_bytes(self.head_dim)),
+            "MHSP KV tensor bytes",
+        )
+
+    def indexer_ring_elements(self) -> int:
+        return _checked_hybrid_byte_len(
+            (MHSP_INDEXER_RING_ENTRIES, self.idx_hd), "MHSP indexer ring elements"
+        )
+
+    def validate(self) -> None:
+        if self.enable_thinking != 0:
+            raise MongrelKVValidationError(
+                f"MHSP enable_thinking must be 0 (got {self.enable_thinking})"
+            )
+        if self.reserved != 0:
+            raise MongrelKVValidationError(
+                f"MHSP header reserved byte must be 0 (got {self.reserved})"
+            )
+        if self.has_mtp not in (0, 1):
+            raise MongrelKVValidationError(
+                f"MHSP has_mtp must be 0 or 1 (got {self.has_mtp})"
+            )
+        if self.n_qsa + self.n_gdn != self.n_layers:
+            raise MongrelKVValidationError(
+                f"MHSP n_qsa ({self.n_qsa}) + n_gdn ({self.n_gdn}) != n_layers ({self.n_layers})"
+            )
+        max_layers = 65535 if self.has_mtp else 65536
+        if self.n_layers > max_layers:
+            raise MongrelKVValidationError(
+                f"MHSP n_layers ({self.n_layers}) exceeds maximum {max_layers}"
+            )
+        if self.n_layers > 0 and self.ple_index >= self.n_layers:
+            raise MongrelKVValidationError(
+                f"MHSP ple_index ({self.ple_index}) >= n_layers ({self.n_layers})"
+            )
+        if self.ple_ngram > 64:
+            raise MongrelKVValidationError(
+                f"MHSP ple_ngram ({self.ple_ngram}) exceeds maximum 64"
+            )
+        if (
+            self.hidden <= 0
+            or self.head_dim <= 0
+            or self.n_kv_heads <= 0
+            or self.vocab <= 0
+        ):
+            raise MongrelKVValidationError(
+                "MHSP hidden, head_dim, n_kv_heads, and vocab must be >= 1"
+            )
+        self.kv_type.head_bytes(self.head_dim)
+        self.gdn_conv_elements()
+        self.gdn_state_elements()
+        self.ple_conv_elements()
+        self.nextn_elements()
+
+    def encode(self) -> bytes:
+        self.validate()
+        return struct.pack(
+            MHSP_FIXED_HEADER_FMT,
+            self.hidden,
+            self.n_layers,
+            self.n_qsa,
+            self.n_gdn,
+            self.n_kv_heads,
+            self.head_dim,
+            self.idx_hd,
+            self.idx_kpool,
+            self.ple_index,
+            self.hc,
+            self.gdn_nk,
+            self.gdn_nv,
+            self.gdn_dk,
+            self.gdn_dv,
+            self.gdn_dconv,
+            self.ple_conv_k,
+            self.ple_ngram,
+            self.vocab,
+            int(self.kv_type),
+            self.has_mtp,
+            self.enable_thinking,
+            self.reserved,
+        )
+
+    @classmethod
+    def decode(cls, data: bytes) -> "Qwen4Header":
+        if len(data) != MHSP_FIXED_HEADER_BYTES:
+            raise MongrelKVValidationError(
+                f"MHSP family header must be {MHSP_FIXED_HEADER_BYTES} bytes, got {len(data)}"
+            )
+        vals = struct.unpack(MHSP_FIXED_HEADER_FMT, data)
+        hdr = cls(
+            hidden=vals[0],
+            n_layers=vals[1],
+            n_qsa=vals[2],
+            n_gdn=vals[3],
+            n_kv_heads=vals[4],
+            head_dim=vals[5],
+            idx_hd=vals[6],
+            idx_kpool=vals[7],
+            ple_index=vals[8],
+            hc=vals[9],
+            gdn_nk=vals[10],
+            gdn_nv=vals[11],
+            gdn_dk=vals[12],
+            gdn_dv=vals[13],
+            gdn_dconv=vals[14],
+            ple_conv_k=vals[15],
+            ple_ngram=vals[16],
+            vocab=vals[17],
+            kv_type=Qwen4KvType.from_u8(vals[18]),
+            has_mtp=vals[19],
+            enable_thinking=vals[20],
+            reserved=vals[21],
+        )
+        hdr.validate()
+        return hdr
+
+
+@dataclass(frozen=True)
+class Qwen4LayerRow:
+    layer_id: int
+    layer_type: int
+    presence: int
+    pool_stride: int
+    n_pool: int
+    reserved: int = 0
+
+    def validate(self, n_pos: int) -> None:
+        if self.layer_type not in (
+            MHSP_LAYER_TYPE_GDN,
+            MHSP_LAYER_TYPE_QSA,
+            MHSP_LAYER_TYPE_MTP,
+        ):
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} unknown layer_type {self.layer_type}"
+            )
+        if self.reserved != 0:
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} reserved field must be 0"
+            )
+        if self.presence & ~0b1111:
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} unknown presence bits 0x{self.presence:02x}"
+            )
+        if self.layer_type == MHSP_LAYER_TYPE_GDN:
+            allowed_presence = MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN
+        elif self.layer_type == MHSP_LAYER_TYPE_QSA:
+            allowed_presence = MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER
+        else:
+            allowed_presence = MHSP_PRESENCE_KV
+        if self.presence & ~allowed_presence:
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} (type={self.layer_type}) has forbidden presence bits 0x{self.presence:02x}"
+            )
+        if self.pool_stride <= 0:
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} pool_stride must be >= 1"
+            )
+        if (self.presence & MHSP_PRESENCE_INDEXER) and self.pool_stride > 64:
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} indexer pool_stride {self.pool_stride} > 64"
+            )
+        expected_pool = n_pos // self.pool_stride
+        if self.n_pool != expected_pool:
+            raise MongrelKVValidationError(
+                f"MHSP layer {self.layer_id} n_pool {self.n_pool} != n_pos // pool_stride ({expected_pool})"
+            )
+
+    def encode(self) -> bytes:
+        return struct.pack(
+            MHSP_LAYER_ROW_FMT,
+            self.layer_id,
+            self.layer_type,
+            self.presence,
+            self.pool_stride,
+            self.n_pool,
+            self.reserved,
+        )
+
+
+@dataclass(frozen=True)
+class Qwen4IndexerState:
+    ring: np.ndarray  # [64, idx_hd] FP32
+    pooled_keys: np.ndarray  # [n_pool, idx_hd] FP32
+
+
+@dataclass(frozen=True)
+class Qwen4GdnState:
+    conv_state: Optional[np.ndarray]  # [gdn_dconv - 1, gdn_c] FP32
+    state: Optional[
+        np.ndarray
+    ]  # [gdn_nv, gdn_dv, gdn_dk] FP32 (always restored to FP32)
+
+
+@dataclass(frozen=True)
+class Qwen4LayerState:
+    row: Qwen4LayerRow
+    k_bytes: Optional[bytes] = None
+    v_bytes: Optional[bytes] = None
+    indexer: Optional[Qwen4IndexerState] = None
+    gdn: Optional[Qwen4GdnState] = None
+
+
+@dataclass(frozen=True)
+class Qwen4StatePage:
+    """Validated MHSP v1/v2 page with GDN recurrent state always restored to FP32."""
+
+    envelope: HybridEnvelope
+    header: Qwen4Header
+    layers: Tuple[Qwen4LayerState, ...]
+    ple_conv: np.ndarray  # [ple_conv_k - 1, ple_ngram, hc, hidden] FP32
+    tok_hist: np.ndarray  # [n_pos] int32
+    last_h_nextn: np.ndarray  # [hc, hidden] FP32
+
+    @property
+    def magic(self) -> bytes:
+        return MHSP_MAGIC
+
+    @property
+    def recurrent_quant(self) -> HybridRecurrentQuant:
+        return self.envelope.recurrent_quant
+
+    def validate(self) -> None:
+        self.envelope.validate()
+        if self.envelope.magic != MHSP_MAGIC:
+            raise MongrelKVValidationError("MHSP envelope magic mismatch")
+        self.header.validate()
+        expected_rows = self.header.n_layers + self.header.has_mtp
+        if len(self.layers) != expected_rows:
+            raise MongrelKVValidationError(
+                f"MHSP per-layer table has {len(self.layers)} rows, expected {expected_rows}"
+            )
+        n_pos = self.envelope.n_pos
+        kv_bytes = self.header.kv_tensor_bytes(n_pos)
+        ring_el = self.header.indexer_ring_elements()
+        conv_el = self.header.gdn_conv_elements()
+        state_el = self.header.gdn_state_elements()
+
+        qsa_rows = 0
+        gdn_rows = 0
+        mtp_rows = 0
+        seen_ids = set()
+        for layer in self.layers:
+            row = layer.row
+            row.validate(n_pos)
+            p = row.presence
+            if bool(p & MHSP_PRESENCE_KV) != (
+                layer.k_bytes is not None and layer.v_bytes is not None
+            ):
+                raise MongrelKVValidationError(
+                    f"MHSP layer {row.layer_id} KV presence mismatch"
+                )
+            if layer.k_bytes is not None and layer.v_bytes is not None:
+                if len(layer.k_bytes) != kv_bytes or len(layer.v_bytes) != kv_bytes:
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} K/V byte length mismatch"
+                    )
+                # Verify KV bytes contain finite values/scales.
+                decode_hybrid_kv_tensor(
+                    layer.k_bytes,
+                    self.header.kv_type,
+                    (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                )
+                decode_hybrid_kv_tensor(
+                    layer.v_bytes,
+                    self.header.kv_type,
+                    (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                )
+            if bool(p & MHSP_PRESENCE_INDEXER) != (layer.indexer is not None):
+                raise MongrelKVValidationError(
+                    f"MHSP layer {row.layer_id} indexer presence mismatch"
+                )
+            if p & MHSP_PRESENCE_INDEXER:
+                if self.header.idx_hd <= 0:
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} has PRESENCE_INDEXER but header idx_hd == 0"
+                    )
+                if row.pool_stride != self.header.idx_kpool:
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} pool_stride {row.pool_stride} != idx_kpool {self.header.idx_kpool}"
+                    )
+            if layer.indexer is not None:
+                pooled_el = _checked_hybrid_byte_len(
+                    (row.n_pool, self.header.idx_hd), "MHSP pooled indexer keys"
+                )
+                if (
+                    layer.indexer.ring.size != ring_el
+                    or layer.indexer.pooled_keys.size != pooled_el
+                ):
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} indexer size mismatch"
+                    )
+            if bool(p & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV)) != (
+                layer.gdn is not None
+            ):
+                raise MongrelKVValidationError(
+                    f"MHSP layer {row.layer_id} GDN presence mismatch"
+                )
+            if layer.gdn is not None:
+                if bool(p & MHSP_PRESENCE_CONV) != (layer.gdn.conv_state is not None):
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} conv presence mismatch"
+                    )
+                if bool(p & MHSP_PRESENCE_GDN) != (layer.gdn.state is not None):
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} state presence mismatch"
+                    )
+                if (
+                    layer.gdn.conv_state is not None
+                    and layer.gdn.conv_state.size != conv_el
+                ):
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} conv length {layer.gdn.conv_state.size} != {conv_el}"
+                    )
+                if layer.gdn.state is not None and layer.gdn.state.size != state_el:
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} state length {layer.gdn.state.size} != {state_el}"
+                    )
+            if row.layer_type in (MHSP_LAYER_TYPE_QSA, MHSP_LAYER_TYPE_GDN):
+                if row.layer_type == MHSP_LAYER_TYPE_QSA:
+                    qsa_rows += 1
+                else:
+                    gdn_rows += 1
+                if row.layer_id >= self.header.n_layers:
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} must be < n_layers ({self.header.n_layers})"
+                    )
+                if row.layer_id in seen_ids:
+                    raise MongrelKVValidationError(
+                        f"MHSP duplicate layer_id {row.layer_id}"
+                    )
+                seen_ids.add(row.layer_id)
+            else:
+                mtp_rows += 1
+                if row.layer_id != self.header.n_layers:
+                    raise MongrelKVValidationError(
+                        f"MHSP MTP layer_id {row.layer_id} must equal n_layers ({self.header.n_layers})"
+                    )
+
+        if qsa_rows != self.header.n_qsa:
+            raise MongrelKVValidationError(
+                f"MHSP QSA row count {qsa_rows} != n_qsa {self.header.n_qsa}"
+            )
+        if gdn_rows != self.header.n_gdn:
+            raise MongrelKVValidationError(
+                f"MHSP GDN row count {gdn_rows} != n_gdn {self.header.n_gdn}"
+            )
+        if mtp_rows != self.header.has_mtp:
+            raise MongrelKVValidationError(
+                f"MHSP MTP row count {mtp_rows} != has_mtp {self.header.has_mtp}"
+            )
+        if self.ple_conv.size != self.header.ple_conv_elements():
+            raise MongrelKVValidationError("MHSP PLE conv element count mismatch")
+        if self.tok_hist.size != n_pos:
+            raise MongrelKVValidationError(
+                f"MHSP tok_hist length {self.tok_hist.size} != n_pos {n_pos}"
+            )
+        if np.any((self.tok_hist < 0) | (self.tok_hist >= self.header.vocab)):
+            raise MongrelKVValidationError(
+                f"MHSP tok_hist contains token outside [0, {self.header.vocab})"
+            )
+        exp_prefix_sha = hashlib.sha256(
+            np.ascontiguousarray(self.tok_hist, dtype="<i4").tobytes()
+        ).digest()
+        if not hmac.compare_digest(self.envelope.prefix_token_sha256, exp_prefix_sha):
+            raise MongrelKVValidationError(
+                "MHSP envelope prefix_token_sha256 does not match SHA-256(le32(tok_hist))"
+            )
+        if self.last_h_nextn.size != self.header.nextn_elements():
+            raise MongrelKVValidationError("MHSP last_h_nextn element count mismatch")
+
+
+def encode_mhsp(
+    page: Qwen4StatePage,
+    quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
+) -> bytes:
+    """Serialize a validated `Qwen4StatePage` to MHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
+    page.validate()
+    family_header = page.header.encode()
+    payload = bytearray()
+    for layer in page.layers:
+        payload.extend(layer.row.encode())
+    for layer in page.layers:
+        if layer.k_bytes is not None and layer.v_bytes is not None:
+            payload.extend(layer.k_bytes)
+            payload.extend(layer.v_bytes)
+    for layer in page.layers:
+        if layer.indexer is not None:
+            payload.extend(_pack_finite_f32(layer.indexer.ring, "MHSP indexer ring"))
+            payload.extend(
+                _pack_finite_f32(layer.indexer.pooled_keys, "MHSP pooled indexer keys")
+            )
+    for layer in page.layers:
+        if layer.gdn is not None:
+            if layer.gdn.conv_state is not None:
+                payload.extend(
+                    _pack_finite_f32(layer.gdn.conv_state, "MHSP GDN conv state")
+                )
+            if layer.gdn.state is not None:
+                payload.extend(quantize_recurrent_state(layer.gdn.state, quant))
+    payload.extend(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
+    payload.extend(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
+    payload.extend(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
+
+    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
+    total = header_bytes + len(payload)
+    if total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"MHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+    # Decompression-bomb guard: ensure expanded FP32 v1 size also fits ceiling.
+    n_gdn_state_rows = sum(
+        1 for layer in page.layers if layer.row.presence & MHSP_PRESENCE_GDN
+    )
+    if n_gdn_state_rows > 0:
+        state_el = page.header.gdn_state_elements()
+        fp32_bytes = _checked_hybrid_byte_len(
+            (state_el, 4), "MHSP expanded FP32 GDN state"
+        )
+        wire_bytes = quant.encoded_byte_len(state_el, "MHSP GDN state")
+        expanded_total = total + max(0, fp32_bytes - wire_bytes) * n_gdn_state_rows
+        if expanded_total > MAX_HYBRID_PAGE_BYTES:
+            raise MongrelKVValidationError(
+                f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            )
+
+    env = HybridEnvelope(
+        magic=MHSP_MAGIC,
+        version=quant.wire_version,
+        flags=quant.wire_flags,
+        header_bytes=header_bytes,
+        payload_bytes=len(payload),
+        n_pos=page.envelope.n_pos,
+        tmax=page.envelope.tmax,
+        model_fingerprint=page.envelope.model_fingerprint,
+        tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+        adapter_fingerprint=page.envelope.adapter_fingerprint,
+        prefix_token_sha256=page.envelope.prefix_token_sha256,
+    )
+    return env.encode() + family_header + bytes(payload)
+
+
+def parse_mhsp(blob: bytes) -> Qwen4StatePage:
+    """Strictly parse an MHSP v1 or v2 page, restoring GDN state once to FP32."""
+    data = bytes(blob)
+    if len(data) < 4 or data[:4] != MHSP_MAGIC:
+        raise MongrelKVValidationError(f"Expected MHSP magic, got {data[:4]!r}")
+    envelope = HybridEnvelope.decode(data)
+    rquant = envelope.recurrent_quant
+    family_header_bytes = data[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
+    payload_bytes = data[envelope.header_bytes :]
+    header = Qwen4Header.decode(family_header_bytes)
+
+    n_pos = envelope.n_pos
+    kv_bytes = header.kv_tensor_bytes(n_pos)
+    ring_el = header.indexer_ring_elements()
+    conv_el = header.gdn_conv_elements()
+    state_el = header.gdn_state_elements()
+    ple_el = header.ple_conv_elements()
+    nextn_el = header.nextn_elements()
+
+    r = _BinaryReader(payload_bytes)
+    expected_rows = header.n_layers + header.has_mtp
+    max_rows = r.remaining // MHSP_LAYER_ROW_BYTES
+    if expected_rows > max_rows:
+        raise MongrelKVValidationError(
+            f"MHSP declares {expected_rows} rows but only {max_rows} fit in remaining payload"
+        )
+    rows: List[Qwen4LayerRow] = []
+    for _ in range(expected_rows):
+        row = Qwen4LayerRow(*r.unpack(MHSP_LAYER_ROW_FMT, "MHSP layer row"))
+        row.validate(n_pos)
+        rows.append(row)
+
+    # Pre-validate exact aggregate wire size and expanded FP32 decompression-bomb ceiling.
+    ple_bytes = _checked_hybrid_byte_len((ple_el, 4), "MHSP PLE conv bytes")
+    tok_hist_bytes = _checked_hybrid_byte_len((n_pos, 4), "MHSP tok_hist bytes")
+    nextn_bytes = _checked_hybrid_byte_len((nextn_el, 4), "MHSP last_h_nextn bytes")
+    expected_body = 0
+    expanded_body = 0
+    for row in rows:
+        if row.presence & MHSP_PRESENCE_KV:
+            pair = _checked_hybrid_byte_len((2, kv_bytes), "MHSP KV pair bytes")
+            expected_body += pair
+            expanded_body += pair
+        if row.presence & MHSP_PRESENCE_INDEXER:
+            ring_b = _checked_hybrid_byte_len((ring_el, 4), "MHSP indexer ring bytes")
+            pool_b = _checked_hybrid_byte_len(
+                (row.n_pool, header.idx_hd, 4), "MHSP pooled indexer bytes"
+            )
+            expected_body += ring_b + pool_b
+            expanded_body += ring_b + pool_b
+        if row.presence & MHSP_PRESENCE_CONV:
+            conv_b = _checked_hybrid_byte_len((conv_el, 4), "MHSP GDN conv bytes")
+            expected_body += conv_b
+            expanded_body += conv_b
+        if row.presence & MHSP_PRESENCE_GDN:
+            state_b = rquant.encoded_byte_len(state_el, "MHSP GDN state bytes")
+            fp32_b = _checked_hybrid_byte_len(
+                (state_el, 4), "MHSP expanded FP32 GDN state bytes"
+            )
+            expected_body += state_b
+            expanded_body += fp32_b
+    expected_body += ple_bytes + tok_hist_bytes + nextn_bytes
+    if expected_body != r.remaining:
+        raise MongrelKVValidationError(
+            f"MHSP payload body length {r.remaining} != expected {expected_body} (including tok_hist)"
+        )
+    expanded_total = (
+        envelope.header_bytes
+        + expected_rows * MHSP_LAYER_ROW_BYTES
+        + expanded_body
+        + ple_bytes
+        + tok_hist_bytes
+        + nextn_bytes
+    )
+    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+
+    kv_list: List[Optional[Tuple[bytes, bytes]]] = [None] * expected_rows
+    for idx, row in enumerate(rows):
+        if row.presence & MHSP_PRESENCE_KV:
+            k_b = r.take(kv_bytes, f"MHSP layer {idx} K")
+            v_b = r.take(kv_bytes, f"MHSP layer {idx} V")
+            kv_list[idx] = (k_b, v_b)
+
+    idx_list: List[Optional[Qwen4IndexerState]] = [None] * expected_rows
+    for idx, row in enumerate(rows):
+        if row.presence & MHSP_PRESENCE_INDEXER:
+            ring = r.f32_array(ring_el, f"MHSP layer {idx} indexer ring").reshape(
+                MHSP_INDEXER_RING_ENTRIES, header.idx_hd
+            )
+            pooled = r.f32_array(
+                row.n_pool * header.idx_hd, f"MHSP layer {idx} pooled keys"
+            ).reshape(row.n_pool, header.idx_hd)
+            idx_list[idx] = Qwen4IndexerState(ring=ring, pooled_keys=pooled)
+
+    gdn_list: List[Optional[Qwen4GdnState]] = [None] * expected_rows
+    gdn_c = header.gdn_c()
+    for idx, row in enumerate(rows):
+        if row.presence & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV):
+            conv = None
+            state = None
+            if row.presence & MHSP_PRESENCE_CONV:
+                conv = r.f32_array(conv_el, f"MHSP layer {idx} GDN conv").reshape(
+                    header.gdn_dconv - 1, gdn_c
+                )
+            if row.presence & MHSP_PRESENCE_GDN:
+                s_bytes = r.take(
+                    rquant.encoded_byte_len(state_el, f"MHSP layer {idx} GDN state"),
+                    f"MHSP layer {idx} GDN state",
+                )
+                state = dequantize_recurrent_state(
+                    s_bytes, state_el, rquant, f"MHSP layer {idx} GDN state"
+                ).reshape(header.gdn_nv, header.gdn_dv, header.gdn_dk)
+            gdn_list[idx] = Qwen4GdnState(conv_state=conv, state=state)
+
+    ple_conv = r.f32_array(ple_el, "MHSP PLE conv state").reshape(
+        header.ple_conv_k - 1, header.ple_ngram, header.hc, header.hidden
+    )
+    tok_raw = r.take(tok_hist_bytes, "MHSP tok_hist")
+    tok_hist = np.frombuffer(tok_raw, dtype="<i4").astype(np.int32, copy=True)
+    last_h_nextn = r.f32_array(nextn_el, "MHSP last_h_nextn").reshape(
+        header.hc, header.hidden
+    )
+    r.expect_end("MHSP payload")
+
+    layers = tuple(
+        Qwen4LayerState(
+            row=rows[i],
+            k_bytes=kv_list[i][0] if kv_list[i] is not None else None,
+            v_bytes=kv_list[i][1] if kv_list[i] is not None else None,
+            indexer=idx_list[i],
+            gdn=gdn_list[i],
+        )
+        for i in range(expected_rows)
+    )
+    page = Qwen4StatePage(
+        envelope=envelope,
+        header=header,
+        layers=layers,
+        ple_conv=ple_conv,
+        tok_hist=tok_hist,
+        last_h_nextn=last_h_nextn,
+    )
+    page.validate()
+    return page
+
+
+# --- Cascade 3 CHSP v1 / v2 ---
+
+
+@dataclass(frozen=True)
+class CascadeHeader:
+    hidden: int
+    n_mamba: int
+    n_attn: int
+    n_heads: int
+    n_kv_heads: int
+    head_dim: int
+    rope_dim: int
+    ssm_conv_kernel: int
+    ssm_inner_size: int
+    ssm_n_groups: int
+    ssm_state_size: int
+    ssm_n_heads: int
+    ssm_head_dim: int
+    kv_type: CascadeKvType
+    last_hidden_valid: int = 1
+    position_contract: bytes = b""
+    layer_pattern: bytes = b""
+
+    def conv_dim(self) -> int:
+        return self.ssm_inner_size + 2 * self.ssm_n_groups * self.ssm_state_size
+
+    def conv_elements(self) -> int:
+        if self.ssm_conv_kernel == 0:
+            raise MongrelKVValidationError("CHSP ssm_conv_kernel must be >= 1")
+        return _checked_hybrid_byte_len(
+            (self.ssm_conv_kernel - 1, self.conv_dim()), "CHSP conv elements"
+        )
+
+    def ssm_elements(self) -> int:
+        return _checked_hybrid_byte_len(
+            (self.ssm_n_heads, self.ssm_head_dim, self.ssm_state_size),
+            "CHSP SSM elements",
+        )
+
+    def attn_tensor_bytes(self, n_pos: int) -> int:
+        return _checked_hybrid_byte_len(
+            (n_pos, self.n_kv_heads, self.kv_type.head_bytes(self.head_dim)),
+            "CHSP attention tensor bytes",
+        )
+
+    def validate(self) -> None:
+        if self.last_hidden_valid != 1:
+            raise MongrelKVValidationError(
+                f"CHSP last_hidden_valid must be 1 (got {self.last_hidden_valid})"
+            )
+        if self.hidden <= 0 or self.head_dim <= 0 or self.n_kv_heads <= 0:
+            raise MongrelKVValidationError(
+                "CHSP hidden, head_dim, and n_kv_heads must be >= 1"
+            )
+        if self.n_mamba > 65536 or self.n_attn > 65536:
+            raise MongrelKVValidationError(
+                f"CHSP layer counts ({self.n_mamba}, {self.n_attn}) exceed 65536"
+            )
+        if (
+            self.rope_dim < 0
+            or self.rope_dim > self.head_dim
+            or (self.rope_dim % 2) != 0
+        ):
+            raise MongrelKVValidationError(
+                f"CHSP rope_dim ({self.rope_dim}) must be even and <= head_dim ({self.head_dim})"
+            )
+        if self.ssm_inner_size != self.ssm_n_heads * self.ssm_head_dim:
+            raise MongrelKVValidationError(
+                f"CHSP ssm_inner_size ({self.ssm_inner_size}) != ssm_n_heads * ssm_head_dim ({self.ssm_n_heads * self.ssm_head_dim})"
+            )
+        if len(self.position_contract) > 0xFFFF or len(self.layer_pattern) > 0xFFFF:
+            raise MongrelKVValidationError(
+                "CHSP position_contract / layer_pattern exceeds u16 length"
+            )
+        if any(b < 0x20 or b > 0x7E for b in self.position_contract):
+            raise MongrelKVValidationError(
+                "CHSP position_contract must contain only printable ASCII bytes"
+            )
+        if self.layer_pattern:
+            allowed_pat = frozenset(b"MA*E-")
+            if any(b not in allowed_pat for b in self.layer_pattern):
+                raise MongrelKVValidationError(
+                    f"CHSP layer_pattern contains unsupported characters: {self.layer_pattern!r}"
+                )
+            pat_m = self.layer_pattern.count(ord("M"))
+            pat_a = self.layer_pattern.count(ord("A")) + self.layer_pattern.count(
+                ord("*")
+            )
+            if pat_m != self.n_mamba or pat_a != self.n_attn:
+                raise MongrelKVValidationError(
+                    f"CHSP layer_pattern counts (M={pat_m}, A/*={pat_a}) != header (n_mamba={self.n_mamba}, n_attn={self.n_attn})"
+                )
+        self.kv_type.head_bytes(self.head_dim)
+        self.conv_elements()
+        self.ssm_elements()
+
+    def encode(self) -> bytes:
+        self.validate()
+        return (
+            struct.pack(
+                CHSP_FIXED_HEADER_FMT,
+                self.hidden,
+                self.n_mamba,
+                self.n_attn,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                self.rope_dim,
+                self.ssm_conv_kernel,
+                self.ssm_inner_size,
+                self.ssm_n_groups,
+                self.ssm_state_size,
+                self.ssm_n_heads,
+                self.ssm_head_dim,
+                int(self.kv_type),
+                self.last_hidden_valid,
+                len(self.position_contract),
+                len(self.layer_pattern),
+            )
+            + self.position_contract
+            + self.layer_pattern
+        )
+
+    @classmethod
+    def decode(cls, data: bytes) -> "CascadeHeader":
+        r = _BinaryReader(data)
+        vals = r.unpack(CHSP_FIXED_HEADER_FMT, "CHSP fixed header")
+        contract_len = vals[15]
+        pattern_len = vals[16]
+        position_contract = r.take(contract_len, "CHSP position_contract")
+        layer_pattern = r.take(pattern_len, "CHSP layer_pattern")
+        r.expect_end("CHSP family header")
+        hdr = cls(
+            hidden=vals[0],
+            n_mamba=vals[1],
+            n_attn=vals[2],
+            n_heads=vals[3],
+            n_kv_heads=vals[4],
+            head_dim=vals[5],
+            rope_dim=vals[6],
+            ssm_conv_kernel=vals[7],
+            ssm_inner_size=vals[8],
+            ssm_n_groups=vals[9],
+            ssm_state_size=vals[10],
+            ssm_n_heads=vals[11],
+            ssm_head_dim=vals[12],
+            kv_type=CascadeKvType.from_u8(vals[13]),
+            last_hidden_valid=vals[14],
+            position_contract=position_contract,
+            layer_pattern=layer_pattern,
+        )
+        hdr.validate()
+        return hdr
+
+
+@dataclass(frozen=True)
+class CascadeMambaLayer:
+    conv_state: np.ndarray  # [ssm_conv_kernel - 1, conv_dim] FP32
+    ssm_state: np.ndarray  # [ssm_n_heads, ssm_head_dim, ssm_state_size] FP32
+
+
+@dataclass(frozen=True)
+class CascadeAttnLayer:
+    k_bytes: bytes
+    v_bytes: bytes
+
+
+@dataclass(frozen=True)
+class CascadeStatePage:
+    """Validated CHSP v1/v2 page with Mamba-2 SSM state always restored to FP32."""
+
+    envelope: HybridEnvelope
+    header: CascadeHeader
+    mamba_layers: Tuple[CascadeMambaLayer, ...]
+    attn_layers: Tuple[CascadeAttnLayer, ...]
+    last_hidden: np.ndarray  # [hidden] FP32
+
+    @property
+    def magic(self) -> bytes:
+        return CHSP_MAGIC
+
+    @property
+    def recurrent_quant(self) -> HybridRecurrentQuant:
+        return self.envelope.recurrent_quant
+
+    def validate(self) -> None:
+        self.envelope.validate()
+        if self.envelope.magic != CHSP_MAGIC:
+            raise MongrelKVValidationError("CHSP envelope magic mismatch")
+        self.header.validate()
+        if len(self.mamba_layers) != self.header.n_mamba:
+            raise MongrelKVValidationError(
+                f"CHSP mamba layer count {len(self.mamba_layers)} != n_mamba {self.header.n_mamba}"
+            )
+        if len(self.attn_layers) != self.header.n_attn:
+            raise MongrelKVValidationError(
+                f"CHSP attn layer count {len(self.attn_layers)} != n_attn {self.header.n_attn}"
+            )
+        conv_el = self.header.conv_elements()
+        ssm_el = self.header.ssm_elements()
+        for idx, layer in enumerate(self.mamba_layers):
+            if layer.conv_state.size != conv_el:
+                raise MongrelKVValidationError(
+                    f"CHSP mamba layer {idx} conv length {layer.conv_state.size} != {conv_el}"
+                )
+            if layer.ssm_state.size != ssm_el:
+                raise MongrelKVValidationError(
+                    f"CHSP mamba layer {idx} ssm length {layer.ssm_state.size} != {ssm_el}"
+                )
+        n_pos = self.envelope.n_pos
+        tensor_bytes = self.header.attn_tensor_bytes(n_pos)
+        for idx, layer in enumerate(self.attn_layers):
+            if len(layer.k_bytes) != tensor_bytes or len(layer.v_bytes) != tensor_bytes:
+                raise MongrelKVValidationError(
+                    f"CHSP attn layer {idx} K/V length ({len(layer.k_bytes)}/{len(layer.v_bytes)}) != {tensor_bytes}"
+                )
+            decode_hybrid_kv_tensor(
+                layer.k_bytes,
+                self.header.kv_type,
+                (n_pos, self.header.n_kv_heads, self.header.head_dim),
+            )
+            decode_hybrid_kv_tensor(
+                layer.v_bytes,
+                self.header.kv_type,
+                (n_pos, self.header.n_kv_heads, self.header.head_dim),
+            )
+        if self.last_hidden.size != self.header.hidden:
+            raise MongrelKVValidationError(
+                f"CHSP last_hidden length {self.last_hidden.size} != hidden {self.header.hidden}"
+            )
+
+
+def encode_chsp(
+    page: CascadeStatePage,
+    quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
+) -> bytes:
+    """Serialize a validated `CascadeStatePage` to CHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
+    page.validate()
+    family_header = page.header.encode()
+    payload = bytearray()
+    for layer in page.mamba_layers:
+        payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
+        payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
+    for layer in page.attn_layers:
+        payload.extend(layer.k_bytes)
+        payload.extend(layer.v_bytes)
+    payload.extend(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
+
+    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
+    total = header_bytes + len(payload)
+    if total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"CHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+    conv_el = page.header.conv_elements()
+    ssm_el = page.header.ssm_elements()
+    expanded_mamba_layer = _checked_hybrid_byte_len(
+        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
+    )
+    expanded_total = (
+        header_bytes
+        + _checked_hybrid_byte_len(
+            (page.header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
+        )
+        + _checked_hybrid_byte_len(
+            (
+                page.header.n_attn,
+                2,
+                page.header.attn_tensor_bytes(page.envelope.n_pos),
+            ),
+            "CHSP expanded attn",
+        )
+        + _checked_hybrid_byte_len((page.header.hidden, 4), "CHSP last_hidden")
+    )
+    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+    env = HybridEnvelope(
+        magic=CHSP_MAGIC,
+        version=quant.wire_version,
+        flags=quant.wire_flags,
+        header_bytes=header_bytes,
+        payload_bytes=len(payload),
+        n_pos=page.envelope.n_pos,
+        tmax=page.envelope.tmax,
+        model_fingerprint=page.envelope.model_fingerprint,
+        tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+        adapter_fingerprint=page.envelope.adapter_fingerprint,
+        prefix_token_sha256=page.envelope.prefix_token_sha256,
+    )
+    return env.encode() + family_header + bytes(payload)
+
+
+def parse_chsp(blob: bytes) -> CascadeStatePage:
+    """Strictly parse a CHSP v1 or v2 page, restoring Mamba-2 SSM state once to FP32."""
+    data = bytes(blob)
+    if len(data) < 4 or data[:4] != CHSP_MAGIC:
+        raise MongrelKVValidationError(f"Expected CHSP magic, got {data[:4]!r}")
+    envelope = HybridEnvelope.decode(data)
+    rquant = envelope.recurrent_quant
+    family_header_bytes = data[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
+    payload_bytes = data[envelope.header_bytes :]
+    header = CascadeHeader.decode(family_header_bytes)
+
+    conv_el = header.conv_elements()
+    ssm_el = header.ssm_elements()
+    tensor_bytes = header.attn_tensor_bytes(envelope.n_pos)
+    conv_bytes = _checked_hybrid_byte_len((conv_el, 4), "CHSP conv bytes")
+    ssm_bytes = rquant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")
+    total_mamba_bytes = _checked_hybrid_byte_len(
+        (header.n_mamba, conv_bytes + ssm_bytes), "CHSP total mamba bytes"
+    )
+    total_attn_bytes = _checked_hybrid_byte_len(
+        (header.n_attn, 2, tensor_bytes), "CHSP total attn bytes"
+    )
+    last_hidden_bytes = _checked_hybrid_byte_len(
+        (header.hidden, 4), "CHSP last_hidden bytes"
+    )
+    expected_payload = total_mamba_bytes + total_attn_bytes + last_hidden_bytes
+    if expected_payload != len(payload_bytes):
+        raise MongrelKVValidationError(
+            f"CHSP payload length {len(payload_bytes)} does not match header geometry ({expected_payload} expected)"
+        )
+    expanded_mamba_layer = _checked_hybrid_byte_len(
+        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
+    )
+    expanded_total = (
+        envelope.header_bytes
+        + _checked_hybrid_byte_len(
+            (header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
+        )
+        + total_attn_bytes
+        + last_hidden_bytes
+    )
+    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+
+    r = _BinaryReader(payload_bytes)
+    conv_dim = header.conv_dim()
+    mamba_layers: List[CascadeMambaLayer] = []
+    for idx in range(header.n_mamba):
+        conv_state = r.f32_array(conv_el, f"CHSP mamba layer {idx} conv").reshape(
+            header.ssm_conv_kernel - 1, conv_dim
+        )
+        ssm_raw = r.take(ssm_bytes, f"CHSP mamba layer {idx} ssm")
+        ssm_state = dequantize_recurrent_state(
+            ssm_raw, ssm_el, rquant, f"CHSP mamba layer {idx} ssm"
+        ).reshape(header.ssm_n_heads, header.ssm_head_dim, header.ssm_state_size)
+        mamba_layers.append(
+            CascadeMambaLayer(conv_state=conv_state, ssm_state=ssm_state)
+        )
+    attn_layers: List[CascadeAttnLayer] = []
+    for idx in range(header.n_attn):
+        k_b = r.take(tensor_bytes, f"CHSP attn layer {idx} K")
+        v_b = r.take(tensor_bytes, f"CHSP attn layer {idx} V")
+        attn_layers.append(CascadeAttnLayer(k_bytes=k_b, v_bytes=v_b))
+    last_hidden = r.f32_array(header.hidden, "CHSP last_hidden")
+    r.expect_end("CHSP payload")
+
+    page = CascadeStatePage(
+        envelope=envelope,
+        header=header,
+        mamba_layers=tuple(mamba_layers),
+        attn_layers=tuple(attn_layers),
+        last_hidden=last_hidden,
+    )
+    page.validate()
+    return page
+
+
+ParsedPage = Union[MongrelKVPage, Qwen4StatePage, CascadeStatePage]
+
+
+def parse_mongrelkv_page(
+    blob: bytes,
+    *,
+    strict_bolt_geometry: bool = False,
+) -> ParsedPage:
+    """Dispatch on 4-byte wire magic (`MKKV`, `MHSP`, `CHSP`); unknown magic fails closed."""
+    data = bytes(blob)
+    if len(data) < 4:
+        raise MongrelKVValidationError(
+            f"MongrelKV page truncated before 4-byte magic ({len(data)} bytes)"
+        )
+    magic = data[:4]
+    if magic == MKKV_MAGIC:
+        return parse_mkkv(data, strict_bolt_geometry=strict_bolt_geometry)
+    if magic == MHSP_MAGIC:
+        return parse_mhsp(data)
+    if magic == CHSP_MAGIC:
+        return parse_chsp(data)
+    raise MongrelKVValidationError(
+        f"Unknown MongrelKV page magic {magic!r} (expected b'MKKV', b'MHSP', or b'CHSP')"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Security verification and file loader
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LoadedMongrelKVPage:
+    """A parsed, integrity-checked, and security-verified page with metadata."""
+
+    page: ParsedPage
+    sha256: str
+    crc32: int
+    nbytes: int
+    manifest: Optional[Dict[str, Any]] = None
+    source_path: Optional[Path] = None
+
+    @property
+    def system_prompt_sha256(self) -> Optional[str]:
+        if self.manifest is None:
+            return None
+        val = self.manifest.get("system_prompt_sha256")
+        return (
+            str(val).strip().lower() if isinstance(val, str) and val.strip() else None
+        )
+
+    @property
+    def captured_token_origin(self) -> int:
+        if not isinstance(self.manifest, Mapping):
+            return 0
+        raw = self.manifest.get("captured_token_origin")
+        if raw is None:
+            return 0
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise MongrelKVSecurityError(
+                f"manifest.captured_token_origin must be integer >= 0, got {raw!r}"
+            )
+        return raw
+
+    @property
+    def base_fingerprint(self) -> Optional[str]:
+        if isinstance(self.page, (Qwen4StatePage, CascadeStatePage)):
+            return self.page.envelope.model_fingerprint.hex()
+        if self.manifest is None:
+            return None
+        bf = self.manifest.get("base_fingerprint")
+        if isinstance(bf, Mapping):
+            vo = bf.get("vo_basis_sha256")
+            if isinstance(vo, str) and vo.strip():
+                return vo.strip().lower()
+        for key in ("base_fingerprint", "vo_basis_sha256", "model_fingerprint"):
+            val = self.manifest.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+        return None
+
+
+def canonical_manifest_signing_bytes(manifest: Mapping[str, Any]) -> bytes:
+    """Produce deterministic canonical UTF-8 JSON bytes for RFC 2104 HMAC-SHA256 signing."""
+    if not isinstance(manifest, Mapping):
+        raise MongrelKVSecurityError("Manifest must be a JSON object")
+    filtered = {k: v for k, v in manifest.items() if k != "manifest_hmac_hex"}
+    return json.dumps(
+        filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def sign_manifest_hmac(manifest: Mapping[str, Any], hmac_key: Union[bytes, str]) -> str:
+    """Compute canonical RFC 2104 HMAC-SHA256 hex tag over a manifest dict."""
+    key_bytes = (
+        hmac_key.encode("utf-8") if isinstance(hmac_key, str) else bytes(hmac_key)
+    )
+    if not key_bytes:
+        raise MongrelKVSecurityError("HMAC key must not be empty")
+    msg = canonical_manifest_signing_bytes(manifest)
+    return hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()
+
+
+def verify_manifest_hmac(
+    manifest: Mapping[str, Any], hmac_key: Union[bytes, str]
+) -> None:
+    """Verify RFC 2104 HMAC-SHA256 tag on a manifest dict in constant time (fail closed)."""
+    if not isinstance(manifest, Mapping):
+        raise MongrelKVSecurityError("Manifest must be a JSON object")
+    tag = manifest.get("manifest_hmac_hex")
+    if not isinstance(tag, str) or not tag.strip():
+        raise MongrelKVSecurityError(
+            "Manifest missing required manifest_hmac_hex under HMAC verification policy"
+        )
+    got_norm = _normalize_hex_digest(tag, "manifest.manifest_hmac_hex")
+    expected = sign_manifest_hmac(manifest, hmac_key)
+    if not hmac.compare_digest(got_norm, expected):
+        raise MongrelKVSecurityError("Manifest HMAC-SHA256 verification failed")
+
+
+_DISABLED_EFFORTS = frozenset({"none", "off"})
+_BUDGET_KEYS = (
+    "reasoning_max_tokens",
+    "reasoning_budget",
+    "thinking_budget",
+    "thinking_token_budget",
+    "thinking_budget_tokens",
+    "max_thinking_tokens",
+    "budget_tokens",
+)
+
+
+def enforce_mongrel_kv_thinking_disabled(
+    *,
+    chat_template_kwargs: Optional[Any] = None,
+    server_template_args: Optional[Any] = None,
+    body: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Fail closed on ANY thinking/reasoning/effort/budget/output_config/preserve_thinking control."""
+    merged: Dict[str, Any] = {}
+    for label, src in (
+        ("server chat_template_args", server_template_args),
+        ("chat_template_kwargs", chat_template_kwargs),
+    ):
+        if src is None:
+            continue
+        if not isinstance(src, Mapping):
+            raise MongrelKVCompatibilityError(f"{label} must be a JSON object")
+        merged.update(src)
+
+    def _check_mapping_controls(m: Mapping[str, Any], prefix: str) -> None:
+        et = m.get("enable_thinking")
+        if et is not None and et is not False:
+            raise MongrelKVCompatibilityError(
+                f"{prefix}enable_thinking must be false with MongrelKV pages (spec/SECURITY.md §2.3)"
+            )
+        pt = m.get("preserve_thinking")
+        if pt is not None and pt is not False:
+            raise MongrelKVCompatibilityError(
+                f"{prefix}preserve_thinking must be false with MongrelKV pages"
+            )
+        for ek in ("reasoning_effort", "effort"):
+            ev = m.get(ek)
+            if ev is not None and (
+                not isinstance(ev, str) or ev.strip().lower() not in _DISABLED_EFFORTS
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"{prefix}{ek} must be disabled with MongrelKV pages (got {ev!r})"
+                )
+        for bk in _BUDGET_KEYS:
+            if m.get(bk) is not None:
+                raise MongrelKVCompatibilityError(
+                    f"{prefix}{bk} is forbidden with MongrelKV pages"
+                )
+        bt = m.get("thinking")
+        if bt is not None and bt is not False:
+            if isinstance(bt, Mapping):
+                tt = bt.get("type")
+                if not isinstance(tt, str) or tt.strip().lower() != "disabled":
+                    raise MongrelKVCompatibilityError(
+                        f"{prefix}thinking mode is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+                    )
+                if bt.get("budget_tokens") is not None:
+                    raise MongrelKVCompatibilityError(
+                        f"{prefix}thinking.budget_tokens is forbidden with MongrelKV pages"
+                    )
+            else:
+                raise MongrelKVCompatibilityError(
+                    f"{prefix}thinking mode is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+                )
+        br = m.get("reasoning")
+        if br is not None and br is not False:
+            if isinstance(br, Mapping):
+                if not br:
+                    raise MongrelKVCompatibilityError(
+                        f"{prefix}Empty reasoning object is forbidden with MongrelKV pages"
+                    )
+                if br.get("enabled") not in (None, False):
+                    raise MongrelKVCompatibilityError(
+                        f"{prefix}reasoning.enabled must be false with MongrelKV pages"
+                    )
+                reff = br.get("effort")
+                if reff is not None and (
+                    not isinstance(reff, str)
+                    or reff.strip().lower() not in _DISABLED_EFFORTS
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"{prefix}reasoning.effort must be disabled with MongrelKV pages (got {reff!r})"
+                    )
+                if (
+                    br.get("max_tokens") is not None
+                    or br.get("budget_tokens") is not None
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"{prefix}reasoning token budgets are forbidden with MongrelKV pages"
+                    )
+            else:
+                raise MongrelKVCompatibilityError(
+                    f"{prefix}reasoning mode is forbidden with MongrelKV pages"
+                )
+        oc = m.get("output_config")
+        if isinstance(oc, Mapping):
+            oc_eff = oc.get("effort")
+            if oc_eff is not None and (
+                not isinstance(oc_eff, str)
+                or oc_eff.strip().lower() not in _DISABLED_EFFORTS
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"{prefix}output_config.effort must be disabled with MongrelKV pages (got {oc_eff!r})"
+                )
+
+    _check_mapping_controls(merged, "chat_template.")
+    if isinstance(body, Mapping):
+        _check_mapping_controls(body, "")
+
+    merged["enable_thinking"] = False
+    return merged
+
+
+def verify_page_security(
+    raw_blob: bytes,
+    page: ParsedPage,
+    *,
+    manifest: Optional[Mapping[str, Any]] = None,
+    raw_sidecar_bytes: Optional[bytes] = None,
+    expected_crc32: Optional[Union[int, str]] = None,
+    expected_sha256: Optional[str] = None,
+    expected_system_prompt_sha256: Optional[str] = None,
+    expected_base_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_tokenizer_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_adapter_fingerprint: Optional[Union[str, bytes]] = None,
+    hmac_key: Optional[Union[bytes, str]] = None,
+) -> Tuple[str, int]:
+    """Enforce fail-closed CRC32, SHA-256, HMAC, manifest, system_prompt, and fingerprint checks."""
+    blob_sha256 = compute_sha256_hex(raw_blob)
+    blob_crc32 = compute_crc32(raw_blob)
+
+    if expected_crc32 is not None:
+        verify_crc32(raw_blob, expected_crc32)
+    if hmac_key is not None and manifest is None:
+        raise MongrelKVSecurityError(
+            "HMAC verification policy requires a companion sidecar manifest"
+        )
+    if expected_sha256 is not None:
+        want_sha = _normalize_hex_digest(expected_sha256, "expected_sha256")
+        if not hmac.compare_digest(blob_sha256, want_sha):
+            raise MongrelKVIntegrityError("MongrelKV payload SHA-256 mismatch")
+
+    if manifest is not None:
+        if not isinstance(manifest, Mapping):
+            raise MongrelKVSecurityError("MongrelKV manifest must be a JSON object")
+        if hmac_key is not None:
+            verify_manifest_hmac(manifest, hmac_key)
+        if "enable_thinking" in manifest:
+            et = manifest["enable_thinking"]
+            if et is not None and et is not False:
+                raise MongrelKVSecurityError(
+                    f"MongrelKV manifest enable_thinking must be false or null, got {et!r}"
+                )
+        if isinstance(manifest.get("base_fingerprint"), Mapping):
+            bf = manifest["base_fingerprint"]
+            if "is_oscar_rv_folded" in bf and bf["is_oscar_rv_folded"] is not None:
+                if not isinstance(bf["is_oscar_rv_folded"], bool):
+                    raise MongrelKVSecurityError(
+                        "manifest.base_fingerprint.is_oscar_rv_folded must be boolean"
+                    )
+            if "schema" in bf and bf["schema"] is not None:
+                if bf["schema"] not in (
+                    BASE_FINGERPRINT_SCHEMA_V1,
+                    BASE_FINGERPRINT_SCHEMA_V2,
+                ):
+                    raise MongrelKVSecurityError(
+                        f"Unsupported base_fingerprint schema {bf['schema']!r}"
+                    )
+        for crc_key in ("payload_crc32", "crc32"):
+            if manifest.get(crc_key) is not None:
+                verify_crc32(raw_blob, manifest[crc_key])
+        for sha_key in ("payload_sha256", "sha256"):
+            if manifest.get(sha_key) is not None:
+                want_msha = _normalize_hex_digest(manifest[sha_key], sha_key)
+                if not hmac.compare_digest(blob_sha256, want_msha):
+                    raise MongrelKVIntegrityError(
+                        f"MongrelKV manifest {sha_key} mismatch"
+                    )
+        if hmac_key is not None:
+            if manifest.get("content_hash") is None or manifest.get("checksum") is None:
+                raise MongrelKVSecurityError(
+                    "HMAC-verified manifest must declare both content_hash and checksum"
+                )
+            if raw_sidecar_bytes is None:
+                raise MongrelKVIntegrityError(
+                    "HMAC-verified manifest requires sibling .raw sidecar for combined checksum binding"
+                )
+        if raw_sidecar_bytes is not None and manifest.get("content_hash") is not None:
+            want_raw = _normalize_hex_digest(
+                manifest["content_hash"], "manifest.content_hash"
+            )
+            if not hmac.compare_digest(compute_sha256_hex(raw_sidecar_bytes), want_raw):
+                raise MongrelKVIntegrityError(
+                    "MongrelKV sibling .raw content_hash mismatch"
+                )
+        if manifest.get("checksum") is not None:
+            want_chk = _normalize_hex_digest(manifest["checksum"], "manifest.checksum")
+            if raw_sidecar_bytes is None:
+                raise MongrelKVIntegrityError(
+                    "MongrelKV manifest declares combined checksum but sibling .raw payload is missing"
+                )
+            got_chk = compute_combined_page_checksum(raw_sidecar_bytes, raw_blob)
+            if not hmac.compare_digest(got_chk, want_chk):
+                raise MongrelKVIntegrityError(
+                    "MongrelKV manifest combined checksum mismatch"
+                )
+        if isinstance(page, MongrelKVPage):
+            if manifest.get("representation_kind") is not None:
+                if manifest["representation_kind"] != "mongrel_kv":
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV manifest representation_kind {manifest['representation_kind']!r} != 'mongrel_kv'"
+                    )
+            if manifest.get("scope") is not None:
+                if manifest["scope"] != page.scope:
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV manifest scope {manifest['scope']!r} != {page.scope!r}"
+                    )
+            if manifest.get("layer_set") is not None:
+                raw_ls = manifest["layer_set"]
+                if not isinstance(raw_ls, list) or any(
+                    isinstance(x, bool) or not isinstance(x, int) for x in raw_ls
+                ):
+                    raise MongrelKVSecurityError(
+                        "MongrelKV manifest layer_set must be a list of integers"
+                    )
+                if tuple(raw_ls) != page.layer_ids:
+                    raise MongrelKVSecurityError(
+                        "MongrelKV manifest layer_set does not match binary payload"
+                    )
+            if page.is_mixed_v2:
+                exp_quant, exp_dtype = "mixed_v2", "mixed_v2"
+            elif page.page_quant == KvQuantKind.BF16:
+                exp_quant, exp_dtype = "none", "bf16"
+            elif page.page_quant == KvQuantKind.INT8_G32:
+                exp_quant, exp_dtype = "int8_g32", "int8"
+            else:
+                exp_quant, exp_dtype = "int4_g32", "int4"
+            if manifest.get("quantization") is not None:
+                if manifest["quantization"] != exp_quant:
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV manifest quantization {manifest['quantization']!r} != {exp_quant!r}"
+                    )
+            if manifest.get("dtype") is not None:
+                if manifest["dtype"] != exp_dtype:
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV manifest dtype {manifest['dtype']!r} != {exp_dtype!r}"
+                    )
+            if manifest.get("shape") is not None:
+                exp_shape = [len(page.layers), page.n_tokens, page.n_kv_heads]
+                raw_shape = manifest["shape"]
+                if (
+                    not isinstance(raw_shape, list)
+                    or any(
+                        isinstance(x, bool) or not isinstance(x, int) for x in raw_shape
+                    )
+                    or raw_shape != exp_shape
+                ):
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV manifest shape {raw_shape!r} != {exp_shape!r}"
+                    )
+        elif isinstance(page, (Qwen4StatePage, CascadeStatePage)):
+            exp_family = "qwen4" if isinstance(page, Qwen4StatePage) else "cascade"
+            exp_rep = (
+                "qwen4_hybrid_state"
+                if isinstance(page, Qwen4StatePage)
+                else "cascade_hybrid_state"
+            )
+            if manifest.get("family") is not None and manifest["family"] != exp_family:
+                raise MongrelKVSecurityError(
+                    f"Hybrid manifest family {manifest['family']!r} != {exp_family!r}"
+                )
+            if (
+                manifest.get("representation_kind") is not None
+                and manifest["representation_kind"] != exp_rep
+            ):
+                raise MongrelKVSecurityError(
+                    f"Hybrid manifest representation_kind {manifest['representation_kind']!r} != {exp_rep!r}"
+                )
+            if manifest.get("n_pos") is not None:
+                m_npos = manifest["n_pos"]
+                if (
+                    isinstance(m_npos, bool)
+                    or not isinstance(m_npos, int)
+                    or m_npos != page.envelope.n_pos
+                ):
+                    raise MongrelKVSecurityError(
+                        f"Hybrid manifest n_pos {m_npos!r} != envelope {page.envelope.n_pos}"
+                    )
+            if manifest.get("tmax") is not None:
+                m_tmax = manifest["tmax"]
+                if (
+                    isinstance(m_tmax, bool)
+                    or not isinstance(m_tmax, int)
+                    or m_tmax != page.envelope.tmax
+                ):
+                    raise MongrelKVSecurityError(
+                        f"Hybrid manifest tmax {m_tmax!r} != envelope {page.envelope.tmax}"
+                    )
+            if manifest.get("prefix_token_sha256") is not None:
+                want_pt = _normalize_hex_digest(
+                    manifest["prefix_token_sha256"], "manifest.prefix_token_sha256"
+                )
+                if not hmac.compare_digest(
+                    page.envelope.prefix_token_sha256.hex(), want_pt
+                ):
+                    raise MongrelKVSecurityError(
+                        "Hybrid manifest prefix_token_sha256 does not match envelope"
+                    )
+
+    if expected_system_prompt_sha256 is not None:
+        want_sys = _normalize_hex_digest(
+            expected_system_prompt_sha256, "expected_system_prompt_sha256"
+        )
+        got_sys = (
+            manifest.get("system_prompt_sha256")
+            if isinstance(manifest, Mapping)
+            else None
+        )
+        if not isinstance(got_sys, str) or not got_sys.strip():
+            raise MongrelKVSecurityError(
+                "MongrelKV page missing required system_prompt_sha256 in manifest"
+            )
+        got_sys_norm = _normalize_hex_digest(got_sys, "manifest.system_prompt_sha256")
+        if not hmac.compare_digest(got_sys_norm, want_sys):
+            raise MongrelKVSecurityError("MongrelKV system_prompt_sha256 mismatch")
+
+    if expected_base_fingerprint is not None:
+        want_base = _normalize_fingerprint_value(
+            expected_base_fingerprint, "expected_base_fingerprint"
+        )
+        checked = False
+        if isinstance(page, (Qwen4StatePage, CascadeStatePage)):
+            page.envelope.verify_fingerprints(expected_model=want_base)
+            checked = True
+        if isinstance(manifest, Mapping):
+            explicit_vals: List[Tuple[str, str]] = []
+            bf = manifest.get("base_fingerprint")
+            if isinstance(bf, Mapping):
+                vo = bf.get("vo_basis_sha256")
+                if isinstance(vo, str) and vo.strip():
+                    explicit_vals.append(("base_fingerprint.vo_basis_sha256", vo))
+            elif isinstance(bf, str) and bf.strip():
+                explicit_vals.append(("base_fingerprint", bf))
+            if (
+                isinstance(manifest.get("vo_basis_sha256"), str)
+                and manifest["vo_basis_sha256"].strip()
+            ):
+                explicit_vals.append(("vo_basis_sha256", manifest["vo_basis_sha256"]))
+            vals_to_check = explicit_vals or (
+                [("model_fingerprint", manifest["model_fingerprint"])]
+                if isinstance(manifest.get("model_fingerprint"), str)
+                and manifest["model_fingerprint"].strip()
+                else []
+            )
+            for key, raw_v in vals_to_check:
+                got_norm = _normalize_fingerprint_value(raw_v, f"manifest.{key}")
+                if not hmac.compare_digest(got_norm, want_base):
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV {key} does not match expected base_fingerprint"
+                    )
+                checked = True
+        if not checked:
+            raise MongrelKVSecurityError(
+                "MongrelKV page missing base/model fingerprint required by verification policy"
+            )
+
+    if expected_tokenizer_fingerprint is not None:
+        want_tok = _normalize_fingerprint_value(
+            expected_tokenizer_fingerprint, "expected_tokenizer_fingerprint"
+        )
+        checked_tok = False
+        if isinstance(page, (Qwen4StatePage, CascadeStatePage)):
+            page.envelope.verify_fingerprints(
+                expected_model=None, expected_tokenizer=want_tok
+            )
+            checked_tok = True
+        if isinstance(manifest, Mapping) and manifest.get("tokenizer_fingerprint"):
+            got_tok = _normalize_fingerprint_value(
+                manifest["tokenizer_fingerprint"], "manifest.tokenizer_fingerprint"
+            )
+            if not hmac.compare_digest(got_tok, want_tok):
+                raise MongrelKVSecurityError("MongrelKV tokenizer_fingerprint mismatch")
+            checked_tok = True
+        if not checked_tok:
+            raise MongrelKVSecurityError(
+                "MongrelKV page missing tokenizer_fingerprint required by verification policy"
+            )
+
+    if expected_adapter_fingerprint is not None:
+        want_adp = _normalize_fingerprint_value(
+            expected_adapter_fingerprint, "expected_adapter_fingerprint"
+        )
+        checked_adp = False
+        if isinstance(page, (Qwen4StatePage, CascadeStatePage)):
+            page.envelope.verify_fingerprints(
+                expected_model=None, expected_adapter=want_adp
+            )
+            checked_adp = True
+        if isinstance(manifest, Mapping) and manifest.get("adapter_fingerprint"):
+            got_adp = _normalize_fingerprint_value(
+                manifest["adapter_fingerprint"], "manifest.adapter_fingerprint"
+            )
+            if not hmac.compare_digest(got_adp, want_adp):
+                raise MongrelKVSecurityError("MongrelKV adapter_fingerprint mismatch")
+            checked_adp = True
+        if not checked_adp:
+            raise MongrelKVSecurityError(
+                "MongrelKV page missing adapter_fingerprint required by verification policy"
+            )
+
+    return blob_sha256, blob_crc32
+
+
+def _discover_sidecar_manifest(
+    page_path: Path,
+) -> Tuple[Optional[Path], Optional[Path]]:
+    candidates = [
+        page_path.with_suffix(".manifest.json"),
+        Path(f"{page_path}.manifest.json"),
+    ]
+    manifest_path = next((p for p in candidates if p.is_file()), None)
+    raw_path = page_path.with_suffix(".raw")
+    return manifest_path, (raw_path if raw_path.is_file() else None)
+
+
+def load_mongrelkv_page(
+    path: Union[str, Path],
+    *,
+    allowed_dir: Optional[Union[str, Path]] = None,
+    manifest_path: Optional[Union[str, Path]] = None,
+    expected_crc32: Optional[Union[int, str]] = None,
+    expected_sha256: Optional[str] = None,
+    expected_system_prompt_sha256: Optional[str] = None,
+    expected_base_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_tokenizer_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_adapter_fingerprint: Optional[Union[str, bytes]] = None,
+    hmac_key: Optional[Union[bytes, str]] = None,
+    strict_bolt_geometry: bool = False,
+) -> LoadedMongrelKVPage:
+    """Load, parse, and verify a MongrelKV (`.mkkv`, `MHSP`, or `CHSP`) page from disk.
+
+    When `allowed_dir` is provided, opens the parent directory ONCE via component-wise
+    `O_NOFOLLOW | O_DIRECTORY` and reads the page, `.manifest.json`, and `.raw` sidecars
+    from that single pinned `dir_fd` (eliminating root/intermediate directory TOCTOU).
+    """
+    manifest_obj: Optional[Dict[str, Any]] = None
+    raw_sidecar_bytes: Optional[bytes] = None
+    if allowed_dir is not None and manifest_path is None:
+        dir_fd, leaf = _open_confined_parent_dirfd(str(path), allowed_dir)
+        try:
+            raw_blob = _read_confined_leaf_fd(
+                dir_fd, leaf, MAX_MONGREL_KV_BLOB_BYTES, optional=False
+            )
+            assert raw_blob is not None
+            stem = (
+                leaf[: leaf.rfind(".")] if "." in leaf and leaf.rfind(".") > 0 else leaf
+            )
+            raw_manifest = _read_confined_leaf_fd(
+                dir_fd, f"{stem}.manifest.json", 4 * 1024 * 1024, optional=True
+            )
+            if (
+                raw_manifest is None
+                and f"{leaf}.manifest.json" != f"{stem}.manifest.json"
+            ):
+                raw_manifest = _read_confined_leaf_fd(
+                    dir_fd, f"{leaf}.manifest.json", 4 * 1024 * 1024, optional=True
+                )
+            if raw_manifest is not None:
+                try:
+                    manifest_obj = json.loads(raw_manifest.decode("utf-8"))
+                except Exception as exc:
+                    raise MongrelKVSecurityError(
+                        f"Malformed sidecar manifest for {leaf}: {exc}"
+                    ) from exc
+            raw_sidecar_bytes = _read_confined_leaf_fd(
+                dir_fd, f"{stem}.raw", MAX_MONGREL_KV_BLOB_BYTES, optional=True
+            )
+        finally:
+            os.close(dir_fd)
+        resolved = Path(allowed_dir).resolve(strict=True) / Path(str(path))
+    else:
+        if allowed_dir is not None:
+            resolved = resolve_mongrelkv_page_path(str(path), allowed_dir)
+        else:
+            try:
+                resolved = Path(path).resolve(strict=True)
+            except OSError as exc:
+                raise MongrelKVValidationError(
+                    f"MongrelKV page not found: {path}"
+                ) from exc
+        raw_blob = _read_bounded_regular_file(resolved, MAX_MONGREL_KV_BLOB_BYTES)
+        mpath: Optional[Path] = (
+            Path(manifest_path) if manifest_path is not None else None
+        )
+        rpath: Optional[Path] = None
+        if mpath is None:
+            mpath, rpath = _discover_sidecar_manifest(resolved)
+        else:
+            rpath = resolved.with_suffix(".raw")
+            if not rpath.is_file():
+                rpath = None
+        if mpath is not None:
+            try:
+                mpath_resolved = mpath.resolve(strict=True)
+            except OSError as exc:
+                raise MongrelKVSecurityError(
+                    f"Sidecar manifest not found: {mpath}"
+                ) from exc
+            if allowed_dir is not None:
+                allowed_root = Path(allowed_dir).resolve(strict=True)
+                if not mpath_resolved.is_relative_to(allowed_root):
+                    raise MongrelKVSecurityError(
+                        "Sidecar manifest path escapes allowed MongrelKV directory"
+                    )
+            raw_manifest = _read_bounded_regular_file(mpath_resolved, 4 * 1024 * 1024)
+            try:
+                manifest_obj = json.loads(raw_manifest.decode("utf-8"))
+            except Exception as exc:
+                raise MongrelKVSecurityError(
+                    f"Malformed sidecar manifest {mpath}: {exc}"
+                ) from exc
+        if rpath is not None:
+            try:
+                rpath_resolved = rpath.resolve(strict=True)
+            except OSError as exc:
+                raise MongrelKVSecurityError(
+                    f"Sidecar .raw file not found: {rpath}"
+                ) from exc
+            if allowed_dir is not None:
+                allowed_root = Path(allowed_dir).resolve(strict=True)
+                if not rpath_resolved.is_relative_to(allowed_root):
+                    raise MongrelKVSecurityError(
+                        "Sidecar .raw path escapes allowed MongrelKV directory"
+                    )
+            raw_sidecar_bytes = _read_bounded_regular_file(
+                rpath_resolved, MAX_MONGREL_KV_BLOB_BYTES
+            )
+
+    page = parse_mongrelkv_page(raw_blob, strict_bolt_geometry=strict_bolt_geometry)
+    blob_sha256, blob_crc32 = verify_page_security(
+        raw_blob,
+        page,
+        manifest=manifest_obj,
+        raw_sidecar_bytes=raw_sidecar_bytes,
+        expected_crc32=expected_crc32,
+        expected_sha256=expected_sha256,
+        expected_system_prompt_sha256=expected_system_prompt_sha256,
+        expected_base_fingerprint=expected_base_fingerprint,
+        expected_tokenizer_fingerprint=expected_tokenizer_fingerprint,
+        expected_adapter_fingerprint=expected_adapter_fingerprint,
+        hmac_key=hmac_key,
+    )
+    return LoadedMongrelKVPage(
+        page=page,
+        sha256=blob_sha256,
+        crc32=blob_crc32,
+        nbytes=len(raw_blob),
+        manifest=manifest_obj,
+        source_path=resolved,
+    )
+
+
+# ---------------------------------------------------------------------------
+# RoPE position rebasing (exact FP64 -> FP32 parity with Mindfall & MLX)
+# ---------------------------------------------------------------------------
+
+
+def rebase_partial_rope_keys(
+    keys: np.ndarray,
+    *,
+    delta_pos: int,
+    rope_dim: int,
+    rope_base: float = 1_000_000.0,
+    rope_type: str = "proportional",
+    factor: float = 1.0,
+    freq_scale: Optional[float] = None,
+    has_k_norm_after_rope: bool = False,
+    ext_factor: float = 0.0,
+) -> np.ndarray:
+    """Apply exact FP64 RoPE position delta rotation to keys of shape `[..., head_dim]`.
+
+    Supports Gemma4 proportional split-half RoPE (`rope_type='proportional'`, pairing
+    `(j, j + head_dim // 2)` for `j in 0..(rope_dim // 2)` with full `head_dim`
+    denominator), standard NEOX (`rope_type='neox'`, pairing `(j, j + rope_dim // 2)`
+    with `rope_dim` denominator), and interleaved (`rope_type='traditional'`).
+    """
+    if isinstance(delta_pos, bool) or not isinstance(delta_pos, int):
+        raise MongrelKVValidationError(
+            f"RoPE rebase delta_pos must be an integer, got {delta_pos!r}"
+        )
+    if abs(delta_pos) > (1 << 53) - 1:
+        raise MongrelKVValidationError(
+            f"RoPE rebase |delta_pos| ({abs(delta_pos)}) exceeds 2^53 - 1 FP64 exactness bound"
+        )
+    arr = np.ascontiguousarray(keys, dtype=np.float32)
+    if arr.ndim < 1:
+        raise MongrelKVValidationError(
+            "RoPE rebase keys must have at least 1 dimension"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise MongrelKVValidationError(
+            "RoPE rebase input keys contain non-finite value"
+        )
+    if delta_pos != 0 and has_k_norm_after_rope:
+        raise MongrelKVCompatibilityError(
+            "Non-zero RoPE delta is unsupported for models applying K-norm after RoPE"
+        )
+    if delta_pos != 0 and (not math.isfinite(ext_factor) or ext_factor != 0.0):
+        raise MongrelKVCompatibilityError(
+            f"Non-zero RoPE delta is unsupported for YaRN ext_factor={ext_factor!r}"
+        )
+    head_dim = int(arr.shape[-1])
+    if head_dim <= 0 or head_dim % 2 != 0 or head_dim > MAX_HEAD_DIM:
+        raise MongrelKVValidationError(f"Invalid head_dim {head_dim} for RoPE rebase")
+    if rope_dim < 0 or rope_dim % 2 != 0 or rope_dim > head_dim:
+        raise MongrelKVValidationError(
+            f"Invalid rope_dim {rope_dim} for head_dim {head_dim}"
+        )
+    if not math.isfinite(rope_base) or rope_base <= 1.0:
+        raise MongrelKVValidationError(f"Invalid rope_base {rope_base}")
+    if freq_scale is not None:
+        if not math.isfinite(freq_scale) or freq_scale <= 0.0:
+            raise MongrelKVValidationError(f"Invalid RoPE freq_scale {freq_scale}")
+        eff_scale = float(freq_scale)
+    else:
+        if not math.isfinite(factor) or factor <= 0.0:
+            raise MongrelKVValidationError(f"Invalid RoPE scaling factor {factor}")
+        eff_scale = 1.0 / float(factor)
+    norm_rope_type = {
+        "proportional": "proportional",
+        "gemma4_proportional": "proportional",
+        "neox": "neox",
+        "traditional": "traditional",
+        "norm": "traditional",
+        "interleaved": "traditional",
+        "none": "none",
+        "nope": "none",
+    }.get(str(rope_type).strip().lower())
+    if norm_rope_type is None:
+        raise MongrelKVCompatibilityError(
+            f"Unsupported rope_type {rope_type!r} for RoPE rebasing"
+        )
+    if norm_rope_type == "none":
+        return arr.copy()
+    if delta_pos == 0 or rope_dim == 0 or arr.size == 0:
+        return arr.copy()
+
+    pairs = rope_dim // 2
+    j = np.arange(pairs, dtype=np.float64)
+    denom = float(head_dim if norm_rope_type == "proportional" else rope_dim)
+    theta = float(delta_pos) * (float(rope_base) ** (-2.0 * j / denom)) * eff_scale
+    cos_t = np.cos(theta)
+    sin_t = np.sin(theta)
+
+    out = arr.copy()
+    if norm_rope_type == "proportional":
+        half = head_dim // 2
+        x0 = out[..., :pairs].astype(np.float64)
+        x1 = out[..., half : half + pairs].astype(np.float64)
+        y0 = (x0 * cos_t - x1 * sin_t).astype(np.float32)
+        y1 = (x0 * sin_t + x1 * cos_t).astype(np.float32)
+        out[..., :pairs] = y0
+        out[..., half : half + pairs] = y1
+    elif norm_rope_type == "neox":
+        x0 = out[..., :pairs].astype(np.float64)
+        x1 = out[..., pairs:rope_dim].astype(np.float64)
+        y0 = (x0 * cos_t - x1 * sin_t).astype(np.float32)
+        y1 = (x0 * sin_t + x1 * cos_t).astype(np.float32)
+        out[..., :pairs] = y0
+        out[..., pairs:rope_dim] = y1
+    else:
+        x0 = out[..., 0:rope_dim:2].astype(np.float64)
+        x1 = out[..., 1:rope_dim:2].astype(np.float64)
+        y0 = (x0 * cos_t - x1 * sin_t).astype(np.float32)
+        y1 = (x0 * sin_t + x1 * cos_t).astype(np.float32)
+        out[..., 0:rope_dim:2] = y0
+        out[..., 1:rope_dim:2] = y1
+
+    if not np.all(np.isfinite(out)):
+        raise MongrelKVValidationError("RoPE rebase produced non-finite keys")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Native mlx_lm cache hydration
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MongrelKVHydrationResult:
+    """Summary returned after hydrating a MongrelKV / MHSP / CHSP page into mlx_lm caches."""
+
+    format: str
+    n_tokens: int
+    pos_offset: int
+    populated_layers: Tuple[int, ...]
+    untouched_swa_layers: Tuple[int, ...] = ()
+    recurrent_layers: Tuple[int, ...] = ()
+    mtp_kv_present: bool = False
+    last_hidden: Optional[mx.array] = None
+    last_h_nextn: Optional[mx.array] = None
+    extra_metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MongrelKVCapabilities:
+    """Dynamic MongrelKV + Hybrid capability summary for a loaded MLX model."""
+
+    arch_family: str
+    model_type: str
+    supports_mkkv: bool
+    supports_mhsp: bool
+    supports_chsp: bool
+    supports_inject: bool
+    supports_extract: bool
+    is_looped: bool
+    concrete_layers: int
+    global_layers: Tuple[int, ...] = ()
+    swa_layers: Tuple[int, ...] = ()
+    gdn_layers: Tuple[int, ...] = ()
+    mamba2_layers: Tuple[int, ...] = ()
+    ple_layer_index: Optional[int] = None
+    supported_mkkv_scopes: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "arch_family": self.arch_family,
+            "model_type": self.model_type,
+            "supports_mkkv": self.supports_mkkv,
+            "supports_mhsp": self.supports_mhsp,
+            "supports_chsp": self.supports_chsp,
+            "supports_inject": self.supports_inject,
+            "supports_extract": self.supports_extract,
+            "is_looped": self.is_looped,
+            "concrete_layers": self.concrete_layers,
+            "global_layers": list(self.global_layers),
+            "swa_layers": list(self.swa_layers),
+            "gdn_layers": list(self.gdn_layers),
+            "mamba2_layers": list(self.mamba2_layers),
+            "ple_layer_index": self.ple_layer_index,
+            "supported_mkkv_scopes": list(self.supported_mkkv_scopes),
+        }
+
+
+def _is_looped_model(model: Optional[Any]) -> bool:
+    if model is None:
+        return False
+    candidates = [model]
+    args = getattr(model, "args", None)
+    if args is not None:
+        candidates.append(args)
+        for sub in ("text", "text_config"):
+            nested = getattr(args, sub, None)
+            if nested is not None:
+                candidates.append(nested)
+    for obj in candidates:
+        for attr in ("is_looped", "looped"):
+            if getattr(obj, attr, False) is True:
+                return True
+        for attr in (
+            "loop_count",
+            "num_loops",
+            "recurrent_depth",
+            "num_recurrent_steps",
+        ):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                return True
+        loop_obj = getattr(obj, "loop", None)
+        if loop_obj is not None and getattr(loop_obj, "active", False) is True:
+            return True
+    return False
+
+
+def _resolve_model_layers(model: Any) -> Optional[Sequence[Any]]:
+    layers = getattr(model, "layers", None)
+    if layers is not None:
+        return layers
+    for attr in ("model", "backbone"):
+        sub = getattr(model, attr, None)
+        if sub is not None and getattr(sub, "layers", None) is not None:
+            return sub.layers
+    return None
+
+
+def _concrete_layer_count(model: Any, model_layers: Sequence[Any]) -> int:
+    total = len(model_layers)
+    args = getattr(model, "args", None)
+    text_args = (
+        getattr(args, "text", None) or getattr(args, "text_config", None) or args
+    )
+    shared = (
+        getattr(text_args, "num_kv_shared_layers", 0) if text_args is not None else 0
+    )
+    if isinstance(shared, int) and 0 < shared < total:
+        return total - shared
+    return total
+
+
+def _classify_model_layer(ml: Any) -> str:
+    bt = getattr(ml, "block_type", None)
+    if bt == "m":
+        return "mamba2"
+    if bt in ("*", "a"):
+        return "full_attention"
+    if bt in ("e", "-"):
+        return "other"
+    ltype = getattr(ml, "layer_type", None)
+    if ltype == "linear_attention" or getattr(ml, "linear_attn", None) is not None:
+        return "gdn"
+    if getattr(ml, "mamba", None) is not None:
+        return "mamba2"
+    if ltype == "sliding_attention":
+        return "sliding_attention"
+    if ltype == "full_attention":
+        return "full_attention"
+    attn = getattr(ml, "self_attn", None) or getattr(ml, "mixer", None)
+    if attn is None:
+        return "other"
+    if not hasattr(attn, "n_kv_heads") and not hasattr(attn, "num_key_value_heads"):
+        return "mamba2"
+    if getattr(attn, "is_sliding", False):
+        return "sliding_attention"
+    return "full_attention"
+
+
+def describe_mongrelkv_capabilities(model: Optional[Any]) -> MongrelKVCapabilities:
+    """Dynamically inspect a loaded MLX model's MongrelKV + Hybrid capabilities (zero MLX ops)."""
+    model_type = str(
+        getattr(model, "model_type", "")
+        or getattr(getattr(model, "args", None), "model_type", "")
+        or ""
+    )
+    layers = _resolve_model_layers(model) if model is not None else None
+    if not layers:
+        return MongrelKVCapabilities(
+            arch_family="unsupported",
+            model_type=model_type,
+            supports_mkkv=False,
+            supports_mhsp=False,
+            supports_chsp=False,
+            supports_inject=False,
+            supports_extract=False,
+            is_looped=False,
+            concrete_layers=0,
+        )
+    looped = _is_looped_model(model)
+    concrete = _concrete_layer_count(model, layers)
+    global_ids: List[int] = []
+    swa_ids: List[int] = []
+    gdn_ids: List[int] = []
+    mamba_ids: List[int] = []
+    ple_idx: Optional[int] = None
+    for i in range(concrete):
+        ml = layers[i]
+        kind = _classify_model_layer(ml)
+        if kind == "full_attention":
+            global_ids.append(i)
+        elif kind == "sliding_attention":
+            swa_ids.append(i)
+        elif kind == "gdn":
+            gdn_ids.append(i)
+        elif kind == "mamba2":
+            mamba_ids.append(i)
+        if getattr(ml, "ple", None) is not None and ple_idx is None:
+            ple_idx = i
+
+    g_tuple = tuple(global_ids)
+    s_tuple = tuple(swa_ids)
+    all_attn = tuple(sorted(global_ids + swa_ids))
+    matched_scopes: List[str] = []
+    if not looped and not gdn_ids and not mamba_ids and global_ids:
+        for scope_name, scope_layers in SCOPE_LAYERS.items():
+            if tuple(scope_layers) == g_tuple:
+                matched_scopes.append(scope_name)
+        for scope_name, scope_layers in SCOPE_LAYERS.items():
+            st = tuple(scope_layers)
+            if all_attn and st == all_attn and scope_name not in matched_scopes:
+                matched_scopes.append(scope_name)
+
+    if looped:
+        arch = "looped_unsupported"
+    elif gdn_ids and not mamba_ids and not swa_ids:
+        arch = "qwen4_hybrid"
+    elif mamba_ids and not gdn_ids and not swa_ids:
+        arch = "nemotron_h_cascade"
+    elif swa_ids and global_ids and not gdn_ids and not mamba_ids:
+        arch = "gemma4"
+    elif global_ids and not swa_ids and not gdn_ids and not mamba_ids:
+        arch = "standard_transformer"
+    else:
+        arch = "unsupported"
+
+    supports_mkkv = bool(not looped and matched_scopes)
+    supports_mhsp = bool(not looped and arch == "qwen4_hybrid")
+    supports_chsp = bool(not looped and arch == "nemotron_h_cascade")
+    any_sup = supports_mkkv or supports_mhsp or supports_chsp
+    return MongrelKVCapabilities(
+        arch_family=arch,
+        model_type=model_type,
+        supports_mkkv=supports_mkkv,
+        supports_mhsp=supports_mhsp,
+        supports_chsp=supports_chsp,
+        supports_inject=any_sup,
+        supports_extract=any_sup,
+        is_looped=looped,
+        concrete_layers=concrete,
+        global_layers=g_tuple,
+        swa_layers=s_tuple,
+        gdn_layers=tuple(gdn_ids),
+        mamba2_layers=tuple(mamba_ids),
+        ple_layer_index=ple_idx,
+        supported_mkkv_scopes=tuple(matched_scopes),
+    )
+
+
+def _infer_layer_rope_params(
+    model: Any, layer_idx: int, head_dim: int
+) -> Tuple[int, float, str, float]:
+    """Extract `(rope_dim, rope_base, rope_type, factor)` for a model attention layer (fail closed)."""
+    layers = _resolve_model_layers(model)
+    if layers is None or layer_idx >= len(layers):
+        raise MongrelKVCompatibilityError(
+            f"Cannot resolve RoPE parameters for layer {layer_idx}"
+        )
+    layer = layers[layer_idx]
+    attn = getattr(layer, "self_attn", None) or getattr(layer, "mixer", None)
+    if attn is None:
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_idx} has no attention module for RoPE rebasing"
+        )
+    if getattr(attn, "k_norm_after_rope", False) or getattr(
+        attn, "has_k_norm_after_rope", False
+    ):
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_idx} applies K-norm after RoPE; non-zero RoPE delta is unsupported"
+        )
+    rope = getattr(attn, "rope", None)
+    if rope is None:
+        return 0, 10000.0, "proportional", 1.0
+
+    # Check both nested and flat `rope_parameters` / `rope_scaling`.
+    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+    is_sliding = getattr(attn, "is_sliding", False)
+    key = "sliding_attention" if is_sliding else "full_attention"
+    rp: Optional[Dict[str, Any]] = None
+    if cfg is not None:
+        for attr_name in ("rope_parameters", "rope_scaling"):
+            raw_rp = getattr(cfg, attr_name, None)
+            if not isinstance(raw_rp, dict):
+                continue
+            nested = raw_rp.get(key)
+            if isinstance(nested, dict):
+                rp = nested
+                break
+            if "full_attention" not in raw_rp and "sliding_attention" not in raw_rp:
+                rp = raw_rp
+                break
+    if isinstance(rp, dict):
+        rtype = str(rp.get("type") or rp.get("rope_type", "default")).lower()
+        if (
+            float(rp.get("ext_factor", 0.0)) != 0.0
+            or float(rp.get("mscale", 1.0)) != 1.0
+            or float(rp.get("mscale_all_dim", 1.0)) != 1.0
+            or rp.get("beta_fast") is not None
+            or rp.get("beta_slow") is not None
+        ):
+            raise MongrelKVCompatibilityError(
+                f"Non-zero pos_offset is unsupported for YaRN/mscale RoPE on layer {layer_idx}"
+            )
+        base = float(rp.get("rope_theta", getattr(cfg, "rope_theta", 10000.0)))
+        prf = float(
+            rp.get("partial_rotary_factor", getattr(cfg, "partial_rotary_factor", 1.0))
+        )
+        factor = float(rp.get("factor", 1.0))
+        if not math.isfinite(factor) or factor <= 0.0:
+            raise MongrelKVCompatibilityError(
+                f"Invalid non-positive RoPE factor {factor!r} on layer {layer_idx}"
+            )
+        if rtype == "proportional":
+            return int(round(head_dim * prf)), base, "proportional", factor
+        if rtype in ("default", "linear"):
+            if rtype == "default" and factor != 1.0:
+                raise MongrelKVCompatibilityError(
+                    f"Unsupported RoPE factor {factor!r} for rope_type='default' on layer {layer_idx}"
+                )
+            traditional = bool(getattr(cfg, "rope_traditional", False))
+            return (
+                int(round(head_dim * prf)),
+                base,
+                "traditional" if traditional else "neox",
+                factor if rtype == "linear" else 1.0,
+            )
+        raise MongrelKVCompatibilityError(
+            f"Non-zero pos_offset is unsupported for RoPE type {rtype!r}"
+        )
+
+    rope_cls = type(rope).__name__
+    if rope_cls == "ProportionalRoPE":
+        freqs = np.asarray(rope._freqs)
+        finite_count = int(np.sum(np.isfinite(freqs)))
+        if finite_count == 0:
+            return 0, 10000.0, "proportional", 1.0
+        # freqs[j] = factor * base^(2j / dims)
+        factor = float(freqs[0])
+        if finite_count > 1:
+            ratio = float(freqs[1]) / factor
+            base = ratio ** (float(rope.dims) / 2.0)
+        else:
+            base = 1_000_000.0
+        return finite_count * 2, base, "proportional", factor
+    if rope_cls == "RoPE":
+        traditional = bool(getattr(rope, "traditional", False))
+        base = float(getattr(rope, "base", 10000.0))
+        scale = float(getattr(rope, "scale", 1.0))
+        return (
+            int(rope.dims),
+            base,
+            "traditional" if traditional else "neox",
+            1.0 / scale if scale > 0 else 1.0,
+        )
+    raise MongrelKVCompatibilityError(
+        f"Non-zero pos_offset is unsupported for RoPE class {rope_cls!r}"
+    )
+
+
+def _cast_checked_mx(arr_f32: np.ndarray, dtype: mx.Dtype) -> mx.array:
+    mx_arr = mx.array(arr_f32, dtype=mx.float32)
+    if dtype != mx.float32:
+        mx_arr = mx_arr.astype(dtype)
+    if not bool(mx.all(mx.isfinite(mx_arr)).item()):
+        raise MongrelKVValidationError(
+            f"Casting MongrelKV tensor to {dtype} produced non-finite value"
+        )
+    return mx_arr
+
+
+def _hydrate_mkkv(
+    model: Optional[Any],
+    cache: List[Any],
+    page: MongrelKVPage,
+    *,
+    pos_offset: int,
+    captured_token_origin: int,
+    dtype: mx.Dtype,
+    rope_dim: Optional[int],
+    rope_base: Optional[float],
+    rope_type: Optional[str],
+    allow_partial_layer_type_mismatch: bool,
+    allow_verified_prefilled_swa: bool,
+) -> MongrelKVHydrationResult:
+    if _is_looped_model(model):
+        raise MongrelKVCompatibilityError(
+            "MKKV hydration is unsupported for looped/recurrent-depth models"
+        )
+    if (
+        isinstance(pos_offset, bool)
+        or not isinstance(pos_offset, int)
+        or pos_offset < 0
+    ):
+        raise MongrelKVValidationError(
+            f"pos_offset must be an integer >= 0, got {pos_offset!r}"
+        )
+    if (
+        isinstance(captured_token_origin, bool)
+        or not isinstance(captured_token_origin, int)
+        or captured_token_origin < 0
+    ):
+        raise MongrelKVValidationError(
+            f"captured_token_origin must be an integer >= 0, got {captured_token_origin!r}"
+        )
+    delta_pos = pos_offset - captured_token_origin
+    if (pos_offset > 0 or delta_pos != 0) and page.has_local_layers:
+        raise MongrelKVCompatibilityError(
+            "Non-zero pos_offset or RoPE delta is unsupported for MKKV scopes containing local SWA layers"
+        )
+
+    model_layers = _resolve_model_layers(model) if model is not None else None
+    n_cache = len(cache)
+    staged: List[Tuple[int, mx.array, mx.array]] = []
+    populated_set = set()
+
+    for lv in page.layers:
+        lid = lv.layer_id
+        if lid < 0 or lid >= n_cache:
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer_id {lid} out of range for cache length {n_cache}"
+            )
+        if lid in populated_set:
+            raise MongrelKVCompatibilityError(f"Duplicate MKKV layer_id {lid}")
+        target = cache[lid]
+        if isinstance(target, ArraysCache):
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer {lid} cannot hydrate into recurrent ArraysCache"
+            )
+        if lv.is_global:
+            if not isinstance(target, KVCache) or isinstance(target, RotatingKVCache):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV global layer {lid} requires KVCache, got {type(target).__name__}"
+                )
+        else:
+            if not isinstance(target, (RotatingKVCache, KVCache)):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV local layer {lid} requires RotatingKVCache/KVCache, got {type(target).__name__}"
+                )
+
+        if model_layers is not None:
+            if lid >= len(model_layers):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV layer_id {lid} out of range for model with {len(model_layers)} layers"
+                )
+            ml = model_layers[lid]
+            ltype = getattr(ml, "layer_type", None)
+            if ltype is not None:
+                model_is_global = ltype == "full_attention"
+                if model_is_global != lv.is_global:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} is_global={lv.is_global} mismatches model layer_type={ltype!r}"
+                    )
+            attn = getattr(ml, "self_attn", None)
+            if attn is not None:
+                m_nkv = getattr(attn, "n_kv_heads", None)
+                m_hd = getattr(attn, "head_dim", None)
+                if m_nkv is not None and int(m_nkv) != page.n_kv_heads:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} n_kv_heads={page.n_kv_heads} != model {m_nkv}"
+                    )
+                if m_hd is not None and int(m_hd) != lv.head_dim:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} head_dim={lv.head_dim} != model {m_hd}"
+                    )
+
+        if target.offset != pos_offset:
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer {lid} target cache offset ({target.offset}) != requested pos_offset ({pos_offset})"
+            )
+
+        k_np = lv.k
+        if delta_pos != 0:
+            if rope_dim is not None:
+                r_dim = int(rope_dim)
+                r_base = float(rope_base if rope_base is not None else 1_000_000.0)
+                r_type = str(rope_type if rope_type is not None else "proportional")
+                r_factor = 1.0
+            elif model is not None:
+                r_dim, r_base, r_type, r_factor = _infer_layer_rope_params(
+                    model, lid, lv.head_dim
+                )
+            else:
+                r_dim = lv.head_dim // 4
+                r_base = float(rope_base if rope_base is not None else 1_000_000.0)
+                r_type = str(rope_type if rope_type is not None else "proportional")
+                r_factor = 1.0
+            k_np = rebase_partial_rope_keys(
+                k_np,
+                delta_pos=delta_pos,
+                rope_dim=r_dim,
+                rope_base=r_base,
+                rope_type=r_type,
+                factor=r_factor,
+            )
+
+        # MKKV wire order is [T, H_kv, D]; MLX KVCache expects [B=1, H_kv, T, D].
+        k_bhtd = np.transpose(k_np, (1, 0, 2))[None, ...]
+        v_bhtd = np.transpose(lv.v, (1, 0, 2))[None, ...]
+        staged.append(
+            (lid, _cast_checked_mx(k_bhtd, dtype), _cast_checked_mx(v_bhtd, dtype))
+        )
+        populated_set.add(lid)
+
+    expired_swa_lids: List[int] = []
+    for lid, c in enumerate(cache):
+        if isinstance(c, RotatingKVCache) and lid not in populated_set:
+            if allow_verified_prefilled_swa and pos_offset > 0:
+                if c.offset != pos_offset:
+                    raise MongrelKVCompatibilityError(
+                        f"Untouched SWA layer {lid} cache offset ({c.offset}) != verified pos_offset ({pos_offset})"
+                    )
+                max_sz = getattr(c, "max_size", None)
+                if max_sz is not None and page.n_tokens >= int(max_sz):
+                    expired_swa_lids.append(lid)
+            elif pos_offset == 0 and (not c.empty() or c.offset != 0):
+                raise MongrelKVCompatibilityError(
+                    f"Untouched SWA layer {lid} cache is non-empty (offset={c.offset}); "
+                    "refusing stale SWA state during sparse MKKV hydration"
+                )
+    expired_swa_set = set(expired_swa_lids)
+
+    # Guard against mismatched offsets within the same layer type (e.g. Gemma4 shared masks).
+    if not allow_partial_layer_type_mismatch:
+        final_offsets_by_type: Dict[str, set] = {}
+        for lid, c in enumerate(cache):
+            if isinstance(c, RotatingKVCache):
+                kind = "sliding_attention"
+            elif isinstance(c, KVCache):
+                kind = "full_attention"
+            else:
+                continue
+            final_off = (
+                (pos_offset + page.n_tokens)
+                if lid in populated_set
+                else (0 if lid in expired_swa_set else c.offset)
+            )
+            final_offsets_by_type.setdefault(kind, set()).add(final_off)
+        for kind, offs in final_offsets_by_type.items():
+            if len(offs) > 1:
+                raise MongrelKVCompatibilityError(
+                    f"Partial scope {page.scope!r} leaves {kind} layers at inconsistent offsets {sorted(offs)}"
+                )
+
+    # Phase 2 transactional commit with full rollback including RotatingKVCache._idx.
+    if staged:
+        mx.eval([arr for _, k_mx, v_mx in staged for arr in (k_mx, v_mx)])
+    saved_kv = [
+        (
+            lid,
+            cache[lid].keys,
+            cache[lid].values,
+            cache[lid].offset,
+            getattr(cache[lid], "_idx", None),
+        )
+        for lid, _, _ in staged
+    ]
+    saved_swa = [
+        (
+            lid,
+            cache[lid].keys,
+            cache[lid].values,
+            cache[lid].offset,
+            getattr(cache[lid], "_idx", None),
+        )
+        for lid in expired_swa_lids
+    ]
+    try:
+        for lid, k_mx, v_mx in staged:
+            cache[lid].update_and_fetch(k_mx, v_mx)
+        for lid in expired_swa_lids:
+            cache[lid].keys = None
+            cache[lid].values = None
+            cache[lid].offset = 0
+            if hasattr(cache[lid], "_idx"):
+                cache[lid]._idx = 0
+    except Exception:
+        for lid, old_k, old_v, old_off, old_idx in saved_kv + saved_swa:
+            cache[lid].keys = old_k
+            cache[lid].values = old_v
+            cache[lid].offset = old_off
+            if old_idx is not None and hasattr(cache[lid], "_idx"):
+                cache[lid]._idx = old_idx
+        raise
+
+    untouched_swa = tuple(
+        lid
+        for lid, c in enumerate(cache)
+        if isinstance(c, RotatingKVCache) and lid not in populated_set
+    )
+    return MongrelKVHydrationResult(
+        format=f"mkkv_v{page.version}",
+        n_tokens=page.n_tokens,
+        pos_offset=pos_offset,
+        populated_layers=tuple(lid for lid, _, _ in staged),
+        untouched_swa_layers=untouched_swa,
+        extra_metadata={
+            "scope": page.scope,
+            "is_mixed_v2": page.is_mixed_v2,
+            "captured_token_origin": captured_token_origin,
+            "delta_pos": delta_pos,
+            "layer_quants": {lv.layer_id: lv.quant.label for lv in page.layers},
+        },
+    )
+
+
+def _hydrate_mhsp(
+    model: Optional[Any],
+    cache: List[Any],
+    page: Qwen4StatePage,
+    *,
+    pos_offset: int,
+    dtype: mx.Dtype,
+    ple_eos_token_id: Optional[int],
+) -> MongrelKVHydrationResult:
+    if _is_looped_model(model):
+        raise MongrelKVCompatibilityError(
+            "MHSP hydration is unsupported for looped/recurrent-depth Qwen4 models"
+        )
+    if pos_offset != 0:
+        raise MongrelKVCompatibilityError(
+            "MHSP hybrid-state pages are full prefix snapshots and require pos_offset == 0"
+        )
+    hdr = page.header
+    n_pos = page.envelope.n_pos
+    if page.tok_hist is not None and len(page.tok_hist) > 0:
+        if int(np.min(page.tok_hist)) < 0 or (
+            hdr.vocab > 0 and int(np.max(page.tok_hist)) >= hdr.vocab
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MHSP tok_hist contains out-of-range token IDs for vocab={hdr.vocab}"
+            )
+    if len(cache) != hdr.n_layers:
+        raise MongrelKVCompatibilityError(
+            f"MHSP header declares n_layers={hdr.n_layers}, but model cache has {len(cache)} entries"
+        )
+
+    model_layers = getattr(model, "layers", None) if model is not None else None
+    if model_layers is not None and len(model_layers) != hdr.n_layers:
+        raise MongrelKVCompatibilityError(
+            f"MHSP n_layers={hdr.n_layers} != model layers {len(model_layers)}"
+        )
+
+    # Cross-check top-level model dimensions when model args are available.
+    if model is not None:
+        raw_args = getattr(model, "args", None)
+        text_args = getattr(raw_args, "text", None) or raw_args
+        if text_args is not None:
+            for attr, exp in (
+                ("hidden_size", hdr.hidden),
+                ("vocab_size", hdr.vocab),
+                ("hc_count", hdr.hc),
+                ("ple_conv_kernel_size", hdr.ple_conv_k),
+                ("ngram_size", hdr.ple_ngram),
+            ):
+                val = getattr(text_args, attr, None)
+                if val is not None and int(val) != exp:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP {attr}={exp} mismatches model {val}"
+                    )
+
+    # Validate PLE cache & model layer alignment fail-closed.
+    ple_cache_indices = [
+        i
+        for i, c in enumerate(cache)
+        if isinstance(c, ArraysCache) and len(c.cache) >= 4
+    ]
+    if ple_cache_indices and ple_cache_indices != [hdr.ple_index]:
+        raise MongrelKVCompatibilityError(
+            f"MHSP ple_index={hdr.ple_index} mismatches cache PLE layer(s) {ple_cache_indices}"
+        )
+
+    resolved_ple_eos = ple_eos_token_id
+    if model_layers is not None:
+        model_ple_indices = [
+            i
+            for i, ml in enumerate(model_layers)
+            if getattr(ml, "ple", None) is not None
+        ]
+        if model_ple_indices:
+            if model_ple_indices != [hdr.ple_index]:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP ple_index={hdr.ple_index} mismatches model PLE layer(s) {model_ple_indices}"
+                )
+            ple_cache = cache[hdr.ple_index]
+            if not isinstance(ple_cache, ArraysCache) or len(ple_cache.cache) < 4:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP PLE layer {hdr.ple_index} requires ArraysCache(size>=4)"
+                )
+            ple_mod = model_layers[hdr.ple_index].ple
+            if int(getattr(ple_mod, "d", hdr.hidden)) != hdr.hidden:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP hidden={hdr.hidden} mismatches model PLE d={ple_mod.d}"
+                )
+            if int(getattr(ple_mod, "hc", hdr.hc)) != hdr.hc:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP hc={hdr.hc} mismatches model PLE hc={ple_mod.hc}"
+                )
+            exp_conv_len = (hdr.ple_conv_k - 1) * hdr.ple_ngram
+            if (
+                int(getattr(ple_mod, "short_conv_state_len", exp_conv_len))
+                != exp_conv_len
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP PLE conv length {exp_conv_len} mismatches model {ple_mod.short_conv_state_len}"
+                )
+            if hasattr(ple_mod, "ple_embedding"):
+                if (
+                    int(getattr(ple_mod.ple_embedding, "ngram_size", hdr.ple_ngram))
+                    != hdr.ple_ngram
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP ple_ngram={hdr.ple_ngram} mismatches model {ple_mod.ple_embedding.ngram_size}"
+                    )
+                model_eos = int(ple_mod.ple_embedding.eos_token_id)
+                if resolved_ple_eos is None:
+                    resolved_ple_eos = model_eos
+                elif resolved_ple_eos != model_eos:
+                    raise MongrelKVCompatibilityError(
+                        f"ple_eos_token_id ({resolved_ple_eos}) != model PLE eos_token_id ({model_eos})"
+                    )
+    if resolved_ple_eos is None:
+        resolved_ple_eos = 0
+
+    staged_qsa: List[
+        Tuple[int, mx.array, mx.array, Optional[Tuple[mx.array, mx.array]]]
+    ] = []
+    staged_gdn: List[
+        Tuple[
+            int,
+            mx.array,
+            mx.array,
+            Optional[mx.array],
+            Optional[mx.array],
+        ]
+    ] = []
+    mtp_kv_present = False
+    ple_hydrated = False
+    seen_mhsp_lids: set = set()
+    seen_mtp = False
+
+    for layer in page.layers:
+        row = layer.row
+        if row.layer_type == MHSP_LAYER_TYPE_MTP:
+            if seen_mtp:
+                raise MongrelKVCompatibilityError("Duplicate MHSP MTP layer row")
+            seen_mtp = True
+            mtp_kv_present = layer.k_bytes is not None
+            continue
+        lid = row.layer_id
+        if lid < 0 or lid >= len(cache):
+            raise MongrelKVCompatibilityError(
+                f"MHSP layer_id {lid} out of range for cache length {len(cache)}"
+            )
+        if lid in seen_mhsp_lids:
+            raise MongrelKVCompatibilityError(f"Duplicate MHSP layer_id {lid}")
+        seen_mhsp_lids.add(lid)
+        target = cache[lid]
+        if row.layer_type == MHSP_LAYER_TYPE_QSA:
+            if isinstance(target, CacheList):
+                if len(target.caches) < 2 or not (
+                    isinstance(target[0], KVCache) and isinstance(target[1], KVCache)
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} CacheList must hold (KVCache, KVCache)"
+                    )
+                if not target[0].empty() or not target[1].empty():
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} target cache must be empty before hydration"
+                    )
+                has_idx_cache = True
+            elif isinstance(target, KVCache) and not isinstance(
+                target, RotatingKVCache
+            ):
+                if not target.empty():
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} target KVCache must be empty before hydration"
+                    )
+                has_idx_cache = False
+            else:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} requires CacheList or KVCache, got {type(target).__name__}"
+                )
+
+            if model_layers is not None:
+                attn = getattr(model_layers[lid], "self_attn", None)
+                if attn is None:
+                    raise MongrelKVCompatibilityError(
+                        f"Model layer {lid} is not a QSA attention layer"
+                    )
+                if (
+                    int(attn.n_kv_heads) != hdr.n_kv_heads
+                    or int(attn.head_dim) != hdr.head_dim
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} KV geometry mismatches model"
+                    )
+                idx_mod = getattr(attn, "indexer", None)
+                if idx_mod is not None:
+                    if int(idx_mod.head_dim) != hdr.idx_hd:
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP QSA layer {lid} indexer head_dim={hdr.idx_hd} != model {idx_mod.head_dim}"
+                        )
+                    if int(idx_mod.compress_ratio) != hdr.idx_kpool:
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP QSA layer {lid} idx_kpool={hdr.idx_kpool} != model {idx_mod.compress_ratio}"
+                        )
+                    if row.pool_stride != int(idx_mod.compress_ratio):
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP QSA layer {lid} pool_stride={row.pool_stride} != model {idx_mod.compress_ratio}"
+                        )
+
+            if layer.k_bytes is None or layer.v_bytes is None:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} missing KV payload"
+                )
+            k_f32 = decode_hybrid_kv_tensor(
+                layer.k_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            v_f32 = decode_hybrid_kv_tensor(
+                layer.v_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            k_mx = _cast_checked_mx(np.transpose(k_f32, (1, 0, 2))[None, ...], dtype)
+            v_mx = _cast_checked_mx(np.transpose(v_f32, (1, 0, 2))[None, ...], dtype)
+
+            idx_pair: Optional[Tuple[mx.array, mx.array]] = None
+            if has_idx_cache:
+                if layer.indexer is None:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} missing indexer state required by CacheList(KVCache, KVCache)"
+                    )
+                if row.pool_stride > MHSP_INDEXER_RING_ENTRIES:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} pool_stride={row.pool_stride} exceeds ring capacity {MHSP_INDEXER_RING_ENTRIES}"
+                    )
+                raw_k_buf = np.zeros((1, 1, n_pos, hdr.idx_hd), dtype=np.float32)
+                ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
+                for p in range(ring_start, n_pos):
+                    raw_k_buf[0, 0, p, :] = layer.indexer.ring[
+                        p & (MHSP_INDEXER_RING_ENTRIES - 1)
+                    ]
+                blk_v_buf = np.zeros((1, 1, n_pos, hdr.idx_hd), dtype=np.float32)
+                stride = row.pool_stride
+                for blk in range(row.n_pool):
+                    end_row = (blk + 1) * stride - 1
+                    blk_v_buf[0, 0, end_row, :] = layer.indexer.pooled_keys[blk]
+                idx_pair = (
+                    _cast_checked_mx(raw_k_buf, dtype),
+                    _cast_checked_mx(blk_v_buf, dtype),
+                )
+            staged_qsa.append((lid, k_mx, v_mx, idx_pair))
+
+        elif row.layer_type == MHSP_LAYER_TYPE_GDN:
+            if not isinstance(target, ArraysCache) or len(target.cache) < 2:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} requires ArraysCache(size>=2), got {type(target).__name__}"
+                )
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} target ArraysCache must be empty before hydration"
+                )
+            if model_layers is not None:
+                lin = getattr(model_layers[lid], "linear_attn", None)
+                if lin is None:
+                    raise MongrelKVCompatibilityError(
+                        f"Model layer {lid} is not a GatedDeltaNet linear_attention layer"
+                    )
+                if (
+                    int(lin.n_k) != hdr.gdn_nk
+                    or int(lin.n_v) != hdr.gdn_nv
+                    or int(lin.dk) != hdr.gdn_dk
+                    or int(lin.dv) != hdr.gdn_dv
+                    or int(lin.conv_kernel_size) != hdr.gdn_dconv
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP GDN layer {lid} geometry mismatches model"
+                    )
+            if (
+                layer.gdn is None
+                or layer.gdn.conv_state is None
+                or layer.gdn.state is None
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} missing conv_state or recurrent state"
+                )
+            conv_mx = _cast_checked_mx(layer.gdn.conv_state[None, ...], dtype)
+            # Recurrent GDN state ALWAYS stays FP32 in live execution.
+            state_mx = mx.array(layer.gdn.state[None, ...], dtype=mx.float32)
+
+            ple_conv_mx = None
+            ple_tok_mx = None
+            if lid == hdr.ple_index and len(target.cache) >= 4:
+                ple_len = (hdr.ple_conv_k - 1) * hdr.ple_ngram
+                ple_dim = hdr.hc * hdr.hidden
+                ple_conv_mx = _cast_checked_mx(
+                    page.ple_conv.reshape(1, ple_len, ple_dim), dtype
+                )
+                hist_need = max(0, hdr.ple_ngram - 1)
+                if hist_need > 0:
+                    tail = page.tok_hist[-hist_need:].tolist()
+                    if len(tail) < hist_need:
+                        tail = [resolved_ple_eos] * (hist_need - len(tail)) + tail
+                    xored = [int(t) ^ int(resolved_ple_eos) for t in tail]
+                    ple_tok_mx = mx.array([xored], dtype=mx.int32)
+                ple_hydrated = True
+            staged_gdn.append((lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx))
+
+    if ple_cache_indices and not ple_hydrated:
+        raise MongrelKVCompatibilityError(
+            f"MHSP did not populate model PLE layer {hdr.ple_index}"
+        )
+
+    # Phase 2 transactional commit with full rollback across QSA/indexer/GDN/PLE slots.
+    saved_qsa = []
+    for lid, _, _, idx_pair in staged_qsa:
+        target = cache[lid]
+        if isinstance(target, CacheList):
+            saved_qsa.append(
+                (
+                    target[0],
+                    target[0].keys,
+                    target[0].values,
+                    target[0].offset,
+                    getattr(target[0], "_idx", None),
+                )
+            )
+            if idx_pair is not None:
+                saved_qsa.append(
+                    (
+                        target[1],
+                        target[1].keys,
+                        target[1].values,
+                        target[1].offset,
+                        getattr(target[1], "_idx", None),
+                    )
+                )
+        else:
+            saved_qsa.append(
+                (
+                    target,
+                    target.keys,
+                    target.values,
+                    target.offset,
+                    getattr(target, "_idx", None),
+                )
+            )
+    saved_gdn = [(cache[lid], list(cache[lid].cache)) for lid, _, _, _, _ in staged_gdn]
+    try:
+        for lid, k_mx, v_mx, idx_pair in staged_qsa:
+            target = cache[lid]
+            if isinstance(target, CacheList):
+                target[0].update_and_fetch(k_mx, v_mx)
+                if idx_pair is not None:
+                    target[1].update_and_fetch(idx_pair[0], idx_pair[1])
+            else:
+                target.update_and_fetch(k_mx, v_mx)
+        for lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
+            target = cache[lid]
+            target[0] = conv_mx
+            target[1] = state_mx
+            if ple_conv_mx is not None:
+                target[2] = ple_conv_mx
+            if ple_tok_mx is not None:
+                target[3] = ple_tok_mx
+    except Exception:
+        for c_obj, old_k, old_v, old_off, old_idx in saved_qsa:
+            c_obj.keys = old_k
+            c_obj.values = old_v
+            c_obj.offset = old_off
+            if old_idx is not None and hasattr(c_obj, "_idx"):
+                c_obj._idx = old_idx
+        for target, old_slots in saved_gdn:
+            for slot_i, slot_v in enumerate(old_slots):
+                target[slot_i] = slot_v
+        raise
+
+    return MongrelKVHydrationResult(
+        format=f"mhsp_v{page.envelope.version}",
+        n_tokens=n_pos,
+        pos_offset=0,
+        populated_layers=tuple(lid for lid, _, _, _ in staged_qsa),
+        recurrent_layers=tuple(lid for lid, _, _, _, _ in staged_gdn),
+        mtp_kv_present=mtp_kv_present,
+        last_h_nextn=mx.array(page.last_h_nextn, dtype=mx.float32),
+        extra_metadata={
+            "recurrent_quant": page.recurrent_quant.label,
+            "kv_type": "f16" if hdr.kv_type == Qwen4KvType.F16 else "q8_0",
+            "ple_index": hdr.ple_index,
+        },
+    )
+
+
+def _hydrate_chsp(
+    model: Optional[Any],
+    cache: List[Any],
+    page: CascadeStatePage,
+    *,
+    pos_offset: int,
+    dtype: mx.Dtype,
+) -> MongrelKVHydrationResult:
+    if _is_looped_model(model):
+        raise MongrelKVCompatibilityError(
+            "CHSP hydration is unsupported for looped/recurrent-depth models"
+        )
+    if pos_offset != 0:
+        raise MongrelKVCompatibilityError(
+            "CHSP hybrid-state pages are full prefix snapshots and require pos_offset == 0"
+        )
+    hdr = page.header
+    n_pos = page.envelope.n_pos
+    expected_entries = hdr.n_mamba + hdr.n_attn
+    if len(cache) != expected_entries:
+        raise MongrelKVCompatibilityError(
+            f"CHSP expects {expected_entries} cache entries ({hdr.n_mamba} Mamba + {hdr.n_attn} Attn), got {len(cache)}"
+        )
+
+    # Validate sequence of ArraysCache vs KVCache against header.layer_pattern if present.
+    pattern_slots: List[str] = []
+    if hdr.layer_pattern:
+        try:
+            pat_str = hdr.layer_pattern.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise MongrelKVValidationError(
+                "CHSP layer_pattern must be valid ASCII"
+            ) from exc
+        for ch in pat_str:
+            if ch == "M":
+                pattern_slots.append("M")
+            elif ch in ("*", "A"):
+                pattern_slots.append("*")
+            elif ch in ("E", "-"):
+                continue
+            else:
+                raise MongrelKVValidationError(
+                    f"CHSP layer_pattern contains unsupported char {ch!r}"
+                )
+        if len(pattern_slots) != expected_entries:
+            raise MongrelKVCompatibilityError(
+                f"CHSP layer_pattern has {len(pattern_slots)} stateful layers != n_mamba+n_attn ({expected_entries})"
+            )
+
+    if model is not None:
+        args = getattr(model, "args", None)
+        if args is not None:
+            checks = [
+                ("mamba_num_heads", hdr.ssm_n_heads),
+                ("mamba_head_dim", hdr.ssm_head_dim),
+                ("ssm_state_size", hdr.ssm_state_size),
+                ("conv_kernel", hdr.ssm_conv_kernel),
+                ("n_groups", hdr.ssm_n_groups),
+                ("num_key_value_heads", hdr.n_kv_heads),
+            ]
+            for attr, exp in checks:
+                val = getattr(args, attr, None)
+                if val is not None and int(val) != exp:
+                    raise MongrelKVCompatibilityError(
+                        f"CHSP {attr}={exp} mismatches model {val}"
+                    )
+            m_hd = getattr(args, "head_dim", None)
+            if m_hd is None and getattr(args, "num_attention_heads", None):
+                m_hd = int(args.hidden_size) // int(args.num_attention_heads)
+            if m_hd is not None and int(m_hd) != hdr.head_dim:
+                raise MongrelKVCompatibilityError(
+                    f"CHSP head_dim={hdr.head_dim} mismatches model {m_hd}"
+                )
+
+    mamba_idx = 0
+    attn_idx = 0
+    staged_mamba: List[Tuple[int, mx.array, mx.array]] = []
+    staged_attn: List[Tuple[int, mx.array, mx.array]] = []
+
+    for c_idx, target in enumerate(cache):
+        expected_slot = pattern_slots[c_idx] if pattern_slots else None
+        if isinstance(target, ArraysCache):
+            if expected_slot is not None and expected_slot != "M":
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] is ArraysCache but layer_pattern expects attention"
+                )
+            if len(target.cache) < 2:
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] ArraysCache requires size >= 2"
+                )
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] ArraysCache must be empty before hydration"
+                )
+            if mamba_idx >= hdr.n_mamba:
+                raise MongrelKVCompatibilityError(
+                    f"Model cache has more ArraysCache entries than CHSP n_mamba={hdr.n_mamba}"
+                )
+            mlayer = page.mamba_layers[mamba_idx]
+            conv_mx = _cast_checked_mx(mlayer.conv_state[None, ...], dtype)
+            # Recurrent Mamba-2 SSM state ALWAYS stays FP32 in live execution.
+            ssm_mx = mx.array(mlayer.ssm_state[None, ...], dtype=mx.float32)
+            staged_mamba.append((c_idx, conv_mx, ssm_mx))
+            mamba_idx += 1
+        elif isinstance(target, KVCache) and not isinstance(target, RotatingKVCache):
+            if expected_slot is not None and expected_slot != "*":
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] is KVCache but layer_pattern expects Mamba"
+                )
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] KVCache must be empty before hydration"
+                )
+            if attn_idx >= hdr.n_attn:
+                raise MongrelKVCompatibilityError(
+                    f"Model cache has more KVCache entries than CHSP n_attn={hdr.n_attn}"
+                )
+            alayer = page.attn_layers[attn_idx]
+            k_f32 = decode_hybrid_kv_tensor(
+                alayer.k_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            v_f32 = decode_hybrid_kv_tensor(
+                alayer.v_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            k_mx = _cast_checked_mx(np.transpose(k_f32, (1, 0, 2))[None, ...], dtype)
+            v_mx = _cast_checked_mx(np.transpose(v_f32, (1, 0, 2))[None, ...], dtype)
+            staged_attn.append((c_idx, k_mx, v_mx))
+            attn_idx += 1
+        else:
+            raise MongrelKVCompatibilityError(
+                f"CHSP cache[{c_idx}] unsupported cache type {type(target).__name__}"
+            )
+
+    if mamba_idx != hdr.n_mamba or attn_idx != hdr.n_attn:
+        raise MongrelKVCompatibilityError(
+            f"CHSP slot count mismatch: hydrated ({mamba_idx} Mamba, {attn_idx} Attn), "
+            f"expected ({hdr.n_mamba}, {hdr.n_attn})"
+        )
+
+    # Phase 2 transactional commit with rollback across Mamba and Attn slots.
+    saved_mamba = [
+        (cache[c_idx], list(cache[c_idx].cache)) for c_idx, _, _ in staged_mamba
+    ]
+    saved_attn = [
+        (
+            cache[c_idx],
+            cache[c_idx].keys,
+            cache[c_idx].values,
+            cache[c_idx].offset,
+            getattr(cache[c_idx], "_idx", None),
+        )
+        for c_idx, _, _ in staged_attn
+    ]
+    try:
+        for c_idx, conv_mx, ssm_mx in staged_mamba:
+            cache[c_idx][0] = conv_mx
+            cache[c_idx][1] = ssm_mx
+        for c_idx, k_mx, v_mx in staged_attn:
+            cache[c_idx].update_and_fetch(k_mx, v_mx)
+    except Exception:
+        for target, old_slots in saved_mamba:
+            for slot_i, slot_v in enumerate(old_slots):
+                target[slot_i] = slot_v
+        for c_obj, old_k, old_v, old_off, old_idx in saved_attn:
+            c_obj.keys = old_k
+            c_obj.values = old_v
+            c_obj.offset = old_off
+            if old_idx is not None and hasattr(c_obj, "_idx"):
+                c_obj._idx = old_idx
+        raise
+
+    return MongrelKVHydrationResult(
+        format=f"chsp_v{page.envelope.version}",
+        n_tokens=n_pos,
+        pos_offset=0,
+        populated_layers=tuple(c_idx for c_idx, _, _ in staged_attn),
+        recurrent_layers=tuple(c_idx for c_idx, _, _ in staged_mamba),
+        last_hidden=mx.array(page.last_hidden, dtype=mx.float32),
+        extra_metadata={
+            "recurrent_quant": page.recurrent_quant.label,
+            "kv_type": "f16" if hdr.kv_type == CascadeKvType.F16 else "q8_0",
+            "position_contract": hdr.position_contract.decode(
+                "utf-8", errors="replace"
+            ),
+        },
+    )
+
+
+def _resolve_captured_token_origin(
+    page: Union[ParsedPage, LoadedMongrelKVPage],
+    explicit_origin: Optional[int],
+) -> int:
+    manifest_origin: Optional[int] = None
+    if isinstance(page, LoadedMongrelKVPage) and isinstance(page.manifest, Mapping):
+        raw_orig = page.manifest.get("captured_token_origin")
+        if raw_orig is not None:
+            if (
+                isinstance(raw_orig, bool)
+                or not isinstance(raw_orig, int)
+                or raw_orig < 0
+            ):
+                raise MongrelKVValidationError(
+                    f"manifest.captured_token_origin must be integer >= 0, got {raw_orig!r}"
+                )
+            manifest_origin = raw_orig
+    if explicit_origin is not None:
+        if (
+            isinstance(explicit_origin, bool)
+            or not isinstance(explicit_origin, int)
+            or explicit_origin < 0
+        ):
+            raise MongrelKVValidationError(
+                f"captured_token_origin must be integer >= 0, got {explicit_origin!r}"
+            )
+        if manifest_origin is not None and manifest_origin != explicit_origin:
+            raise MongrelKVCompatibilityError(
+                f"Explicit captured_token_origin ({explicit_origin}) conflicts with manifest ({manifest_origin})"
+            )
+        return explicit_origin
+    return manifest_origin if manifest_origin is not None else 0
+
+
+def hydrate_prompt_cache(
+    model: Optional[Any],
+    cache: List[Any],
+    page: Union[ParsedPage, LoadedMongrelKVPage],
+    *,
+    pos_offset: int = 0,
+    captured_token_origin: Optional[int] = None,
+    dtype: Optional[mx.Dtype] = None,
+    rope_dim: Optional[int] = None,
+    rope_base: Optional[float] = None,
+    rope_type: Optional[str] = None,
+    ple_eos_token_id: Optional[int] = None,
+    allow_partial_layer_type_mismatch: bool = False,
+    _allow_verified_prefilled_swa: bool = False,
+) -> MongrelKVHydrationResult:
+    """Hydrate a validated `.mkkv`, `MHSP`, or `CHSP` page into native mlx_lm caches."""
+    resolved_dtype = _infer_model_dtype(model) if dtype is None else dtype
+    origin = _resolve_captured_token_origin(page, captured_token_origin)
+    inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
+    if isinstance(inner, MongrelKVPage):
+        return _hydrate_mkkv(
+            model,
+            cache,
+            inner,
+            pos_offset=pos_offset,
+            captured_token_origin=origin,
+            dtype=resolved_dtype,
+            rope_dim=rope_dim,
+            rope_base=rope_base,
+            rope_type=rope_type,
+            allow_partial_layer_type_mismatch=allow_partial_layer_type_mismatch,
+            allow_verified_prefilled_swa=_allow_verified_prefilled_swa,
+        )
+    if origin != 0:
+        raise MongrelKVCompatibilityError(
+            f"Hybrid state pages require captured_token_origin == 0, got {origin}"
+        )
+    if isinstance(inner, Qwen4StatePage):
+        return _hydrate_mhsp(
+            model,
+            cache,
+            inner,
+            pos_offset=pos_offset,
+            dtype=resolved_dtype,
+            ple_eos_token_id=ple_eos_token_id,
+        )
+    if isinstance(inner, CascadeStatePage):
+        return _hydrate_chsp(
+            model,
+            cache,
+            inner,
+            pos_offset=pos_offset,
+            dtype=resolved_dtype,
+        )
+    raise MongrelKVValidationError(f"Unsupported page type {type(inner).__name__}")
+
+
+def prepare_and_hydrate_prompt_cache(
+    model: Any,
+    prompt_tokens: Sequence[int],
+    page: Union[ParsedPage, LoadedMongrelKVPage],
+    *,
+    pos_offset: int = 0,
+    captured_token_origin: Optional[int] = None,
+    max_kv_size: Optional[int] = None,
+    input_embeddings: Optional[mx.array] = None,
+    prefill_step_size: int = 2048,
+    dtype: Optional[mx.Dtype] = None,
+    rope_dim: Optional[int] = None,
+    rope_base: Optional[float] = None,
+    rope_type: Optional[str] = None,
+    ple_eos_token_id: Optional[int] = None,
+) -> Tuple[List[Any], List[int], MongrelKVHydrationResult]:
+    """Allocate a fresh cache, optionally prefill `prompt_tokens[:pos_offset]`, and hydrate."""
+    if (
+        isinstance(pos_offset, bool)
+        or not isinstance(pos_offset, int)
+        or pos_offset < 0
+    ):
+        raise MongrelKVValidationError(
+            f"pos_offset must be an integer >= 0, got {pos_offset!r}"
+        )
+    origin = _resolve_captured_token_origin(page, captured_token_origin)
+    delta_pos = pos_offset - origin
+    inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
+    tokens = [int(t) for t in prompt_tokens]
+    if pos_offset > 0 or delta_pos != 0:
+        if not isinstance(inner, MongrelKVPage):
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset or captured_token_origin is only supported for global-only .mkkv pages"
+            )
+        if inner.has_local_layers:
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset or RoPE delta is unsupported for MKKV scopes containing local SWA layers"
+            )
+        if input_embeddings is not None:
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset or RoPE delta is not supported with multimodal input_embeddings"
+            )
+    if pos_offset > 0 and len(tokens) <= pos_offset:
+        raise MongrelKVValidationError(
+            f"Prompt token length ({len(tokens)}) must exceed pos_offset ({pos_offset}) "
+            "to leave at least 1 continuation token"
+        )
+
+    cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+    if pos_offset > 0:
+        step = max(1, int(prefill_step_size))
+        prefix = tokens[:pos_offset]
+        y = mx.array(prefix, dtype=mx.int32)
+        for start in range(0, len(prefix), step):
+            chunk = y[start : start + step]
+            model(chunk[None], cache=cache)
+            mx.eval([c.state for c in cache])
+        continuation = tokens[pos_offset:]
+    else:
+        continuation = tokens
+
+    hydration = hydrate_prompt_cache(
+        model,
+        cache,
+        page,
+        pos_offset=pos_offset,
+        captured_token_origin=origin,
+        dtype=dtype,
+        rope_dim=rope_dim,
+        rope_base=rope_base,
+        rope_type=rope_type,
+        ple_eos_token_id=ple_eos_token_id,
+        _allow_verified_prefilled_swa=(pos_offset > 0),
+    )
+    return cache, continuation, hydration
+
+
+# ---------------------------------------------------------------------------
+# Live MLX Cache Extraction (Bolt MKKV v1/v2, Qwen4 MHSP v1/v2, Cascade 3 CHSP v1/v2)
+# ---------------------------------------------------------------------------
+
+
+def _extract_kv_entry_thd_f32(
+    entry: Any, layer_id: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    if not isinstance(entry, (KVCache, RotatingKVCache)):
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_id} expected KVCache for extraction, got {type(entry).__name__}"
+        )
+    if entry.keys is None or entry.values is None or entry.offset <= 0:
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_id} KVCache is empty (offset={entry.offset})"
+        )
+    n_tok = int(entry.offset)
+    if isinstance(entry, RotatingKVCache) and n_tok > int(entry.max_size):
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_id} RotatingKVCache has wrapped (offset={n_tok} > max_size={entry.max_size})"
+        )
+    k_slice = entry.keys[:, :, :n_tok, :].astype(mx.float32)
+    v_slice = entry.values[:, :, :n_tok, :].astype(mx.float32)
+    mx.eval(k_slice, v_slice)
+    k_np = np.asarray(k_slice, dtype=np.float32)
+    v_np = np.asarray(v_slice, dtype=np.float32)
+    if k_np.ndim != 4 or k_np.shape[0] != 1 or k_np.shape != v_np.shape:
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_id} K/V cache shape {k_np.shape} invalid for batch-1 extraction"
+        )
+    k_thd = np.ascontiguousarray(np.transpose(k_np[0], (1, 0, 2)), dtype=np.float32)
+    v_thd = np.ascontiguousarray(np.transpose(v_np[0], (1, 0, 2)), dtype=np.float32)
+    if not bool(np.all(np.isfinite(k_thd))) or not bool(np.all(np.isfinite(v_thd))):
+        raise MongrelKVValidationError(
+            f"Layer {layer_id} extracted K/V contains non-finite value"
+        )
+    return k_thd, v_thd
+
+
+def _resolve_ple_eos_token_id(model: Any) -> int:
+    raw_args = getattr(model, "args", None)
+    for obj in (
+        raw_args,
+        getattr(raw_args, "text", None),
+        getattr(raw_args, "text_config", None),
+    ):
+        if obj is None:
+            continue
+        val = (
+            obj.get("eos_token_id")
+            if isinstance(obj, Mapping)
+            else getattr(obj, "eos_token_id", None)
+        )
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, list) and val and isinstance(val[0], int):
+            return val[0]
+    return 0
+
+
+def extract_mkkv_page(
+    model: Any,
+    cache: Sequence[Any],
+    *,
+    version: int = 2,
+    scope: Optional[str] = None,
+    quant: Union[KvQuantKind, str] = KvQuantKind.INT4_G32,
+    last_layer_q8: bool = True,
+    strict_bolt_geometry: bool = False,
+) -> bytes:
+    """Extract a populated MLX prompt cache into canonical `.mkkv` v1/v2 wire bytes."""
+    caps = describe_mongrelkv_capabilities(model)
+    if not caps.supports_mkkv:
+        raise MongrelKVCompatibilityError(
+            f"Model arch {caps.arch_family!r} does not support MKKV extraction"
+        )
+    eff_scope = scope or caps.supported_mkkv_scopes[0]
+    if eff_scope not in SCOPE_LAYERS:
+        raise MongrelKVCompatibilityError(f"Unknown MKKV scope {eff_scope!r}")
+    target_lids = SCOPE_LAYERS[eff_scope]
+    eff_quant = (
+        quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(str(quant))
+    )
+
+    layers_kv: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    n_tokens: Optional[int] = None
+    n_kv_heads: Optional[int] = None
+    for lid in target_lids:
+        if lid >= len(cache):
+            raise MongrelKVCompatibilityError(
+                f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(cache)}"
+            )
+        k_thd, v_thd = _extract_kv_entry_thd_f32(cache[lid], lid)
+        t_cur, h_cur, _ = k_thd.shape
+        if n_tokens is None:
+            n_tokens, n_kv_heads = int(t_cur), int(h_cur)
+        elif t_cur != n_tokens or h_cur != n_kv_heads:
+            raise MongrelKVCompatibilityError(
+                f"Layer {lid} shape {(t_cur, h_cur)} disagrees with {(n_tokens, n_kv_heads)}"
+            )
+        layers_kv[lid] = (k_thd, v_thd)
+
+    assert n_tokens is not None and n_kv_heads is not None
+    if version == 1:
+        return encode_mkkv_v1(
+            scope=eff_scope,
+            quant=eff_quant,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=strict_bolt_geometry,
+        )
+    if version == 2:
+        layer_quants = {lid: eff_quant for lid in target_lids}
+        if last_layer_q8 and target_lids:
+            layer_quants[target_lids[-1]] = KvQuantKind.INT8_G32
+        return encode_mkkv_v2(
+            scope=eff_scope,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            layer_quants=layer_quants,
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=strict_bolt_geometry,
+        )
+    raise MongrelKVValidationError(f"Unsupported MKKV version {version}")
+
+
+def extract_mhsp_page(
+    model: Any,
+    cache: Sequence[Any],
+    tok_hist: Sequence[int],
+    *,
+    recurrent_quant: HybridRecurrentQuant = HybridRecurrentQuant.INT8_G32,
+    kv_type: Qwen4KvType = Qwen4KvType.F16,
+    model_fingerprint: bytes = b"\x00" * 32,
+    tokenizer_fingerprint: bytes = b"\x00" * 32,
+    adapter_fingerprint: bytes = b"\x00" * 32,
+    prefix_token_sha256: Optional[bytes] = None,
+    tmax: Optional[int] = None,
+    last_h_nextn: Optional[np.ndarray] = None,
+) -> bytes:
+    """Extract a populated Qwen4 MLX cache into canonical `MHSP` v1/v2 (`rec8`) bytes."""
+    caps = describe_mongrelkv_capabilities(model)
+    if not caps.supports_mhsp:
+        raise MongrelKVCompatibilityError(
+            f"Model arch {caps.arch_family!r} does not support MHSP extraction"
+        )
+    model_layers = _resolve_model_layers(model)
+    assert model_layers is not None
+    n_layers = len(model_layers)
+    if len(cache) != n_layers:
+        raise MongrelKVCompatibilityError(
+            f"Cache length {len(cache)} != model layers {n_layers}"
+        )
+    tok_arr = np.asarray(list(tok_hist), dtype=np.int32)
+    if tok_arr.ndim != 1 or tok_arr.size == 0:
+        raise MongrelKVCompatibilityError(
+            "MHSP extraction requires non-empty 1D tok_hist"
+        )
+    n_pos = int(tok_arr.size)
+    computed_prefix_sha = hashlib.sha256(tok_arr.astype("<i4").tobytes()).digest()
+    if prefix_token_sha256 is None:
+        eff_prefix_sha = computed_prefix_sha
+    else:
+        if bytes(prefix_token_sha256) != computed_prefix_sha:
+            raise MongrelKVValidationError(
+                "Explicit prefix_token_sha256 does not match SHA-256(le32(tok_hist))"
+            )
+        eff_prefix_sha = bytes(prefix_token_sha256)
+
+    def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
+        if obj is None:
+            return default
+        if isinstance(obj, Mapping):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    raw_args = getattr(model, "args", None)
+    text_args = (
+        _cfg_get(raw_args, "text") or _cfg_get(raw_args, "text_config") or raw_args
+    )
+    hidden = int(_cfg_get(text_args, "hidden_size"))
+    vocab = int(_cfg_get(text_args, "vocab_size"))
+    if int(np.min(tok_arr)) < 0 or int(np.max(tok_arr)) >= vocab:
+        raise MongrelKVCompatibilityError("tok_hist contains out-of-range token IDs")
+    hc = int(_cfg_get(text_args, "hc_count", 1))
+    ple_conv_k = int(_cfg_get(text_args, "ple_conv_kernel_size", 3))
+    ple_ngram = int(_cfg_get(text_args, "ngram_size", 3))
+    ple_index = caps.ple_layer_index if caps.ple_layer_index is not None else 0
+
+    first_qsa = model_layers[caps.global_layers[0]].self_attn
+    n_kv_heads = int(first_qsa.n_kv_heads)
+    head_dim = int(first_qsa.head_dim)
+    idx_mod = getattr(first_qsa, "indexer", None)
+    idx_hd = int(idx_mod.head_dim) if idx_mod is not None else 0
+    idx_kpool = int(idx_mod.compress_ratio) if idx_mod is not None else 1
+
+    first_gdn = model_layers[caps.gdn_layers[0]].linear_attn
+    gdn_nk = int(first_gdn.n_k)
+    gdn_nv = int(first_gdn.n_v)
+    gdn_dk = int(first_gdn.dk)
+    gdn_dv = int(first_gdn.dv)
+    gdn_dconv = int(first_gdn.conv_kernel_size)
+    ple_eos = _resolve_ple_eos_token_id(model)
+
+    layer_states: List[Qwen4LayerState] = []
+    ple_conv_arr: Optional[np.ndarray] = None
+    for lid in range(n_layers):
+        entry = cache[lid]
+        if lid in caps.global_layers:
+            if isinstance(entry, CacheList):
+                kv_c, idx_c = entry[0], entry[1]
+            else:
+                kv_c, idx_c = entry, None
+            k_thd, v_thd = _extract_kv_entry_thd_f32(kv_c, lid)
+            if k_thd.shape != (n_pos, n_kv_heads, head_dim):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} KV shape {k_thd.shape} != {(n_pos, n_kv_heads, head_dim)}"
+                )
+            k_bytes = encode_hybrid_kv_tensor(k_thd, kv_type)
+            v_bytes = encode_hybrid_kv_tensor(v_thd, kv_type)
+            presence = MHSP_PRESENCE_KV
+            indexer_state = None
+            pool_stride = max(1, idx_kpool)
+            n_pool = n_pos // pool_stride
+            if idx_c is not None and idx_hd > 0:
+                if (
+                    idx_c.keys is None
+                    or idx_c.values is None
+                    or int(idx_c.offset) != n_pos
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} indexer cache offset != n_pos ({n_pos})"
+                    )
+                raw_k_mx = idx_c.keys[0, 0, :n_pos, :].astype(mx.float32)
+                blk_v_mx = idx_c.values[0, 0, :n_pos, :].astype(mx.float32)
+                mx.eval(raw_k_mx, blk_v_mx)
+                raw_k = np.asarray(raw_k_mx, dtype=np.float32)
+                blk_v = np.asarray(blk_v_mx, dtype=np.float32)
+                ring = np.zeros((MHSP_INDEXER_RING_ENTRIES, idx_hd), dtype=np.float32)
+                ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
+                for p in range(ring_start, n_pos):
+                    ring[p & (MHSP_INDEXER_RING_ENTRIES - 1)] = raw_k[p]
+                pooled = np.zeros((n_pool, idx_hd), dtype=np.float32)
+                for blk in range(n_pool):
+                    pooled[blk] = blk_v[(blk + 1) * pool_stride - 1]
+                indexer_state = Qwen4IndexerState(ring=ring, pooled_keys=pooled)
+                presence |= MHSP_PRESENCE_INDEXER
+            layer_states.append(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=lid,
+                        layer_type=MHSP_LAYER_TYPE_QSA,
+                        presence=presence,
+                        pool_stride=pool_stride,
+                        n_pool=n_pool,
+                    ),
+                    k_bytes=k_bytes,
+                    v_bytes=v_bytes,
+                    indexer=indexer_state,
+                )
+            )
+        else:
+            if not isinstance(entry, ArraysCache) or len(entry.cache) < 2:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} requires populated ArraysCache(size>=2)"
+                )
+            if entry[0] is None or entry[1] is None:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} cache is empty"
+                )
+            conv_mx = entry[0][0].astype(mx.float32)
+            state_mx = entry[1][0].astype(mx.float32)
+            mx.eval(conv_mx, state_mx)
+            conv_np = np.ascontiguousarray(np.asarray(conv_mx, dtype=np.float32))
+            state_np = np.ascontiguousarray(np.asarray(state_mx, dtype=np.float32))
+            if lid == ple_index and len(entry.cache) >= 4:
+                if entry[2] is None:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP PLE layer {lid} conv state missing"
+                    )
+                ple_mx = entry[2][0].astype(mx.float32)
+                mx.eval(ple_mx)
+                ple_conv_arr = np.ascontiguousarray(
+                    np.asarray(ple_mx, dtype=np.float32).reshape(
+                        ple_conv_k - 1, ple_ngram, hc, hidden
+                    )
+                )
+                if entry[3] is not None and ple_ngram > 1:
+                    mx.eval(entry[3])
+                    cached_prev = [
+                        int(x) ^ int(ple_eos) for x in np.asarray(entry[3][0]).tolist()
+                    ]
+                    need = ple_ngram - 1
+                    exp_tail = tok_arr[-need:].tolist()
+                    if len(exp_tail) < need:
+                        exp_tail = [ple_eos] * (need - len(exp_tail)) + exp_tail
+                    if cached_prev != exp_tail:
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP PLE cached token tail {cached_prev} disagrees with tok_hist tail {exp_tail}"
+                        )
+            pool_stride = max(1, idx_kpool)
+            layer_states.append(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=lid,
+                        layer_type=MHSP_LAYER_TYPE_GDN,
+                        presence=MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV,
+                        pool_stride=pool_stride,
+                        n_pool=n_pos // pool_stride,
+                    ),
+                    gdn=Qwen4GdnState(conv_state=conv_np, state=state_np),
+                )
+            )
+
+    if ple_conv_arr is None:
+        ple_conv_arr = np.zeros(
+            (ple_conv_k - 1, ple_ngram, hc, hidden), dtype=np.float32
+        )
+    nextn_arr = (
+        np.zeros((hc, hidden), dtype=np.float32)
+        if last_h_nextn is None
+        else np.ascontiguousarray(last_h_nextn, dtype=np.float32).reshape(hc, hidden)
+    )
+    version = (
+        HYBRID_STATE_PAGE_VERSION_V1
+        if recurrent_quant == HybridRecurrentQuant.FP32
+        else HYBRID_STATE_PAGE_VERSION_V2
+    )
+    flags = 0
+    if recurrent_quant == HybridRecurrentQuant.INT8_G32:
+        flags = HYBRID_FLAG_RECURRENT_QUANT_INT8_G32
+    elif recurrent_quant == HybridRecurrentQuant.BF16:
+        flags = HYBRID_FLAG_RECURRENT_QUANT_BF16
+    env = HybridEnvelope(
+        magic=MHSP_MAGIC,
+        version=version,
+        flags=flags,
+        header_bytes=HYBRID_ENVELOPE_BYTES
+        + MHSP_FIXED_HEADER_BYTES
+        + len(layer_states) * MHSP_LAYER_ROW_BYTES,
+        payload_bytes=0,
+        n_pos=n_pos,
+        tmax=max(n_pos, int(tmax)) if tmax is not None else n_pos,
+        model_fingerprint=model_fingerprint,
+        tokenizer_fingerprint=tokenizer_fingerprint,
+        adapter_fingerprint=adapter_fingerprint,
+        prefix_token_sha256=eff_prefix_sha,
+    )
+    hdr = Qwen4Header(
+        hidden=hidden,
+        n_layers=n_layers,
+        n_qsa=len(caps.global_layers),
+        n_gdn=len(caps.gdn_layers),
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        ple_index=ple_index,
+        hc=hc,
+        gdn_nk=gdn_nk,
+        gdn_nv=gdn_nv,
+        gdn_dk=gdn_dk,
+        gdn_dv=gdn_dv,
+        gdn_dconv=gdn_dconv,
+        ple_conv_k=ple_conv_k,
+        ple_ngram=ple_ngram,
+        vocab=vocab,
+        kv_type=kv_type,
+        has_mtp=0,
+        enable_thinking=0,
+    )
+    page = Qwen4StatePage(
+        envelope=env,
+        header=hdr,
+        layers=tuple(layer_states),
+        ple_conv=ple_conv_arr,
+        tok_hist=tok_arr,
+        last_h_nextn=nextn_arr,
+    )
+    return encode_mhsp(page, quant=recurrent_quant)
+
+
+def extract_chsp_page(
+    model: Any,
+    cache: Sequence[Any],
+    *,
+    recurrent_quant: HybridRecurrentQuant = HybridRecurrentQuant.INT8_G32,
+    kv_type: CascadeKvType = CascadeKvType.F16,
+    model_fingerprint: bytes = b"\x00" * 32,
+    tokenizer_fingerprint: bytes = b"\x00" * 32,
+    adapter_fingerprint: bytes = b"\x00" * 32,
+    prefix_token_sha256: bytes = b"\x00" * 32,
+    tmax: Optional[int] = None,
+    last_hidden: Optional[np.ndarray] = None,
+    position_contract: bytes = b"cascade_nope_v1",
+) -> bytes:
+    """Extract a populated Cascade 3 / Nemotron-H MLX cache into canonical `CHSP` v1/v2 (`rec8`) bytes."""
+    caps = describe_mongrelkv_capabilities(model)
+    if not caps.supports_chsp:
+        raise MongrelKVCompatibilityError(
+            f"Model arch {caps.arch_family!r} does not support CHSP extraction"
+        )
+    expected_entries = len(caps.mamba2_layers) + len(caps.global_layers)
+    if len(cache) != expected_entries:
+        raise MongrelKVCompatibilityError(
+            f"CHSP extraction expects {expected_entries} cache entries, got {len(cache)}"
+        )
+    args = getattr(model, "args", None)
+    hidden = int(getattr(args, "hidden_size"))
+    n_heads = int(getattr(args, "num_attention_heads"))
+    n_kv_heads = int(getattr(args, "num_key_value_heads"))
+    head_dim = int(getattr(args, "head_dim", None) or (hidden // n_heads))
+    ssm_conv_kernel = int(getattr(args, "conv_kernel"))
+    ssm_n_heads = int(getattr(args, "mamba_num_heads"))
+    ssm_head_dim = int(getattr(args, "mamba_head_dim"))
+    ssm_inner_size = ssm_n_heads * ssm_head_dim
+    ssm_n_groups = int(getattr(args, "n_groups"))
+    ssm_state_size = int(getattr(args, "ssm_state_size"))
+
+    pattern_str = getattr(args, "hybrid_override_pattern", None)
+    if isinstance(pattern_str, str) and pattern_str:
+        layer_pattern = pattern_str.encode("ascii")
+    elif isinstance(pattern_str, (list, tuple)) and pattern_str:
+        layer_pattern = "".join(str(c) for c in pattern_str).encode("ascii")
+    else:
+        model_layers = _resolve_model_layers(model) or ()
+        chars = []
+        for ml in model_layers:
+            k = _classify_model_layer(ml)
+            chars.append(
+                "M" if k == "mamba2" else ("*" if k == "full_attention" else "E")
+            )
+        layer_pattern = "".join(chars).encode("ascii")
+
+    mamba_layers: List[CascadeMambaLayer] = []
+    attn_layers: List[CascadeAttnLayer] = []
+    n_pos: Optional[int] = None
+    for c_idx, entry in enumerate(cache):
+        if isinstance(entry, ArraysCache):
+            if len(entry.cache) < 2 or entry[0] is None or entry[1] is None:
+                raise MongrelKVCompatibilityError(f"CHSP Mamba cache[{c_idx}] is empty")
+            conv_mx = entry[0][0].astype(mx.float32)
+            ssm_mx = entry[1][0].astype(mx.float32)
+            mx.eval(conv_mx, ssm_mx)
+            mamba_layers.append(
+                CascadeMambaLayer(
+                    conv_state=np.ascontiguousarray(
+                        np.asarray(conv_mx, dtype=np.float32)
+                    ),
+                    ssm_state=np.ascontiguousarray(
+                        np.asarray(ssm_mx, dtype=np.float32)
+                    ),
+                )
+            )
+        elif isinstance(entry, KVCache) and not isinstance(entry, RotatingKVCache):
+            k_thd, v_thd = _extract_kv_entry_thd_f32(entry, c_idx)
+            if n_pos is None:
+                n_pos = int(k_thd.shape[0])
+            elif int(k_thd.shape[0]) != n_pos:
+                raise MongrelKVCompatibilityError(
+                    f"CHSP attention cache[{c_idx}] n_pos={k_thd.shape[0]} != {n_pos}"
+                )
+            attn_layers.append(
+                CascadeAttnLayer(
+                    k_bytes=encode_hybrid_kv_tensor(k_thd, kv_type),
+                    v_bytes=encode_hybrid_kv_tensor(v_thd, kv_type),
+                )
+            )
+        else:
+            raise MongrelKVCompatibilityError(
+                f"Unsupported CHSP cache[{c_idx}] type {type(entry).__name__}"
+            )
+
+    if n_pos is None or n_pos <= 0:
+        raise MongrelKVCompatibilityError(
+            "CHSP extraction requires non-empty attention KV cache"
+        )
+    lh_arr = (
+        np.zeros((hidden,), dtype=np.float32)
+        if last_hidden is None
+        else np.ascontiguousarray(last_hidden, dtype=np.float32).reshape(hidden)
+    )
+    version = (
+        HYBRID_STATE_PAGE_VERSION_V1
+        if recurrent_quant == HybridRecurrentQuant.FP32
+        else HYBRID_STATE_PAGE_VERSION_V2
+    )
+    flags = 0
+    if recurrent_quant == HybridRecurrentQuant.INT8_G32:
+        flags = HYBRID_FLAG_RECURRENT_QUANT_INT8_G32
+    elif recurrent_quant == HybridRecurrentQuant.BF16:
+        flags = HYBRID_FLAG_RECURRENT_QUANT_BF16
+    env = HybridEnvelope(
+        magic=CHSP_MAGIC,
+        version=version,
+        flags=flags,
+        header_bytes=HYBRID_ENVELOPE_BYTES
+        + CHSP_FIXED_HEADER_BYTES
+        + len(position_contract)
+        + len(layer_pattern),
+        payload_bytes=0,
+        n_pos=n_pos,
+        tmax=max(n_pos, int(tmax)) if tmax is not None else n_pos,
+        model_fingerprint=model_fingerprint,
+        tokenizer_fingerprint=tokenizer_fingerprint,
+        adapter_fingerprint=adapter_fingerprint,
+        prefix_token_sha256=prefix_token_sha256,
+    )
+    hdr = CascadeHeader(
+        hidden=hidden,
+        n_mamba=len(mamba_layers),
+        n_attn=len(attn_layers),
+        n_heads=n_heads,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        rope_dim=0,
+        ssm_conv_kernel=ssm_conv_kernel,
+        ssm_inner_size=ssm_inner_size,
+        ssm_n_groups=ssm_n_groups,
+        ssm_state_size=ssm_state_size,
+        ssm_n_heads=ssm_n_heads,
+        ssm_head_dim=ssm_head_dim,
+        kv_type=kv_type,
+        last_hidden_valid=1,
+        position_contract=position_contract,
+        layer_pattern=layer_pattern,
+    )
+    page = CascadeStatePage(
+        envelope=env,
+        header=hdr,
+        mamba_layers=tuple(mamba_layers),
+        attn_layers=tuple(attn_layers),
+        last_hidden=lh_arr,
+    )
+    return encode_chsp(page, quant=recurrent_quant)
+
+
+def extract_mongrelkv_page(
+    model: Any,
+    cache: Sequence[Any],
+    *,
+    tok_hist: Optional[Sequence[int]] = None,
+    **kwargs: Any,
+) -> bytes:
+    """Unified auto-dispatch extractor routing Bolt MKKV, Qwen4 MHSP, and Cascade 3 CHSP."""
+    caps = describe_mongrelkv_capabilities(model)
+    if caps.supports_mkkv:
+        return extract_mkkv_page(model, cache, **kwargs)
+    if caps.supports_mhsp:
+        if tok_hist is None:
+            raise MongrelKVCompatibilityError("MHSP extraction requires tok_hist")
+        return extract_mhsp_page(model, cache, tok_hist, **kwargs)
+    if caps.supports_chsp:
+        return extract_chsp_page(model, cache, **kwargs)
+    raise MongrelKVCompatibilityError(
+        f"Loaded model arch {caps.arch_family!r} does not support MongrelKV extraction"
+    )
