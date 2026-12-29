@@ -1127,23 +1127,56 @@ def compute_base_vo_fingerprint(
     return h.hexdigest() if hashed_any else None
 
 
+def _parse_strict_json_object(raw: bytes, label: str) -> Dict[str, Any]:
+    """Parse a UTF-8 JSON object rejecting duplicate keys and non-standard NaN/Infinity."""
+
+    def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    try:
+        obj = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
+    except Exception as exc:
+        raise MongrelKVSecurityError(f"Malformed {label}: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise MongrelKVSecurityError(f"Malformed {label}: root must be a JSON object")
+    return obj
+
+
 def read_base_fingerprint(model_dir: Union[str, Path]) -> Optional[Dict[str, Any]]:
     """Read `mindfall_base_fingerprint.json` from `model_dir`, failing closed if malformed."""
     fp_path = Path(model_dir) / BASE_FINGERPRINT_FILENAME
     if not fp_path.is_file():
         return None
     try:
-        obj = json.loads(fp_path.read_text(encoding="utf-8"))
-    except Exception as exc:
+        raw = fp_path.read_bytes()
+    except OSError as exc:
         raise MongrelKVSecurityError(
             f"Malformed {BASE_FINGERPRINT_FILENAME}: {exc}"
         ) from exc
+    obj = _parse_strict_json_object(raw, BASE_FINGERPRINT_FILENAME)
+    if obj.get("schema") not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS:
+        raise MongrelKVSecurityError(
+            f"Unsupported {BASE_FINGERPRINT_FILENAME} schema {obj.get('schema')!r}"
+        )
     if (
-        not isinstance(obj, dict)
-        or obj.get("schema") not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS
+        "is_oscar_rv_folded" in obj
+        and obj["is_oscar_rv_folded"] is not None
+        and not isinstance(obj["is_oscar_rv_folded"], bool)
     ):
         raise MongrelKVSecurityError(
-            f"Unsupported {BASE_FINGERPRINT_FILENAME} schema {obj.get('schema') if isinstance(obj, dict) else None!r}"
+            f"{BASE_FINGERPRINT_FILENAME} is_oscar_rv_folded must be boolean"
         )
     return obj
 
@@ -3767,12 +3800,9 @@ def load_mongrelkv_page(
                     dir_fd, f"{leaf}.manifest.json", 4 * 1024 * 1024, optional=True
                 )
             if raw_manifest is not None:
-                try:
-                    manifest_obj = json.loads(raw_manifest.decode("utf-8"))
-                except Exception as exc:
-                    raise MongrelKVSecurityError(
-                        f"Malformed sidecar manifest for {leaf}: {exc}"
-                    ) from exc
+                manifest_obj = _parse_strict_json_object(
+                    raw_manifest, f"sidecar manifest for {leaf}"
+                )
             raw_sidecar_bytes = _read_confined_leaf_fd(
                 dir_fd, f"{stem}.raw", MAX_MONGREL_KV_BLOB_BYTES, optional=True
             )
@@ -3814,12 +3844,9 @@ def load_mongrelkv_page(
                         "Sidecar manifest path escapes allowed MongrelKV directory"
                     )
             raw_manifest = _read_bounded_regular_file(mpath_resolved, 4 * 1024 * 1024)
-            try:
-                manifest_obj = json.loads(raw_manifest.decode("utf-8"))
-            except Exception as exc:
-                raise MongrelKVSecurityError(
-                    f"Malformed sidecar manifest {mpath}: {exc}"
-                ) from exc
+            manifest_obj = _parse_strict_json_object(
+                raw_manifest, f"sidecar manifest {mpath}"
+            )
         if rpath is not None:
             try:
                 rpath_resolved = rpath.resolve(strict=True)
@@ -4230,18 +4257,25 @@ def _infer_layer_rope_params(
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} has no attention module for RoPE rebasing"
         )
-    if getattr(attn, "k_norm_after_rope", False) or getattr(
-        attn, "has_k_norm_after_rope", False
+    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+    model_type = str(
+        getattr(model, "model_type", "") or getattr(cfg, "model_type", "") or ""
+    ).lower()
+    if model_type in ("nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"):
+        return 0, 10000.0, "none", 1.0
+    if (
+        getattr(attn, "k_norm_after_rope", False)
+        or getattr(attn, "has_k_norm_after_rope", False)
+        or (cfg is not None and getattr(cfg, "has_k_norm_after_rope", False))
     ):
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} applies K-norm after RoPE; non-zero RoPE delta is unsupported"
         )
     rope = getattr(attn, "rope", None)
     if rope is None:
-        return 0, 10000.0, "proportional", 1.0
+        return 0, 10000.0, "none", 1.0
 
     # Check both nested and flat `rope_parameters` / `rope_scaling`.
-    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
     is_sliding = getattr(attn, "is_sliding", False)
     key = "sliding_attention" if is_sliding else "full_attention"
     rp: Optional[Dict[str, Any]] = None

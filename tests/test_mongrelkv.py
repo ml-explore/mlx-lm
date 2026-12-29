@@ -2741,6 +2741,108 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             )
             self.assertIsInstance(rq_c.get(), MongrelKVCompatibilityError)
 
+    def test_pr_review_strict_json_knorm_and_pure_nope(self):
+        """Regression tests for strict JSON manifest/fingerprint parsing, cfg K-norm, and pure-NoPE."""
+        from mlx_lm.models.mongrelkv import (
+            BASE_FINGERPRINT_FILENAME,
+            _infer_layer_rope_params,
+            read_base_fingerprint,
+        )
+
+        # 1. Duplicate JSON keys and NaN/Infinity MUST fail closed in .manifest.json
+        #    (both direct path and confined allowed_dir path) and base_fingerprint.
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            tiny_kv = {
+                lid: (
+                    np.zeros((2, 2, 32), dtype=np.float32),
+                    np.zeros((2, 2, 32), dtype=np.float32),
+                )
+                for lid in (5, 11, 17, 23)
+            }
+            page_blob = encode_mkkv_v2(
+                scope="fa_5_11_17_23",
+                n_tokens=2,
+                layers_kv=tiny_kv,
+                layer_quants={
+                    5: KvQuantKind.INT4_G32,
+                    11: KvQuantKind.INT4_G32,
+                    17: KvQuantKind.INT4_G32,
+                    23: KvQuantKind.INT8_G32,
+                },
+            )
+            (pdir / "p.mkkv").write_bytes(page_blob)
+
+            for bad_json in (
+                '{"enable_thinking": false, "enable_thinking": true}',
+                '{"captured_token_origin": NaN}',
+                '{"captured_token_origin": Infinity}',
+                '["not", "an", "object"]',
+            ):
+                (pdir / "p.manifest.json").write_text(bad_json, encoding="utf-8")
+                with self.assertRaises(MongrelKVSecurityError):
+                    load_mongrelkv_page(pdir / "p.mkkv")
+                with self.assertRaises(MongrelKVSecurityError):
+                    load_mongrelkv_page("p.mkkv", allowed_dir=pdir)
+
+            for bad_fp in (
+                '{"schema": "mindfall.base_fingerprint.v2", "schema": "mindfall.base_fingerprint.v2"}',
+                '{"schema": "mindfall.base_fingerprint.v2", "score": NaN}',
+                '{"schema": "mindfall.base_fingerprint.v2", "is_oscar_rv_folded": "yes"}',
+            ):
+                (pdir / BASE_FINGERPRINT_FILENAME).write_text(bad_fp, encoding="utf-8")
+                with self.assertRaises(MongrelKVSecurityError):
+                    read_base_fingerprint(pdir)
+
+        # 2. cfg.has_k_norm_after_rope=True MUST fail closed in _infer_layer_rope_params.
+        knorm_model = SimpleNamespace(
+            model_type="qwen3",
+            layers=[
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(
+                        config=SimpleNamespace(
+                            model_type="qwen3",
+                            has_k_norm_after_rope=True,
+                            rope_theta=10000.0,
+                        ),
+                        rope=SimpleNamespace(dims=64),
+                    )
+                )
+            ],
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            _infer_layer_rope_params(knorm_model, 0, 64)
+
+        # 3. Pure-NoPE Nemotron-H MUST return rope_dim=0, rope_type="none" regardless
+        #    of any unused partial_rotary_factor on config/rope_parameters.
+        nope_model = SimpleNamespace(
+            model_type="nemotron_h",
+            args=SimpleNamespace(
+                model_type="nemotron_h",
+                partial_rotary_factor=0.5,
+                rope_parameters={
+                    "rope_type": "default",
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.5,
+                },
+            ),
+            layers=[
+                SimpleNamespace(
+                    mixer=SimpleNamespace(
+                        config=SimpleNamespace(
+                            model_type="nemotron_h",
+                            partial_rotary_factor=0.5,
+                        ),
+                        rope=SimpleNamespace(dims=32),
+                    )
+                )
+            ],
+        )
+        self.assertEqual(
+            _infer_layer_rope_params(nope_model, 0, 64),
+            (0, 10000.0, "none", 1.0),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
