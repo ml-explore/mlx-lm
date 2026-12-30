@@ -2682,6 +2682,12 @@ class Qwen4Header:
             "MHSP KV tensor bytes",
         )
 
+    def kv_f32_bytes(self, n_pos: int) -> int:
+        return _checked_hybrid_byte_len(
+            (n_pos, self.n_kv_heads, self.head_dim, 4),
+            "MHSP materialized FP32 KV tensor bytes",
+        )
+
     def indexer_ring_elements(self) -> int:
         return _checked_hybrid_byte_len(
             (MHSP_INDEXER_RING_ENTRIES, self.idx_hd), "MHSP indexer ring elements"
@@ -3056,6 +3062,68 @@ def encode_mhsp(
     """Serialize a validated `Qwen4StatePage` to MHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
     page.validate()
     family_header = page.header.encode()
+    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
+
+    # Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
+    n_pos = page.envelope.n_pos
+    kv_wire_pair = _checked_hybrid_byte_len(
+        (2, page.header.kv_tensor_bytes(n_pos)), "MHSP KV wire pair"
+    )
+    kv_fp32_pair = _checked_hybrid_byte_len(
+        (2, page.header.kv_f32_bytes(n_pos)), "MHSP KV FP32 pair"
+    )
+    ring_b = _checked_hybrid_byte_len(
+        (page.header.indexer_ring_elements(), 4), "MHSP indexer ring bytes"
+    )
+    conv_b = _checked_hybrid_byte_len(
+        (page.header.gdn_conv_elements(), 4), "MHSP GDN conv bytes"
+    )
+    state_el = page.header.gdn_state_elements()
+    wire_state_b = quant.encoded_byte_len(state_el, "MHSP GDN state")
+    fp32_state_b = _checked_hybrid_byte_len(
+        (state_el, 4), "MHSP expanded FP32 GDN state"
+    )
+    ple_b = _checked_hybrid_byte_len(
+        (page.header.ple_conv_elements(), 4), "MHSP PLE conv bytes"
+    )
+    tok_b = _checked_hybrid_byte_len((n_pos, 4), "MHSP tok_hist bytes")
+    nextn_b = _checked_hybrid_byte_len(
+        (page.header.nextn_elements(), 4), "MHSP last_h_nextn bytes"
+    )
+    row_table_b = _checked_hybrid_byte_len(
+        (len(page.layers), MHSP_LAYER_ROW_BYTES), "MHSP layer rows"
+    )
+    wire_body = 0
+    expanded_body = 0
+    for layer in page.layers:
+        p = layer.row.presence
+        if p & MHSP_PRESENCE_KV:
+            wire_body += kv_wire_pair
+            expanded_body += kv_fp32_pair
+        if p & MHSP_PRESENCE_INDEXER:
+            pool_b = _checked_hybrid_byte_len(
+                (layer.row.n_pool, page.header.idx_hd, 4), "MHSP pooled indexer bytes"
+            )
+            wire_body += ring_b + pool_b
+            expanded_body += ring_b + pool_b
+        if p & MHSP_PRESENCE_CONV:
+            wire_body += conv_b
+            expanded_body += conv_b
+        if p & MHSP_PRESENCE_GDN:
+            wire_body += wire_state_b
+            expanded_body += fp32_state_b
+    tail_b = ple_b + tok_b + nextn_b
+    total = header_bytes + row_table_b + wire_body + tail_b
+    if total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"MHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+    expanded_total = header_bytes + row_table_b + expanded_body + tail_b
+    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+
     payload = bytearray()
     for layer in page.layers:
         payload.extend(layer.row.encode())
@@ -3080,28 +3148,6 @@ def encode_mhsp(
     payload.extend(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
     payload.extend(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
     payload.extend(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
-
-    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
-    total = header_bytes + len(payload)
-    if total > MAX_HYBRID_PAGE_BYTES:
-        raise MongrelKVValidationError(
-            f"MHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
-        )
-    # Decompression-bomb guard: ensure expanded FP32 v1 size also fits ceiling.
-    n_gdn_state_rows = sum(
-        1 for layer in page.layers if layer.row.presence & MHSP_PRESENCE_GDN
-    )
-    if n_gdn_state_rows > 0:
-        state_el = page.header.gdn_state_elements()
-        fp32_bytes = _checked_hybrid_byte_len(
-            (state_el, 4), "MHSP expanded FP32 GDN state"
-        )
-        wire_bytes = quant.encoded_byte_len(state_el, "MHSP GDN state")
-        expanded_total = total + max(0, fp32_bytes - wire_bytes) * n_gdn_state_rows
-        if expanded_total > MAX_HYBRID_PAGE_BYTES:
-            raise MongrelKVValidationError(
-                f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
-            )
 
     env = HybridEnvelope(
         magic=MHSP_MAGIC,
@@ -3160,8 +3206,12 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
     for row in rows:
         if row.presence & MHSP_PRESENCE_KV:
             pair = _checked_hybrid_byte_len((2, kv_bytes), "MHSP KV pair bytes")
+            pair_f32 = _checked_hybrid_byte_len(
+                (2, header.kv_f32_bytes(n_pos)),
+                "MHSP materialized FP32 KV pair bytes",
+            )
             expected_body += pair
-            expanded_body += pair
+            expanded_body += pair_f32
         if row.presence & MHSP_PRESENCE_INDEXER:
             ring_b = _checked_hybrid_byte_len((ring_el, 4), "MHSP indexer ring bytes")
             pool_b = _checked_hybrid_byte_len(
@@ -3313,6 +3363,12 @@ class CascadeHeader:
             "CHSP attention tensor bytes",
         )
 
+    def attn_f32_tensor_bytes(self, n_pos: int) -> int:
+        return _checked_hybrid_byte_len(
+            (n_pos, self.n_kv_heads, self.head_dim, 4),
+            "CHSP materialized FP32 attention tensor bytes",
+        )
+
     def validate(self) -> None:
         if self.last_hidden_valid != 1:
             raise MongrelKVValidationError(
@@ -3333,6 +3389,14 @@ class CascadeHeader:
         ):
             raise MongrelKVValidationError(
                 f"CHSP rope_dim ({self.rope_dim}) must be even and <= head_dim ({self.head_dim})"
+            )
+        if self.n_mamba > 0 and (
+            self.ssm_n_heads <= 0
+            or self.ssm_head_dim <= 0
+            or self.ssm_state_size <= 0
+        ):
+            raise MongrelKVValidationError(
+                "CHSP with n_mamba > 0 requires ssm_n_heads, ssm_head_dim, and ssm_state_size >= 1"
             )
         if self.ssm_inner_size != self.ssm_n_heads * self.ssm_head_dim:
             raise MongrelKVValidationError(
@@ -3507,6 +3571,51 @@ def encode_chsp(
     """Serialize a validated `CascadeStatePage` to CHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
     page.validate()
     family_header = page.header.encode()
+    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
+
+    conv_el = page.header.conv_elements()
+    ssm_el = page.header.ssm_elements()
+    conv_bytes = _checked_hybrid_byte_len((conv_el, 4), "CHSP conv bytes")
+    ssm_bytes = quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")
+    total_mamba_bytes = _checked_hybrid_byte_len(
+        (page.header.n_mamba, conv_bytes + ssm_bytes), "CHSP total mamba bytes"
+    )
+    total_attn_bytes = _checked_hybrid_byte_len(
+        (page.header.n_attn, 2, page.header.attn_tensor_bytes(page.envelope.n_pos)),
+        "CHSP total attn bytes",
+    )
+    last_hidden_bytes = _checked_hybrid_byte_len(
+        (page.header.hidden, 4), "CHSP last_hidden bytes"
+    )
+    total = header_bytes + total_mamba_bytes + total_attn_bytes + last_hidden_bytes
+    if total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"CHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+    expanded_mamba_layer = _checked_hybrid_byte_len(
+        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
+    )
+    expanded_attn_bytes = _checked_hybrid_byte_len(
+        (
+            page.header.n_attn,
+            2,
+            page.header.attn_f32_tensor_bytes(page.envelope.n_pos),
+        ),
+        "CHSP materialized FP32 attn bytes",
+    )
+    expanded_total = (
+        header_bytes
+        + _checked_hybrid_byte_len(
+            (page.header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
+        )
+        + expanded_attn_bytes
+        + last_hidden_bytes
+    )
+    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        raise MongrelKVValidationError(
+            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+        )
+
     payload = bytearray()
     for layer in page.mamba_layers:
         payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
@@ -3515,37 +3624,6 @@ def encode_chsp(
         payload.extend(layer.k_bytes)
         payload.extend(layer.v_bytes)
     payload.extend(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
-
-    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
-    total = header_bytes + len(payload)
-    if total > MAX_HYBRID_PAGE_BYTES:
-        raise MongrelKVValidationError(
-            f"CHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
-        )
-    conv_el = page.header.conv_elements()
-    ssm_el = page.header.ssm_elements()
-    expanded_mamba_layer = _checked_hybrid_byte_len(
-        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
-    )
-    expanded_total = (
-        header_bytes
-        + _checked_hybrid_byte_len(
-            (page.header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
-        )
-        + _checked_hybrid_byte_len(
-            (
-                page.header.n_attn,
-                2,
-                page.header.attn_tensor_bytes(page.envelope.n_pos),
-            ),
-            "CHSP expanded attn",
-        )
-        + _checked_hybrid_byte_len((page.header.hidden, 4), "CHSP last_hidden")
-    )
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
-        raise MongrelKVValidationError(
-            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
-        )
     env = HybridEnvelope(
         magic=CHSP_MAGIC,
         version=quant.wire_version,
@@ -3595,12 +3673,16 @@ def parse_chsp(blob: bytes) -> CascadeStatePage:
     expanded_mamba_layer = _checked_hybrid_byte_len(
         (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
     )
+    expanded_attn_bytes = _checked_hybrid_byte_len(
+        (header.n_attn, 2, header.attn_f32_tensor_bytes(envelope.n_pos)),
+        "CHSP materialized FP32 attn bytes",
+    )
     expanded_total = (
         envelope.header_bytes
         + _checked_hybrid_byte_len(
             (header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
         )
-        + total_attn_bytes
+        + expanded_attn_bytes
         + last_hidden_bytes
     )
     if expanded_total > MAX_HYBRID_PAGE_BYTES:
@@ -4890,6 +4972,8 @@ def _concrete_layer_count(model: Any, model_layers: Sequence[Any]) -> int:
 
 def _classify_model_layer(ml: Any) -> str:
     bt = getattr(ml, "block_type", None)
+    if isinstance(bt, str):
+        bt = bt.lower()
     if bt == "m":
         return "mamba2"
     if bt in ("*", "a"):

@@ -3134,6 +3134,206 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
         )
         self.assertEqual(escape_standard_cache_salt("normal"), "normal")
 
+    def test_nemotron_h_uppercase_moe_layer_classification_and_chsp_extract(self):
+        """Nemotron-H uppercase 'E' MoE blocks must classify as 'other', not 'mamba2'."""
+        args = nemotron_h.ModelArgs(
+            model_type="nemotron_h",
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            max_position_embeddings=128,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            attention_bias=False,
+            mamba_num_heads=2,
+            mamba_head_dim=16,
+            mamba_proj_bias=False,
+            ssm_state_size=8,
+            conv_kernel=4,
+            n_groups=2,
+            mlp_bias=False,
+            layer_norm_epsilon=1e-5,
+            use_bias=False,
+            use_conv_bias=True,
+            moe_intermediate_size=32,
+            moe_shared_expert_intermediate_size=32,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            n_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+            routed_scaling_factor=1.0,
+            hybrid_override_pattern=["M", "E", "M", "*", "E"],
+        )
+        model = nemotron_h.Model(args)
+        caps = describe_mongrelkv_capabilities(model)
+        self.assertTrue(caps.supports_chsp)
+        self.assertEqual(caps.mamba2_layers, (0, 2))
+        self.assertEqual(caps.global_layers, (3,))
+
+        cache = model.make_cache()
+        self.assertEqual(len(cache), 3)
+        _ = model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=cache)
+        mx.eval([c.state for c in cache])
+        blob = extract_chsp_page(model, cache)
+        parsed = parse_chsp(blob)
+        self.assertEqual(parsed.header.n_mamba, 2)
+        self.assertEqual(parsed.header.n_attn, 1)
+        self.assertEqual(parsed.header.layer_pattern, b"MEM*E")
+
+    def test_mhsp_chsp_expanded_fp32_kv_accounting_and_zero_width_ssm_guard(self):
+        """MHSP/CHSP encode and parse must enforce expanded FP32 KV bytes against the ceiling."""
+        from unittest import mock
+        import mlx_lm.models.mongrelkv as mk_mod
+
+        # 1. CHSP zero-width SSM guard when n_mamba > 0.
+        with self.assertRaises(MongrelKVValidationError):
+            CascadeHeader(
+                hidden=32,
+                n_mamba=1,
+                n_attn=0,
+                n_heads=2,
+                n_kv_heads=2,
+                head_dim=32,
+                rope_dim=0,
+                ssm_conv_kernel=4,
+                ssm_inner_size=0,
+                ssm_n_groups=1,
+                ssm_state_size=8,
+                ssm_n_heads=0,
+                ssm_head_dim=0,
+                kv_type=CascadeKvType.Q8_0,
+            ).validate()
+
+        # 2. CHSP Q8_0 KV wire size < ceiling, but expanded FP32 KV > ceiling.
+        n_pos = 16
+        k_f32 = np.zeros((n_pos, 2, 32), dtype=np.float32)
+        kv_q8 = encode_hybrid_kv_tensor(k_f32, CascadeKvType.Q8_0)
+        chsp_hdr = CascadeHeader(
+            hidden=32,
+            n_mamba=0,
+            n_attn=1,
+            n_heads=2,
+            n_kv_heads=2,
+            head_dim=32,
+            rope_dim=0,
+            ssm_conv_kernel=4,
+            ssm_inner_size=32,
+            ssm_n_groups=2,
+            ssm_state_size=8,
+            ssm_n_heads=2,
+            ssm_head_dim=16,
+            kv_type=CascadeKvType.Q8_0,
+            last_hidden_valid=1,
+            position_contract=b"cascade_nope_v1",
+            layer_pattern=b"*",
+        )
+        chsp_env = HybridEnvelope(
+            magic=CHSP_MAGIC,
+            version=1,
+            flags=0,
+            header_bytes=HYBRID_ENVELOPE_BYTES + len(chsp_hdr.encode()),
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=128,
+            model_fingerprint=b"\x11" * 32,
+            tokenizer_fingerprint=b"\x22" * 32,
+            adapter_fingerprint=b"\x00" * 32,
+            prefix_token_sha256=b"\x33" * 32,
+        )
+        chsp_page = CascadeStatePage(
+            envelope=chsp_env,
+            header=chsp_hdr,
+            mamba_layers=(),
+            attn_layers=(CascadeAttnLayer(k_bytes=kv_q8, v_bytes=kv_q8),),
+            last_hidden=np.zeros((32,), dtype=np.float32),
+        )
+        chsp_blob = encode_chsp(chsp_page)
+        # Wire size is ~2.5 KiB, expanded FP32 KV alone is 2 * 16 * 2 * 32 * 4 = 8192 B.
+        mid_ceiling = len(chsp_blob) + 1024
+        self.assertLess(len(chsp_blob), mid_ceiling)
+        self.assertGreater(2 * chsp_hdr.attn_f32_tensor_bytes(n_pos), mid_ceiling)
+        with mock.patch.object(mk_mod, "MAX_HYBRID_PAGE_BYTES", mid_ceiling):
+            with self.assertRaises(MongrelKVValidationError):
+                encode_chsp(chsp_page)
+            with self.assertRaises(MongrelKVValidationError):
+                parse_chsp(chsp_blob)
+
+        # 3. MHSP Q8_0 KV wire size < ceiling, but expanded FP32 KV > ceiling.
+        mhsp_hdr = Qwen4Header(
+            hidden=32,
+            n_layers=1,
+            n_qsa=1,
+            n_gdn=0,
+            n_kv_heads=2,
+            head_dim=32,
+            idx_hd=8,
+            idx_kpool=1,
+            ple_index=0,
+            hc=1,
+            gdn_nk=2,
+            gdn_nv=2,
+            gdn_dk=8,
+            gdn_dv=8,
+            gdn_dconv=4,
+            ple_conv_k=2,
+            ple_ngram=2,
+            vocab=64,
+            kv_type=Qwen4KvType.Q8_0,
+            has_mtp=0,
+            enable_thinking=0,
+            reserved=0,
+        )
+        tok_hist = np.arange(1, n_pos + 1, dtype=np.int32)
+        prefix_sha = hashlib.sha256(
+            np.ascontiguousarray(tok_hist, dtype="<i4").tobytes()
+        ).digest()
+        mhsp_env = HybridEnvelope(
+            magic=MHSP_MAGIC,
+            version=1,
+            flags=0,
+            header_bytes=HYBRID_ENVELOPE_BYTES + len(mhsp_hdr.encode()),
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=128,
+            model_fingerprint=b"\x11" * 32,
+            tokenizer_fingerprint=b"\x22" * 32,
+            adapter_fingerprint=b"\x00" * 32,
+            prefix_token_sha256=prefix_sha,
+        )
+        mhsp_page = Qwen4StatePage(
+            envelope=mhsp_env,
+            header=mhsp_hdr,
+            layers=(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=0,
+                        layer_type=mk_mod.MHSP_LAYER_TYPE_QSA,
+                        presence=MHSP_PRESENCE_KV,
+                        pool_stride=1,
+                        n_pool=n_pos,
+                    ),
+                    k_bytes=encode_hybrid_kv_tensor(k_f32, Qwen4KvType.Q8_0),
+                    v_bytes=encode_hybrid_kv_tensor(k_f32, Qwen4KvType.Q8_0),
+                    indexer=None,
+                    gdn=None,
+                ),
+            ),
+            ple_conv=np.zeros((1, 2, 1, 32), dtype=np.float32),
+            tok_hist=tok_hist,
+            last_h_nextn=np.zeros((1, 32), dtype=np.float32),
+        )
+        mhsp_blob = encode_mhsp(mhsp_page)
+        mhsp_ceiling = len(mhsp_blob) + 1024
+        self.assertLess(len(mhsp_blob), mhsp_ceiling)
+        self.assertGreater(2 * mhsp_hdr.kv_f32_bytes(n_pos), mhsp_ceiling)
+        with mock.patch.object(mk_mod, "MAX_HYBRID_PAGE_BYTES", mhsp_ceiling):
+            with self.assertRaises(MongrelKVValidationError):
+                encode_mhsp(mhsp_page)
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mhsp(mhsp_blob)
+
 
 if __name__ == "__main__":
     unittest.main()
