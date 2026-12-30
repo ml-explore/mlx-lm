@@ -5,12 +5,37 @@ import os
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 from transformers import AutoTokenizer
 
 from mlx_lm.tuner import datasets
 
 HF_MODEL_PATH = "mlx-community/Qwen1.5-0.5B-Chat-4bit"
+
+
+class TestHFSplits(unittest.TestCase):
+    @patch("datasets.load_dataset")
+    def test_validation_split(self, load_dataset):
+        train = [{"text": "train"}]
+        test = [{"text": "test"}]
+        valid = [{"text": "valid"}]
+        validation = [{"text": "validation"}]
+        for splits, expected in (
+            ({"valid": valid}, valid),
+            ({"validation": validation}, validation),
+            ({"valid": valid, "validation": validation}, valid),
+            ({"validation": []}, []),
+            ({}, []),
+        ):
+            with self.subTest(splits=splits):
+                load_dataset.return_value = {"train": train, "test": test, **splits}
+                result = datasets.load_hf_dataset(
+                    "example", None, types.SimpleNamespace()
+                )
+                self.assertEqual([list(s) for s in result], [train, expected, test])
+                if expected:
+                    self.assertIsInstance(result[1], datasets.TextDataset)
 
 
 class TestDatasets(unittest.TestCase):
