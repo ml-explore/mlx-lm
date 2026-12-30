@@ -44,7 +44,7 @@ class Catcher(nn.Module):
         self.H = mx.array(0.0)
 
     def __call__(self, x, *args, **kwargs):
-        xf = x.flatten(0, -2)
+        xf = x.flatten(0, -2).astype(mx.float32)
         self.H = self.H + xf.T @ xf
         return self.module(x, *args, **kwargs)
 
