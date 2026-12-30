@@ -3,6 +3,8 @@
 import dataclasses
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -455,6 +457,29 @@ class TestTrustRemoteCode(unittest.TestCase):
     def test_compressed_tensors_float_quantized_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "float-quantized"):
             utils._compressed_tensors_quantization({"format": "float-quantized"})
+
+
+class TestFileLimit(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "needs the resource module")
+    def test_import_never_lowers_file_limit(self):
+        # A subprocess, because a lowered hard limit cannot be raised again.
+        code = (
+            "import resource, sys\n"
+            "limit = resource.RLIMIT_NOFILE\n"
+            "resource.setrlimit(limit, (int(sys.argv[1]), int(sys.argv[2])))\n"
+            "import mlx_lm.utils\n"
+            "print(*resource.getrlimit(limit))\n"
+        )
+        for before, after in (
+            ((3000, 10000), (3000, 10000)),  # higher limits are kept
+            ((1024, 1024), (1024, 1024)),  # low hard limit still imports
+            ((256, 10000), (2048, 10000)),  # low soft limit is raised
+        ):
+            with self.subTest(before=before):
+                out = subprocess.check_output(
+                    [sys.executable, "-c", code, *map(str, before)], text=True
+                )
+                self.assertEqual(tuple(map(int, out.split()[-2:])), after)
 
 
 if __name__ == "__main__":

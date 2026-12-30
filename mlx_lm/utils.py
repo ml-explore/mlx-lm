@@ -36,7 +36,10 @@ else:
     from huggingface_hub import snapshot_download
 
 # For large models with lots of files
-resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 4096))
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+target = min(2048, hard)
+if soft < target:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
