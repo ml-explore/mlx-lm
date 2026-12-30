@@ -232,7 +232,10 @@ def load_hf_dataset(
     try:
         dataset = load_dataset(data_id)
 
-        names = ("train", "valid", "test")
+        valid_split = "valid"
+        if "valid" not in dataset and dataset.get("validation"):
+            valid_split = "validation"
+        names = ("train", valid_split, "test")
 
         train, valid, test = [
             (
