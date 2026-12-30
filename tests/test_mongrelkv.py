@@ -3334,6 +3334,480 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             with self.assertRaises(MongrelKVValidationError):
                 parse_mhsp(mhsp_blob)
 
+    def test_fast_path_parity_bf16_view_q8_bitmask_and_batched_hydration(self):
+        """Verify bit-exact parity of BF16 direct view, lightweight MHSP/CHSP
+        bitmask validation (zero full decode inside validate()), vectorized
+        QSA ring/pooled hydration, and batched MLX finiteness checks."""
+        from unittest import mock
+        import mlx_lm.models.mongrelkv as mk_mod
+
+        rng = np.random.default_rng(919)
+        n_tokens = 16
+        layers_kv = {
+            lid: (
+                rng.normal(0.0, 0.5, (n_tokens, 2, 64)).astype(np.float32),
+                rng.normal(0.0, 0.5, (n_tokens, 2, 64)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        blobs = {
+            "bf16": encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.BF16,
+                n_tokens=n_tokens,
+                layers_kv=layers_kv,
+                n_kv_heads=2,
+            ),
+            "int8": encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.INT8_G32,
+                n_tokens=n_tokens,
+                layers_kv=layers_kv,
+                n_kv_heads=2,
+            ),
+            "int4": encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.INT4_G32,
+                n_tokens=n_tokens,
+                layers_kv=layers_kv,
+                n_kv_heads=2,
+            ),
+            "mixed_v2": encode_mkkv_v2(
+                scope="fa_5_11_17_23",
+                n_tokens=n_tokens,
+                layers_kv=layers_kv,
+                layer_quants={
+                    5: KvQuantKind.INT4_G32,
+                    11: KvQuantKind.INT4_G32,
+                    17: KvQuantKind.INT4_G32,
+                    23: KvQuantKind.INT8_G32,
+                },
+                n_kv_heads=2,
+            ),
+        }
+
+        # 1) MKKV bit-exact parity across bf16/int8/int4/mixed_v2 and mx dtypes
+        for name, blob in blobs.items():
+            page = parse_mkkv(blob)
+            if name == "bf16":
+                self.assertIsNotNone(page.layers[0]._k_bf16_u16)
+                self.assertIsNone(page.layers[0]._k)  # lazy FP32 not expanded
+            for dtype in (mx.bfloat16, mx.float16, mx.float32):
+                cache = [KVCache() for _ in range(24)]
+                hydrate_prompt_cache(
+                    None,
+                    cache,
+                    page,
+                    dtype=dtype,
+                    allow_partial_layer_type_mismatch=True,
+                )
+                for lv in page.layers:
+                    ref_k = mx.array(
+                        np.transpose(lv.k, (1, 0, 2))[None, ...], dtype=mx.float32
+                    ).astype(dtype)
+                    ref_v = mx.array(
+                        np.transpose(lv.v, (1, 0, 2))[None, ...], dtype=mx.float32
+                    ).astype(dtype)
+                    mx.eval(ref_k, ref_v)
+                    got_k = cache[lv.layer_id].keys[:, :, :n_tokens, :]
+                    got_v = cache[lv.layer_id].values[:, :, :n_tokens, :]
+                    self.assertTrue(bool(mx.array_equal(got_k, ref_k).item()))
+                    self.assertTrue(bool(mx.array_equal(got_v, ref_v).item()))
+
+            # Non-zero pos_offset RoPE rebase parity for BF16 & mixed_v2
+            if name in ("bf16", "mixed_v2"):
+                page_off = parse_mkkv(blob)
+                cache_off = [KVCache() for _ in range(24)]
+                for lid in (5, 11, 17, 23):
+                    cache_off[lid].update_and_fetch(
+                        mx.zeros((1, 2, 8, 64), dtype=mx.bfloat16),
+                        mx.zeros((1, 2, 8, 64), dtype=mx.bfloat16),
+                    )
+                hydrate_prompt_cache(
+                    None,
+                    cache_off,
+                    page_off,
+                    pos_offset=8,
+                    dtype=mx.bfloat16,
+                    allow_partial_layer_type_mismatch=True,
+                )
+                for lv in page_off.layers:
+                    k_reb = rebase_partial_rope_keys(
+                        lv.k,
+                        delta_pos=8,
+                        rope_dim=16,
+                        rope_base=1_000_000.0,
+                        rope_type="proportional",
+                    )
+                    ref_k = mx.array(
+                        np.transpose(k_reb, (1, 0, 2))[None, ...], dtype=mx.float32
+                    ).astype(mx.bfloat16)
+                    ref_v = mx.array(
+                        np.transpose(lv.v, (1, 0, 2))[None, ...], dtype=mx.float32
+                    ).astype(mx.bfloat16)
+                    mx.eval(ref_k, ref_v)
+                    got_k = cache_off[lv.layer_id].keys[:, :, 8 : 8 + n_tokens, :]
+                    got_v = cache_off[lv.layer_id].values[:, :, 8 : 8 + n_tokens, :]
+                    self.assertTrue(bool(mx.array_equal(got_k, ref_k).item()))
+                    self.assertTrue(bool(mx.array_equal(got_v, ref_v).item()))
+
+        # 2) MHSP & CHSP validate() must NOT invoke decode_hybrid_kv_tensor()
+        n_pos = 16
+        k_f32 = rng.normal(0.0, 0.5, (n_pos, 2, 64)).astype(np.float32)
+        v_f32 = rng.normal(0.0, 0.5, (n_pos, 2, 64)).astype(np.float32)
+        tok_hist = np.arange(1, n_pos + 1, dtype=np.int32)
+        for kv_t in (Qwen4KvType.F16, Qwen4KvType.Q8_0):
+            qh = Qwen4Header(
+                hidden=32,
+                n_layers=2,
+                n_qsa=1,
+                n_gdn=1,
+                n_kv_heads=2,
+                head_dim=64,
+                idx_hd=8,
+                idx_kpool=4,
+                ple_index=1,
+                hc=2,
+                gdn_nk=2,
+                gdn_nv=2,
+                gdn_dk=8,
+                gdn_dv=8,
+                gdn_dconv=4,
+                ple_conv_k=2,
+                ple_ngram=2,
+                vocab=128,
+                kv_type=kv_t,
+                has_mtp=0,
+            )
+            ring_arr = rng.normal(0.0, 0.25, (MHSP_INDEXER_RING_ENTRIES, 8)).astype(
+                np.float32
+            )
+            pooled_arr = rng.normal(0.0, 0.25, (n_pos // 4, 8)).astype(np.float32)
+            mhsp_page = Qwen4StatePage(
+                envelope=HybridEnvelope(
+                    magic=MHSP_MAGIC,
+                    version=1,
+                    flags=0,
+                    header_bytes=HYBRID_ENVELOPE_BYTES + len(qh.encode()),
+                    payload_bytes=0,
+                    n_pos=n_pos,
+                    tmax=128,
+                    model_fingerprint=_fp(1),
+                    tokenizer_fingerprint=_fp(2),
+                    adapter_fingerprint=_fp(3),
+                    prefix_token_sha256=hashlib.sha256(
+                        tok_hist.astype("<i4").tobytes()
+                    ).digest(),
+                ),
+                header=qh,
+                layers=(
+                    Qwen4LayerState(
+                        row=Qwen4LayerRow(
+                            0,
+                            mk_mod.MHSP_LAYER_TYPE_QSA,
+                            MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                            4,
+                            n_pos // 4,
+                        ),
+                        k_bytes=encode_hybrid_kv_tensor(k_f32, kv_t),
+                        v_bytes=encode_hybrid_kv_tensor(v_f32, kv_t),
+                        indexer=Qwen4IndexerState(
+                            ring=ring_arr, pooled_keys=pooled_arr
+                        ),
+                    ),
+                    Qwen4LayerState(
+                        row=Qwen4LayerRow(
+                            1,
+                            mk_mod.MHSP_LAYER_TYPE_GDN,
+                            MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                            4,
+                            n_pos // 4,
+                        ),
+                        gdn=Qwen4GdnState(
+                            conv_state=rng.normal(0.0, 0.1, (3, qh.gdn_c())).astype(
+                                np.float32
+                            ),
+                            state=rng.normal(0.0, 0.1, (2, 8, 8)).astype(np.float32),
+                        ),
+                    ),
+                ),
+                ple_conv=rng.normal(0.0, 0.1, (2, 2, 1, 32)).astype(np.float32),
+                tok_hist=tok_hist,
+                last_h_nextn=rng.normal(0.0, 0.1, (2, 32)).astype(np.float32),
+            )
+            mhsp_blob = encode_mhsp(mhsp_page, HybridRecurrentQuant.INT8_G32)
+
+            with mock.patch.object(
+                mk_mod,
+                "decode_hybrid_kv_tensor",
+                wraps=mk_mod.decode_hybrid_kv_tensor,
+            ) as spy_dec:
+                parsed_m = parse_mhsp(mhsp_blob)
+                self.assertEqual(spy_dec.call_count, 0)
+
+            for dtype in (mx.bfloat16, mx.float16, mx.float32):
+                cache_m = [CacheList(KVCache(), KVCache()), ArraysCache(4)]
+                hydrate_prompt_cache(None, cache_m, parsed_m, dtype=dtype)
+                ref_k = mx.array(
+                    np.transpose(
+                        mk_mod.decode_hybrid_kv_tensor(
+                            parsed_m.layers[0].k_bytes, kv_t, (n_pos, 2, 64)
+                        ),
+                        (1, 0, 2),
+                    )[None, ...],
+                    dtype=mx.float32,
+                ).astype(dtype)
+                ref_v = mx.array(
+                    np.transpose(
+                        mk_mod.decode_hybrid_kv_tensor(
+                            parsed_m.layers[0].v_bytes, kv_t, (n_pos, 2, 64)
+                        ),
+                        (1, 0, 2),
+                    )[None, ...],
+                    dtype=mx.float32,
+                ).astype(dtype)
+                mx.eval(ref_k, ref_v)
+                self.assertTrue(
+                    bool(
+                        mx.array_equal(
+                            cache_m[0].caches[0].keys[:, :, :n_pos, :], ref_k
+                        ).item()
+                    )
+                )
+                self.assertTrue(
+                    bool(
+                        mx.array_equal(
+                            cache_m[0].caches[0].values[:, :, :n_pos, :], ref_v
+                        ).item()
+                    )
+                )
+                # Vectorized QSA indexer ring + pooled keys parity
+                idx_k = np.asarray(
+                    cache_m[0].caches[1].keys[:, :, :n_pos, :].astype(mx.float32)
+                )[0, 0]
+                idx_v = np.asarray(
+                    cache_m[0].caches[1].values[:, :, :n_pos, :].astype(mx.float32)
+                )[0, 0]
+                expected_ring = np.asarray(
+                    mx.array(ring_arr[:n_pos], dtype=mx.float32)
+                    .astype(dtype)
+                    .astype(mx.float32)
+                )
+                np.testing.assert_array_equal(idx_k, expected_ring)
+                expected_pooled = np.zeros((n_pos, 8), dtype=np.float32)
+                expected_pooled[np.arange(1, n_pos // 4 + 1) * 4 - 1] = np.asarray(
+                    mx.array(pooled_arr, dtype=mx.float32)
+                    .astype(dtype)
+                    .astype(mx.float32)
+                )
+                np.testing.assert_array_equal(idx_v, expected_pooled)
+
+        for kv_t in (CascadeKvType.F16, CascadeKvType.Q8_0):
+            ch = CascadeHeader(
+                hidden=32,
+                n_mamba=1,
+                n_attn=1,
+                n_heads=2,
+                n_kv_heads=2,
+                head_dim=64,
+                rope_dim=0,
+                ssm_conv_kernel=4,
+                ssm_inner_size=32,
+                ssm_n_groups=2,
+                ssm_state_size=8,
+                ssm_n_heads=2,
+                ssm_head_dim=16,
+                kv_type=kv_t,
+                last_hidden_valid=1,
+                position_contract=b"cascade_nope_v1",
+                layer_pattern=b"M*",
+            )
+            chsp_page = CascadeStatePage(
+                envelope=HybridEnvelope(
+                    magic=CHSP_MAGIC,
+                    version=1,
+                    flags=0,
+                    header_bytes=HYBRID_ENVELOPE_BYTES + len(ch.encode()),
+                    payload_bytes=0,
+                    n_pos=n_pos,
+                    tmax=128,
+                    model_fingerprint=_fp(4),
+                    tokenizer_fingerprint=_fp(5),
+                    adapter_fingerprint=_fp(6),
+                    prefix_token_sha256=_fp(7),
+                ),
+                header=ch,
+                mamba_layers=(
+                    CascadeMambaLayer(
+                        conv_state=rng.normal(0.0, 0.1, (3, ch.conv_dim())).astype(
+                            np.float32
+                        ),
+                        ssm_state=rng.normal(0.0, 0.1, (2, 16, 8)).astype(np.float32),
+                    ),
+                ),
+                attn_layers=(
+                    CascadeAttnLayer(
+                        k_bytes=encode_hybrid_kv_tensor(k_f32, kv_t),
+                        v_bytes=encode_hybrid_kv_tensor(v_f32, kv_t),
+                    ),
+                ),
+                last_hidden=rng.normal(0.0, 0.1, (32,)).astype(np.float32),
+            )
+            chsp_blob = encode_chsp(chsp_page, HybridRecurrentQuant.INT8_G32)
+            with mock.patch.object(
+                mk_mod,
+                "decode_hybrid_kv_tensor",
+                wraps=mk_mod.decode_hybrid_kv_tensor,
+            ) as spy_dec:
+                parsed_c = parse_chsp(chsp_blob)
+                self.assertEqual(spy_dec.call_count, 0)
+            for dtype in (mx.bfloat16, mx.float16, mx.float32):
+                cache_c = [ArraysCache(2), KVCache()]
+                hydrate_prompt_cache(None, cache_c, parsed_c, dtype=dtype)
+                ref_k = mx.array(
+                    np.transpose(
+                        mk_mod.decode_hybrid_kv_tensor(
+                            parsed_c.attn_layers[0].k_bytes, kv_t, (n_pos, 2, 64)
+                        ),
+                        (1, 0, 2),
+                    )[None, ...],
+                    dtype=mx.float32,
+                ).astype(dtype)
+                mx.eval(ref_k)
+                self.assertTrue(
+                    bool(
+                        mx.array_equal(
+                            cache_c[1].keys[:, :, :n_pos, :], ref_k
+                        ).item()
+                    )
+                )
+
+    def test_fast_path_rejects_nonfinite_overflow_and_single_pass_security_hashing(
+        self,
+    ):
+        """Verify lightweight bitmask finiteness checks, batched FP16 overflow
+        rollback, and single-pass CRC32/SHA-256 reuse in verify_page_security()."""
+        from unittest import mock
+        import mlx_lm.models.mongrelkv as mk_mod
+
+        # 1) Lightweight bitmask rejects F16 NaN/Inf and Q8_0 non-finite scales
+        for bad_u16 in (0x7E00, 0x7C00, 0xFC00):
+            f16_bad = np.full((1, 1, 32), bad_u16, dtype="<u2").tobytes()
+            with self.assertRaises(MongrelKVValidationError):
+                mk_mod._validate_hybrid_kv_bytes_finite(
+                    f16_bad, Qwen4KvType.F16, (1, 1, 32)
+                )
+            q8_bad = np.zeros((1, 34), dtype=np.uint8)
+            q8_bad[:, :2] = np.array([bad_u16], dtype="<u2").view(np.uint8)
+            with self.assertRaises(MongrelKVValidationError):
+                mk_mod._validate_hybrid_kv_bytes_finite(
+                    q8_bad.tobytes(), CascadeKvType.Q8_0, (1, 1, 32)
+                )
+
+        # 2) BF16->FP16 overflow fails closed with zero cache mutation
+        ovf_arr = np.full((2, 2, 32), 65536.0, dtype=np.float32)
+        blob_ovf = encode_mkkv_v1(
+            scope="donor_23_only",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            layers_kv={23: (ovf_arr, np.zeros_like(ovf_arr))},
+            n_kv_heads=2,
+        )
+        page_ovf = parse_mkkv(blob_ovf)
+        cache = [KVCache() for _ in range(24)]
+        with self.assertRaises(MongrelKVValidationError):
+            hydrate_prompt_cache(
+                None,
+                cache,
+                page_ovf,
+                dtype=mx.float16,
+                allow_partial_layer_type_mismatch=True,
+            )
+        self.assertEqual(cache[23].offset, 0)
+        self.assertIsNone(cache[23].keys)
+
+        # 3) Single-pass CRC32 + SHA-256 reuse in verify_page_security()
+        raw_doc = b"grounded source document for single-pass hash verification"
+        hmac_key = b"mlx-single-pass-hmac-key"
+        small = np.ones((2, 2, 32), dtype=np.float32)
+        blob = encode_mkkv_v1(
+            scope="donor_23_only",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            layers_kv={23: (small, small)},
+            n_kv_heads=2,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_file = root / "doc.mkkv"
+            p_file.write_bytes(blob)
+            (root / "doc.raw").write_bytes(raw_doc)
+            (root / "doc.crc32").write_text(f"{compute_crc32(blob):08x}\n")
+            man = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [1, 2],
+                "policy_generation": 1,
+                "transaction_generation": 1,
+                "valid_from_ts": 1_700_000_000,
+                "valid_to_ts": 1_900_000_000,
+                "content_hash": compute_sha256_hex(raw_doc),
+                "source_byte_ranges": [[0, len(raw_doc)]],
+                "tokenizer_fingerprint": "tok",
+                "token_ids": [1, 2],
+                "byte_token_map": [[0, 0]],
+                "embedder_fingerprint": "none",
+                "representation_kind": "mongrel_kv",
+                "model_fingerprint": "bolt",
+                "adapter_fingerprint": None,
+                "layer_set": [23],
+                "shape": [1, 2, 2],
+                "dtype": "bf16",
+                "quantization": "bf16",
+                "position_contract": "rope_delta",
+                "payload_reference": "doc.mkkv",
+                "checksum": compute_combined_page_checksum(raw_doc, blob),
+            }
+            man["manifest_hmac_hex"] = sign_manifest_hmac(man, hmac_key)
+            (root / "doc.manifest.json").write_text(json.dumps(man))
+
+            parsed_doc = parse_mkkv(blob)
+            exp_crc = compute_crc32(blob)
+            with mock.patch.object(
+                mk_mod, "compute_crc32", wraps=mk_mod.compute_crc32
+            ) as spy_crc, mock.patch.object(
+                mk_mod, "compute_sha256_hex", wraps=mk_mod.compute_sha256_hex
+            ) as spy_sha:
+                got_sha, got_crc = verify_page_security(
+                    blob,
+                    parsed_doc,
+                    manifest=man,
+                    raw_sidecar_bytes=raw_doc,
+                    expected_crc32=exp_crc,
+                    hmac_key=hmac_key,
+                    require_manifest=True,
+                    require_checksum=True,
+                )
+                self.assertEqual(got_crc, exp_crc)
+                self.assertEqual(got_sha, compute_sha256_hex(blob))
+                self.assertEqual(spy_crc.call_count, 1)
+                self.assertEqual(spy_sha.call_count, 1)
+
+            # 1-byte tamper in .raw still fails closed
+            with self.assertRaises(MongrelKVIntegrityError):
+                verify_page_security(
+                    blob,
+                    parsed_doc,
+                    manifest=man,
+                    raw_sidecar_bytes=raw_doc + b"!",
+                    expected_crc32=exp_crc,
+                    hmac_key=hmac_key,
+                    require_manifest=True,
+                    require_checksum=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
