@@ -67,6 +67,9 @@ class TestTokenizers(unittest.TestCase):
         tokens = tokenizer.encode("hello\nworld")
         check(tokens)
 
+        tokens = tokenizer.encode("a\x00b")
+        check(tokens)
+
     def test_tokenizers(self):
         tokenizer_repos = [
             ("mlx-community/Qwen1.5-0.5B-Chat-4bit", BPEStreamingDetokenizer),
@@ -115,6 +118,22 @@ class TestTokenizers(unittest.TestCase):
 
         self.assertEqual(text_a, tokenizer.decode(a))
         self.assertEqual(text_b, tokenizer.decode(b))
+
+    def test_bpe_detokenizer_keeps_null_bytes(self):
+        tokenizer = load_tokenizer("mlx-community/Qwen1.5-0.5B-Chat-4bit")
+        self.assertIsInstance(tokenizer.detokenizer, BPEStreamingDetokenizer)
+        tokens = tokenizer.encode("a\x00b", add_special_tokens=False)
+        expected = tokenizer.decode(tokens)
+        self.assertEqual(expected, "a\x00b")
+
+        detokenizer = tokenizer.detokenizer
+        text = ""
+        for token in tokens:
+            detokenizer.add_token(token)
+            text += detokenizer.last_segment
+        detokenizer.finalize()
+        text += detokenizer.last_segment
+        self.assertEqual(text, expected)
 
     def test_naive_detokenizer_holds_back_partial_characters(self):
         tokenizer = load_tokenizer("mlx-community/Qwen1.5-0.5B-Chat-4bit")
