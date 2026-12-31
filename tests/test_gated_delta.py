@@ -10,8 +10,7 @@ from mlx_lm.kernels.gated_delta import (
     gated_delta_kernel_unpacked,
     gated_delta_kernel_xtree,
 )
-from mlx_lm.layers import recurrent
-from mlx_lm.layers.recurrent import gated_delta_ops, gated_delta_update
+from mlx_lm.layers.recurrent import compute_g, gated_delta_ops, gated_delta_update
 
 
 def _normed(shape, D, dtype):
@@ -171,63 +170,59 @@ class TestGatedDelta(unittest.TestCase):
         self.assertTrue(mx.array_equal(s_p, s_u))
 
     def test_training_fast_vjp_matches_ops_reference(self):
-        if mx.default_device() != mx.gpu or not recurrent._has_fast_gdn_vjp():
-            raise unittest.SkipTest("mx.fast.gated_delta_update VJP unavailable")
+        if mx.default_device() != mx.gpu or not mx.metal.is_available():
+            raise unittest.SkipTest("requires Metal")
 
-        for dtype, tol in ((mx.float32, 1e-4), (mx.bfloat16, 2e-2)):
+        def fast(q, k, v, a, b, A_log, dt_bias, state):
+            return gated_delta_update(
+                q, k, v, a, b, A_log, dt_bias, state, use_kernel=False
+            )
+
+        def reference(q, k, v, a, b, A_log, dt_bias, state):
+            g = compute_g(A_log, a, dt_bias)
+            return gated_delta_ops(q, k, v, g, mx.sigmoid(b), state)
+
+        # MLX only has fused kernels for some shapes, this is one of them.
+        B, Hk, Hv, Dk, Dv = 2, 16, 32, 128, 128
+        for dtype, tol in ((mx.float32, 1e-5), (mx.bfloat16, 1e-2)):
             for T in (1, 17, 64):
                 with self.subTest(dtype=dtype, T=T):
                     mx.random.seed(11)
-                    B, Hk, Hv, Dk, Dv = 2, 4, 8, 32, 32
                     q = _normed((B, T, Hk, Dk), Dk, dtype)
                     k = _normed((B, T, Hk, Dk), Dk, dtype)
                     v = mx.random.normal((B, T, Hv, Dv)).astype(dtype)
-                    a = mx.random.normal((B, T, Hv)).astype(mx.float32)
+                    a = mx.random.normal((B, T, Hv))
                     b = mx.random.normal((B, T, Hv)).astype(dtype)
-                    A_log = mx.zeros((Hv,), dtype=mx.float32)
-                    dt_bias = mx.zeros((Hv,), dtype=mx.float32)
-                    state = (mx.random.normal((B, Hv, Dv, Dk)) * 0.2).astype(mx.float32)
-                    wy = mx.random.normal((B, T, Hv, Dv)).astype(mx.float32)
-                    ws = mx.random.normal((B, Hv, Dv, Dk)).astype(mx.float32)
-                    mx.eval(q, k, v, a, b, A_log, dt_bias, state, wy, ws)
+                    A_log = mx.zeros((Hv,))
+                    dt_bias = mx.zeros((Hv,))
+                    state = mx.random.normal((B, Hv, Dv, Dk)) * 0.2
+                    wy = mx.random.normal((B, T, Hv, Dv))
+                    ws = mx.random.normal((B, Hv, Dv, Dk))
+                    inputs = (q, k, v, a, b, A_log, dt_bias, state)
+                    mx.eval(inputs, wy, ws)
 
-                    def loss_fn(q_, k_, v_, a_, b_, A_log_, dt_bias_, s_):
-                        y, s = gated_delta_update(
-                            q_, k_, v_, a_, b_, A_log_, dt_bias_, s_, use_kernel=False
+                    def value_and_grads(update):
+                        def loss_fn(*args):
+                            y, s = update(*args)
+                            loss = (y.astype(mx.float32) * wy).sum() + (s * ws).sum()
+                            return loss, (y, s)
+
+                        (_, outputs), grads = mx.value_and_grad(
+                            loss_fn, argnums=tuple(range(len(inputs)))
+                        )(*inputs)
+                        return (*outputs, *grads)
+
+                    names = "y s dq dk dv da db dA_log ddt_bias dstate".split()
+                    for name, x, ref in zip(
+                        names, value_and_grads(fast), value_and_grads(reference)
+                    ):
+                        self.assertEqual(x.dtype, ref.dtype, name)
+                        self.assertEqual(x.shape, ref.shape, name)
+                        x, ref = x.astype(mx.float32), ref.astype(mx.float32)
+                        err = mx.linalg.norm((x - ref).flatten()) / mx.linalg.norm(
+                            ref.flatten()
                         )
-                        return (y.astype(mx.float32) * wy).sum() + (s * ws).sum()
-
-                    # Fast native path
-                    recurrent._HAS_FAST_GDN_VJP = True
-                    l_fast, g_fast = mx.value_and_grad(
-                        loss_fn, argnums=(0, 1, 2, 3, 4, 5, 6, 7)
-                    )(q, k, v, a, b, A_log, dt_bias, state)
-                    mx.eval(l_fast, g_fast)
-
-                    # Reference ops path
-                    recurrent._HAS_FAST_GDN_VJP = False
-                    try:
-                        l_ref, g_ref = mx.value_and_grad(
-                            loss_fn, argnums=(0, 1, 2, 3, 4, 5, 6, 7)
-                        )(q, k, v, a, b, A_log, dt_bias, state)
-                        mx.eval(l_ref, g_ref)
-                    finally:
-                        recurrent._HAS_FAST_GDN_VJP = None
-
-                    self.assertTrue(
-                        mx.allclose(l_fast, l_ref, atol=tol, rtol=tol).item()
-                    )
-                    for gf, gr in zip(g_fast, g_ref):
-                        self.assertEqual(gf.dtype, gr.dtype)
-                        self.assertEqual(gf.shape, gr.shape)
-                        self.assertTrue(
-                            mx.allclose(
-                                gf.astype(mx.float32),
-                                gr.astype(mx.float32),
-                                atol=tol,
-                                rtol=tol,
-                            ).item()
-                        )
+                        self.assertLess(err.item(), tol, name)
 
 
 if __name__ == "__main__":

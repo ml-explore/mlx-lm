@@ -145,28 +145,6 @@ def gated_delta_ops(
     return y, state
 
 
-_HAS_FAST_GDN_VJP: Optional[bool] = None
-
-
-def _has_fast_gdn_vjp() -> bool:
-    global _HAS_FAST_GDN_VJP
-    if _HAS_FAST_GDN_VJP is not None:
-        return _HAS_FAST_GDN_VJP
-    if not hasattr(mx.fast, "gated_delta_update"):
-        _HAS_FAST_GDN_VJP = False
-        return False
-    try:
-        q = mx.zeros((1, 1, 1, 32), dtype=mx.float32)
-        g = mx.ones((1, 1, 1), dtype=mx.float32)
-        mx.grad(
-            lambda q_: mx.fast.gated_delta_update(q_, q_, q_, g, g)[0].sum()
-        )(q)
-        _HAS_FAST_GDN_VJP = True
-    except (ValueError, RuntimeError):
-        _HAS_FAST_GDN_VJP = False
-    return _HAS_FAST_GDN_VJP
-
-
 def gated_delta_update(
     q: mx.array,
     k: mx.array,
@@ -208,10 +186,8 @@ def gated_delta_update(
         and k.shape[-1] % 32 == 0
     )
     if not use_kernel:
-        if mask is None and gpu_eligible and _has_fast_gdn_vjp():
-            y, state = mx.fast.gated_delta_update(
-                q, k, v, g, beta, initial_state=state
-            )
+        if mask is None and gpu_eligible:
+            y, state = mx.fast.gated_delta_update(q, k, v, g, beta, initial_state=state)
             return y, state
         return gated_delta_ops(q, k, v, g, beta, state, mask)
     if not gpu_eligible:
