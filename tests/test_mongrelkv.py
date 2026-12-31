@@ -49,6 +49,7 @@ from mlx_lm.models.mongrelkv import (
     MongrelKVCapabilities,
     MongrelKVCompatibilityError,
     MongrelKVIntegrityError,
+    MongrelKVPageCache,
     MongrelKVSecurityError,
     MongrelKVValidationError,
     Qwen4GdnState,
@@ -88,17 +89,20 @@ from mlx_lm.models.mongrelkv import (
     parse_mhsp,
     parse_mkkv,
     parse_mongrelkv_page,
+    parse_mongrelkv_page_metadata,
     prepare_and_hydrate_prompt_cache,
     quantize_recurrent_state,
     read_base_fingerprint,
     rebase_partial_rope_keys,
     resolve_mongrelkv_page_path,
+    scope_has_local_layers,
     sign_manifest_hmac,
     verify_crc32,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
     verify_manifest_hmac,
     verify_page_security,
+    warmup_mongrelkv_mlx,
 )
 from mlx_lm.server import (
     APIHandler,
@@ -3861,6 +3865,544 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             self.assertFalse(scope_has_local_layers("generic_global"))
             with self.assertRaises(MongrelKVValidationError):
                 parse_mkkv(blob, strict_bolt_geometry=True)
+
+    def test_wave3_i1_i2_startup_hmac_cache_and_batched_extract_eval(self):
+        import unittest.mock as mock
+        import mlx_lm.server as server_mod
+        from mlx_lm.models import llama as llama_mod
+
+        # 1. Batched mx.eval in extract_mkkv_page / extract_chsp_page (1 eval per extract).
+        mx.random.seed(101)
+        llama_cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=64,
+            num_hidden_layers=4,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        gqa_model = llama_mod.Model(llama_cfg)
+        gqa_cache = make_prompt_cache(gqa_model)
+        _ = gqa_model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=gqa_cache)
+        mx.eval([c.state for c in gqa_cache])
+
+        orig_eval = mx.eval
+        eval_calls = []
+
+        def _counting_eval(*args, **kwargs):
+            eval_calls.append(len(args))
+            return orig_eval(*args, **kwargs)
+
+        with mock.patch.object(mx, "eval", side_effect=_counting_eval):
+            blob = extract_mkkv_page(
+                gqa_model,
+                gqa_cache,
+                scope="generic_global",
+                quant=KvQuantKind.INT8_G32,
+            )
+        self.assertEqual(len(eval_calls), 1)
+        self.assertGreater(len(blob), 20)
+
+        # 2. Server caches HMAC key once at startup/init (not re-reading per request).
+        with tempfile.TemporaryDirectory() as td:
+            kf = Path(td) / "hmac.key"
+            kf.write_bytes(b"super-secret-key")
+            os.chmod(kf, 0o600)
+            provider = SimpleNamespace(
+                model=gqa_model,
+                tokenizer=None,
+                draft_model=None,
+                processor=None,
+                model_key=("llama-test", None, None),
+                is_batchable=True,
+                cli_args=SimpleNamespace(mongrel_kv_hmac_key_file=str(kf)),
+            )
+            rg = ResponseGenerator.__new__(ResponseGenerator)
+            rg.model_provider = provider
+            rg._mongrel_kv_hmac_key_path = None
+            rg._mongrel_kv_hmac_key = None
+            with mock.patch.object(
+                server_mod,
+                "load_hmac_key_file",
+                wraps=server_mod.load_hmac_key_file,
+            ) as spy:
+                k1 = rg._get_mongrel_kv_hmac_key()
+                k2 = rg._get_mongrel_kv_hmac_key()
+                k3 = rg._get_mongrel_kv_hmac_key()
+                self.assertEqual(k1, b"super-secret-key")
+                self.assertEqual(k2, k1)
+                self.assertEqual(k3, k1)
+                self.assertEqual(spy.call_count, 1)
+
+    def test_wave3_i3_server_pins_and_temporal_window(self):
+        import time as _time
+
+        raw_blob = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.INT8_G32,
+            n_tokens=4,
+            layers_kv={
+                0: (
+                    np.ones((4, 2, 32), dtype=np.float32) * 0.25,
+                    np.ones((4, 2, 32), dtype=np.float32) * -0.5,
+                )
+            },
+            n_kv_heads=2,
+        )
+        got_sha = compute_sha256_hex(raw_blob)
+        got_crc = compute_crc32(raw_blob)
+        parsed = parse_mkkv(raw_blob)
+
+        # Temporal window enforcement [valid_from_ts, valid_to_ts].
+        now = int(_time.time())
+        man_ok = _make_manifest(
+            representation_kind="mongrel_kv",
+            layer_set=[0],
+            shape=[1, 4, 2],
+            dtype="int8",
+            quantization="int8_g32",
+            valid_from_ts=now - 60,
+            valid_to_ts=now + 60,
+        )
+        verify_page_security(raw_blob, parsed, manifest=man_ok, current_unix_ts=now)
+
+        man_expired = dict(man_ok, valid_to_ts=now - 1)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(
+                raw_blob, parsed, manifest=man_expired, current_unix_ts=now
+            )
+
+        man_future = dict(man_ok, valid_from_ts=now + 60, valid_to_ts=now + 120)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(
+                raw_blob, parsed, manifest=man_future, current_unix_ts=now
+            )
+
+        # Server CLI & request pin validation (conflict & pin enforcement).
+        parser = setup_server_arg_parser()
+        cli_args = parser.parse_args(
+            [
+                "--mongrel-kv-dir",
+                "/tmp",
+                "--mongrel-kv-crc32",
+                f"{got_crc:08x}",
+                "--mongrel-kv-sha256",
+                got_sha,
+                "--mongrel-kv-immutable-page-cache",
+            ]
+        )
+        self.assertEqual(cli_args.mongrel_kv_crc32, f"{got_crc:08x}")
+        self.assertEqual(cli_args.mongrel_kv_sha256, got_sha)
+        self.assertTrue(cli_args.mongrel_kv_immutable_page_cache)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "doc.mkkv").write_bytes(raw_blob)
+            handler = APIHandler.__new__(APIHandler)
+            handler.response_generator = SimpleNamespace(
+                cli_args=SimpleNamespace(
+                    mongrel_kv_page=None,
+                    mongrel_kv_dir=str(pdir),
+                    mongrel_kv_system_prompt_sha256=None,
+                    mongrel_kv_base_fingerprint=None,
+                    mongrel_kv_crc32=f"{got_crc:08x}",
+                    mongrel_kv_sha256=got_sha,
+                    chat_template_args={},
+                )
+            )
+            handler.body = {"mongrel_kv_page": "doc.mkkv"}
+            handler.mongrel_kv_page = "doc.mkkv"
+            handler.mongrel_kv_pos_offset = None
+            handler.mongrel_kv_system_prompt_sha256 = None
+            handler.mongrel_kv_base_fingerprint = None
+            handler.mongrel_kv_crc32 = f"{got_crc:08x}"
+            handler.mongrel_kv_sha256 = got_sha
+            handler.mongrel_kv_tenant_id = "tenant-a"
+            handler._validate_mongrel_kv_parameters()
+            self.assertEqual(handler.mongrel_kv_args.expected_crc32, got_crc)
+            self.assertEqual(handler.mongrel_kv_args.expected_sha256, got_sha)
+            self.assertEqual(handler.mongrel_kv_args.tenant_id, "tenant-a")
+
+            # Conflicting request pin must fail closed.
+            handler.mongrel_kv_crc32 = "deadbeef"
+            with self.assertRaises(ValueError):
+                handler._validate_mongrel_kv_parameters()
+
+    def test_wave3_i4_i5_pure_gqa_partial_overlap_salted_lru_and_batchable(self):
+        from mlx_lm.models import llama as llama_mod
+
+        mx.random.seed(202)
+        llama_cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        model = llama_mod.Model(llama_cfg)
+        n_tok = 8
+        rng = np.random.default_rng(77)
+        lmap = {
+            lid: (
+                rng.standard_normal((n_tok, 2, 32)).astype(np.float32) * 0.5,
+                rng.standard_normal((n_tok, 2, 32)).astype(np.float32) * 0.5,
+            )
+            for lid in (0, 1)
+        }
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tok,
+            layers_kv=lmap,
+            layer_quants={0: KvQuantKind.INT4_G32, 1: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        parsed = parse_mkkv(blob)
+
+        # 1. Pure-GQA partial-overlap slice-injection with FP64 RoPE delta_pos (never double-shifted).
+        pos_offset = 4
+        captured_origin = 2  # delta_pos = +2
+        full_cache = make_prompt_cache(model)
+        _ = model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=full_cache)
+        mx.eval([c.state for c in full_cache])
+        hydrate_prompt_cache(
+            model,
+            full_cache,
+            parsed,
+            pos_offset=pos_offset,
+            captured_token_origin=captured_origin,
+            dtype=mx.float32,
+        )
+
+        # Pre-populate partial cache with prefix [0..4) + first 3 page tokens [4..7) => offset=7.
+        part_cache = make_prompt_cache(model)
+        for lid in (0, 1):
+            k_part = full_cache[lid].keys[:, :, :7, :]
+            v_part = full_cache[lid].values[:, :, :7, :]
+            part_cache[lid].update_and_fetch(k_part, v_part)
+        res_part = hydrate_prompt_cache(
+            model,
+            part_cache,
+            parsed,
+            pos_offset=pos_offset,
+            captured_token_origin=captured_origin,
+            dtype=mx.float32,
+        )
+        self.assertTrue(res_part.extra_metadata["partial_overlap"])
+        self.assertEqual(res_part.extra_metadata["source_token_start"], 3)
+        self.assertEqual(res_part.extra_metadata["delta_pos"], 2)
+        self.assertEqual(res_part.n_tokens, 5)
+        for lid in (0, 1):
+            self.assertEqual(part_cache[lid].offset, 12)
+            diff_k = float(
+                mx.max(
+                    mx.abs(
+                        part_cache[lid].keys[:, :, :12, :]
+                        - full_cache[lid].keys[:, :, :12, :]
+                    )
+                ).item()
+            )
+            diff_v = float(
+                mx.max(
+                    mx.abs(
+                        part_cache[lid].values[:, :, :12, :]
+                        - full_cache[lid].values[:, :, :12, :]
+                    )
+                ).item()
+            )
+            self.assertLess(diff_k, 1e-6)
+            self.assertLess(diff_v, 1e-6)
+
+        # Full overlap returns 0-token no-op without modifying offsets.
+        res_cov = hydrate_prompt_cache(
+            model,
+            part_cache,
+            parsed,
+            pos_offset=pos_offset,
+            captured_token_origin=captured_origin,
+            dtype=mx.float32,
+        )
+        self.assertTrue(res_cov.extra_metadata["already_covered"])
+        self.assertEqual(res_cov.n_tokens, 0)
+
+        # 2. Pure-GQA is batchable in ResponseGenerator (I5 — no blanket solo drain!)
+        # and uses salted LRUPromptCache isolation (I4).
+        class _FakeDetok:
+            def __init__(self):
+                self.last_segment = ""
+
+            def add_token(self, tok):
+                self.last_segment = f"t{tok}"
+
+            def finalize(self):
+                self.last_segment = ""
+
+        class _FakeTok(TokenizerWrapper):
+            def __init__(self):
+                pass
+
+            has_chat_template = False
+            has_thinking = False
+            has_tool_calling = False
+            tool_parser = None
+            eos_token_ids = {127}
+            bos_token = None
+            structural_markers = ()
+            response_transitions = {}
+            response_initial_state = None
+
+            @property
+            def detokenizer(self):
+                return _FakeDetok()
+
+            def encode(self, text, add_special_tokens=True):
+                return [10, 11, 12]
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "gqa.mkkv").write_bytes(blob)
+            provider = SimpleNamespace(
+                model=model,
+                tokenizer=_FakeTok(),
+                draft_model=None,
+                processor=None,
+                model_key=("llama-gqa", None, None),
+                is_batchable=True,
+                cli_args=SimpleNamespace(
+                    prefill_step_size=64,
+                    kv_bits=None,
+                    kv_group_size=64,
+                    quantized_kv_start=5000,
+                    mongrel_kv_dir=str(pdir),
+                    mongrel_kv_page=None,
+                    chat_template_args={},
+                ),
+            )
+            lru = LRUPromptCache(max_size=10)
+            sentinel = make_prompt_cache(model)
+            lru.insert_cache(provider.model_key, [10, 11, 12], sentinel)
+            rg = ResponseGenerator.__new__(ResponseGenerator)
+            rg.model_provider = provider
+            rg.prompt_cache = lru
+            rg._is_distributed = False
+
+            mk_args = GenerationArguments(
+                model=ModelDescription("default_model", "default_model", None),
+                sampling=SamplingArguments(0.0, 1.0, 0, 0.0, 0.0, 0.1),
+                logits=LogitsProcessorArguments(None, 0.0, 20, 0.0, 20, 0.0, 20),
+                stop_words=[],
+                max_tokens=2,
+                num_draft_tokens=0,
+                logprobs=False,
+                top_logprobs=-1,
+                seed=None,
+                chat_template_kwargs=None,
+                mongrel_kv=MongrelKVArguments(
+                    page="gqa.mkkv", from_request=True, tenant_id="tenant-alpha"
+                ),
+            )
+            # Pure-GQA MKKV IS batchable (no blanket solo drain!).
+            self.assertTrue(rg._is_batchable(mk_args))
+
+            from queue import Queue
+
+            rq1 = Queue()
+            rg._serve_single(
+                (rq1, CompletionRequest("text", "hi", [], None, None), mk_args),
+                mx.default_stream(mx.default_device()),
+            )
+            items1 = []
+            while not rq1.empty():
+                items1.append(rq1.get())
+            self.assertFalse(any(isinstance(x, Exception) for x in items1), items1)
+            # Unsalted standard entry is untouched, and salted entry was inserted!
+            self.assertEqual(len(lru), 2)
+            std_c, std_rem = lru.fetch_nearest_cache(provider.model_key, [10, 11, 12])
+            self.assertEqual(std_rem, [])
+            self.assertTrue(std_c[0].empty())
+
+            # Second request for SAME tenant hits the salted LRUPromptCache!
+            rq2 = Queue()
+            rg._serve_single(
+                (rq2, CompletionRequest("text", "hi", [], None, None), mk_args),
+                mx.default_stream(mx.default_device()),
+            )
+            ctx2 = rq2.get()
+            self.assertGreater(ctx2.prompt_cache_count, 0)
+
+            # Different tenant MUST NOT hit tenant-alpha's salted cache!
+            mk_args_b = GenerationArguments(
+                model=mk_args.model,
+                sampling=mk_args.sampling,
+                logits=mk_args.logits,
+                stop_words=[],
+                max_tokens=2,
+                num_draft_tokens=0,
+                logprobs=False,
+                top_logprobs=-1,
+                seed=None,
+                chat_template_kwargs=None,
+                mongrel_kv=MongrelKVArguments(
+                    page="gqa.mkkv", from_request=True, tenant_id="tenant-beta"
+                ),
+            )
+            rq3 = Queue()
+            rg._serve_single(
+                (rq3, CompletionRequest("text", "hi", [], None, None), mk_args_b),
+                mx.default_stream(mx.default_device()),
+            )
+            ctx3 = rq3.get()
+            self.assertEqual(ctx3.prompt_cache_count, 0)
+
+    def test_wave3_i6_i7_f2_cache_toctou_gpu_dequant_warmup_and_rollback(self):
+        # 1. Startup warmup hook (Issue 11) is idempotent and warms all kernels.
+        w1 = warmup_mongrelkv_mlx(force=True)
+        self.assertTrue(w1["warmed"])
+        w2 = warmup_mongrelkv_mlx()
+        self.assertTrue(w2["already_warmed"])
+
+        # 2. Zero-dequant metadata parse + TOCTOU-safe digest cache vs opt-in immutable cache.
+        rng = np.random.default_rng(19)
+        lmap1 = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+            )
+        }
+        lmap2 = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.7,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.7,
+            )
+        }
+        b1 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap1,
+            layer_quants={0: KvQuantKind.INT4_G32},
+            n_kv_heads=2,
+        )
+        b2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap2,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        meta = parse_mongrelkv_page_metadata(b1)
+        self.assertFalse(meta.has_decoded_tensors)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            p = pdir / "page.mkkv"
+            p.write_bytes(b1)
+
+            # Default immutable_page_cache=False detects on-disk overwrite (TOCTOU-safe!).
+            pc_mut = MongrelKVPageCache()
+            self.assertFalse(pc_mut.immutable_page_cache)
+            s1, raw1, pd1 = pc_mut.load_verified_summary("page.mkkv", allowed_dir=pdir)
+            s1b, _, _ = pc_mut.load_verified_summary("page.mkkv", allowed_dir=pdir)
+            self.assertEqual(pc_mut.stats["digest_hits"], 1)
+            self.assertEqual(s1.sha256, s1b.sha256)
+
+            # Hydrated cache hit on repeat hydration.
+            c_a = [KVCache()]
+            r_a = hydrate_prompt_cache(
+                None,
+                c_a,
+                s1.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc_mut,
+                raw_blob=raw1,
+                tenant_id="t1",
+                policy_digest=pd1,
+            )
+            self.assertFalse(r_a.extra_metadata["hydrated_cache_hit"])
+            c_b = [KVCache()]
+            r_b = hydrate_prompt_cache(
+                None,
+                c_b,
+                s1.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc_mut,
+                raw_blob=raw1,
+                tenant_id="t1",
+                policy_digest=pd1,
+            )
+            self.assertTrue(r_b.extra_metadata["hydrated_cache_hit"])
+            self.assertEqual(pc_mut.stats["hydrated_hits"], 1)
+
+            # Overwrite file on disk -> TOCTOU-safe default cache detects new SHA-256!
+            p.write_bytes(b2)
+            s2, _, _ = pc_mut.load_verified_summary("page.mkkv", allowed_dir=pdir)
+            self.assertNotEqual(s2.sha256, s1.sha256)
+
+            # Opt-in immutable_page_cache=True skips disk re-read until invalidated.
+            pc_imm = MongrelKVPageCache(immutable_page_cache=True)
+            si1, _, _ = pc_imm.load_verified_summary("page.mkkv", allowed_dir=pdir)
+            p.write_bytes(b1)
+            si2, raw_imm, _ = pc_imm.load_verified_summary("page.mkkv", allowed_dir=pdir)
+            self.assertIsNone(raw_imm)
+            self.assertEqual(si2.sha256, si1.sha256)
+            pc_imm.invalidate_immutable_page_cache()
+            si3, _, _ = pc_imm.load_verified_summary("page.mkkv", allowed_dir=pdir)
+            self.assertEqual(si3.sha256, compute_sha256_hex(b1))
+
+        # 3. F2: Per-entry try/except in rollback scrubs remaining entries even if one rollback raises.
+        class _BoomCommitCache(KVCache):
+            def update_and_fetch(self, keys, values):
+                raise RuntimeError("injected Phase-2 commit failure")
+
+        class _FlakyRollbackCache(KVCache):
+            def __init__(self):
+                super().__init__()
+                self._fail_rollback = False
+
+            @property
+            def offset(self):
+                return self._off_val
+
+            @offset.setter
+            def offset(self, v):
+                if getattr(self, "_fail_rollback", False):
+                    raise RuntimeError("injected rollback failure on entry 0")
+                self._off_val = v
+
+        b_two = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.BF16,
+            n_tokens=4,
+            layers_kv={
+                0: lmap1[0],
+                1: lmap1[0],
+                2: lmap1[0],
+            },
+            n_kv_heads=2,
+        )
+        p_two = parse_mkkv(b_two)
+        c0 = _FlakyRollbackCache()
+        c1 = KVCache()
+        c2 = _BoomCommitCache()
+        orig_uaf = c1.update_and_fetch
+
+        def _arm_flaky(k, v):
+            res = orig_uaf(k, v)
+            c0._fail_rollback = True
+            return res
+
+        c1.update_and_fetch = _arm_flaky  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            hydrate_prompt_cache(None, [c0, c1, c2], p_two, dtype=mx.float32)
+        # Entry 1 MUST still be completely rolled back despite entry 0's rollback raising!
+        self.assertIsNone(c1.keys)
+        self.assertIsNone(c1.values)
+        self.assertEqual(c1.offset, 0)
 
 
 if __name__ == "__main__":
