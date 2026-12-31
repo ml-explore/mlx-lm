@@ -179,13 +179,18 @@ def gated_delta_update(
         Hv, Dv = v.shape[-2:]
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
-    if (
-        not use_kernel
-        or mx.default_device() != mx.gpu
-        or not mx.metal.is_available()
-        or k.shape[-1] < 32
-        or k.shape[-1] % 32 != 0
-    ):
+    gpu_eligible = (
+        mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and k.shape[-1] >= 32
+        and k.shape[-1] % 32 == 0
+    )
+    if not use_kernel:
+        if mask is None and gpu_eligible:
+            y, state = mx.fast.gated_delta_update(q, k, v, g, beta, initial_state=state)
+            return y, state
+        return gated_delta_ops(q, k, v, g, beta, state, mask)
+    if not gpu_eligible:
         return gated_delta_ops(q, k, v, g, beta, state, mask)
     return gated_delta_kernel(q, k, v, g, beta, state, mask)
 
