@@ -180,6 +180,9 @@ SCOPE_LAYERS: Dict[str, Tuple[int, ...]] = {
     "top_11_23": tuple(range(11, 24)),
 }
 
+GENERIC_GLOBAL_SCOPE = "generic_global"
+MAX_GENERIC_GLOBAL_LAYERS = 64
+
 SCOPE_TO_WIRE_ID: Dict[str, int] = {
     "full_0_23": 0,
     "top_17_23": 1,
@@ -189,6 +192,7 @@ SCOPE_TO_WIRE_ID: Dict[str, int] = {
     "fa_plus_22": 5,
     "fa_plus_top17": 6,
     "top_11_23": 7,
+    GENERIC_GLOBAL_SCOPE: 8,
 }
 WIRE_ID_TO_SCOPE: Dict[int, str] = {v: k for k, v in SCOPE_TO_WIRE_ID.items()}
 
@@ -517,6 +521,8 @@ def is_global_layer(layer_id: int) -> bool:
 
 def scope_has_local_layers(scope: str) -> bool:
     """Return True if the named MKKV scope contains any local SWA layer."""
+    if scope == GENERIC_GLOBAL_SCOPE:
+        return False
     if scope not in SCOPE_LAYERS:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
     return any(not is_global_layer(lid) for lid in SCOPE_LAYERS[scope])
@@ -2138,21 +2144,35 @@ def encode_mkkv_v1(
     strict_bolt_geometry: bool = False,
 ) -> bytes:
     """Encode layer KV tensors `{layer_id: (k, v)}` into canonical MKKV v1 bytes."""
-    if scope not in SCOPE_LAYERS:
+    is_generic_global = scope == GENERIC_GLOBAL_SCOPE
+    if not is_generic_global and scope not in SCOPE_LAYERS:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
     qkind = quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(quant)
     if n_tokens <= 0 or n_kv_heads <= 0:
         raise MongrelKVValidationError("MKKV n_tokens and n_kv_heads must be >= 1")
-    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
-        raise MongrelKVValidationError(
-            f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
-        )
-    exp_layers = SCOPE_LAYERS[scope]
-    extra = sorted(set(layers_kv.keys()) - set(exp_layers))
-    if extra:
-        raise MongrelKVValidationError(
-            f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
-        )
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise MongrelKVValidationError(
+                "MKKV scope 'generic_global' is incompatible with strict_bolt_geometry=True"
+            )
+        exp_layers = tuple(sorted(int(lid) for lid in layers_kv.keys()))
+        if not (1 <= len(exp_layers) <= MAX_GENERIC_GLOBAL_LAYERS) or any(
+            lid < 0 or lid > 0xFFFF for lid in exp_layers
+        ):
+            raise MongrelKVValidationError(
+                f"MKKV generic_global requires 1..={MAX_GENERIC_GLOBAL_LAYERS} valid u16 layer_ids"
+            )
+    else:
+        if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+            raise MongrelKVValidationError(
+                f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
+            )
+        exp_layers = SCOPE_LAYERS[scope]
+        extra = sorted(set(layers_kv.keys()) - set(exp_layers))
+        if extra:
+            raise MongrelKVValidationError(
+                f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
+            )
 
     out = bytearray()
     out.extend(
@@ -2184,8 +2204,8 @@ def encode_mkkv_v1(
                 f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
             )
         hd = int(k_f32.shape[2])
-        is_glob = is_global_layer(lid)
-        if strict_bolt_geometry:
+        is_glob = True if is_generic_global else is_global_layer(lid)
+        if not is_generic_global and strict_bolt_geometry:
             exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
             if hd != exp_hd:
                 raise MongrelKVValidationError(
@@ -2228,22 +2248,42 @@ def encode_mkkv_v2(
     strict_bolt_geometry: bool = False,
 ) -> bytes:
     """Encode mixed per-layer precision KV tensors into canonical MKKV v2 bytes."""
-    if scope not in SCOPE_LAYERS:
+    is_generic_global = scope == GENERIC_GLOBAL_SCOPE
+    if not is_generic_global and scope not in SCOPE_LAYERS:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
     if n_tokens <= 0 or n_kv_heads <= 0:
         raise MongrelKVValidationError("MKKV v2 n_tokens and n_kv_heads must be >= 1")
-    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
-        raise MongrelKVValidationError(
-            f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
-        )
-    exp_layers = SCOPE_LAYERS[scope]
-    exp_set = set(exp_layers)
-    extra_q = sorted(set(layer_quants.keys()) - exp_set)
-    extra_kv = sorted(set(layers_kv.keys()) - exp_set)
-    if extra_q or extra_kv:
-        raise MongrelKVValidationError(
-            f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
-        )
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise MongrelKVValidationError(
+                "MKKV scope 'generic_global' is incompatible with strict_bolt_geometry=True"
+            )
+        exp_layers = tuple(sorted(int(lid) for lid in layers_kv.keys()))
+        if not (1 <= len(exp_layers) <= MAX_GENERIC_GLOBAL_LAYERS) or any(
+            lid < 0 or lid > 0xFFFF for lid in exp_layers
+        ):
+            raise MongrelKVValidationError(
+                f"MKKV generic_global requires 1..={MAX_GENERIC_GLOBAL_LAYERS} valid u16 layer_ids"
+            )
+        exp_set = set(exp_layers)
+        extra_q = sorted(set(layer_quants.keys()) - exp_set)
+        if extra_q:
+            raise MongrelKVValidationError(
+                f"MKKV v2 layer_quants outside layers_kv for generic_global: {extra_q}"
+            )
+    else:
+        if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+            raise MongrelKVValidationError(
+                f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
+            )
+        exp_layers = SCOPE_LAYERS[scope]
+        exp_set = set(exp_layers)
+        extra_q = sorted(set(layer_quants.keys()) - exp_set)
+        extra_kv = sorted(set(layers_kv.keys()) - exp_set)
+        if extra_q or extra_kv:
+            raise MongrelKVValidationError(
+                f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
+            )
 
     out = bytearray()
     out.extend(
@@ -2279,8 +2319,8 @@ def encode_mkkv_v2(
                 f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
             )
         hd = int(k_f32.shape[2])
-        is_glob = is_global_layer(lid)
-        if strict_bolt_geometry:
+        is_glob = True if is_generic_global else is_global_layer(lid)
+        if not is_generic_global and strict_bolt_geometry:
             exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
             if hd != exp_hd:
                 raise MongrelKVValidationError(
@@ -2352,16 +2392,28 @@ def parse_mkkv(
     if scope_id not in WIRE_ID_TO_SCOPE:
         raise MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
     scope = WIRE_ID_TO_SCOPE[scope_id]
-    exp_layers = SCOPE_LAYERS[scope]
-    if n_layers != len(exp_layers):
-        raise MongrelKVValidationError(
-            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
-        )
+    is_generic_global = scope == GENERIC_GLOBAL_SCOPE
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise MongrelKVValidationError(
+                "MKKV scope_id 8 ('generic_global') is incompatible with strict_bolt_geometry=True"
+            )
+        exp_layers: Optional[Tuple[int, ...]] = None
+        if n_layers < 1 or n_layers > MAX_GENERIC_GLOBAL_LAYERS:
+            raise MongrelKVValidationError(
+                f"MKKV generic_global n_layers ({n_layers}) must be in 1..={MAX_GENERIC_GLOBAL_LAYERS}"
+            )
+    else:
+        exp_layers = SCOPE_LAYERS[scope]
+        if n_layers != len(exp_layers):
+            raise MongrelKVValidationError(
+                f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
+            )
     if n_tokens == 0 or n_kv_heads == 0:
         raise MongrelKVValidationError(
             f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
         )
-    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+    if not is_generic_global and strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
         raise MongrelKVValidationError(
             f"MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({BOLT_KV_HEADS})"
         )
@@ -2395,7 +2447,8 @@ def parse_mkkv(
     pos = MKKV_HEADER_BYTES
     specs = []
     total_decoded_bytes = 0
-    for idx, exp_lid in enumerate(exp_layers):
+    prev_lid = -1
+    for idx in range(n_layers):
         if pos + desc_size > len(data):
             raise MongrelKVValidationError(
                 f"MKKV truncated layer descriptor at index {idx}"
@@ -2412,11 +2465,19 @@ def parse_mkkv(
                 raise MongrelKVValidationError(
                     f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}"
                 )
-            exp_glob = is_global_layer(exp_lid)
-            if (is_glob_b == 1) != exp_glob:
-                raise MongrelKVValidationError(
-                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
-                )
+            if is_generic_global:
+                if is_glob_b != 1:
+                    raise MongrelKVValidationError(
+                        f"MKKV v1 generic_global layer {lid} requires is_global=1"
+                    )
+                exp_glob = True
+            else:
+                assert exp_layers is not None
+                exp_glob = is_global_layer(exp_layers[idx])
+                if (is_glob_b == 1) != exp_glob:
+                    raise MongrelKVValidationError(
+                        f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
+                    )
             lq = page_quant
         else:
             lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = (
@@ -2431,14 +2492,27 @@ def parse_mkkv(
                 raise MongrelKVValidationError(
                     f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
                 )
-            exp_glob = is_global_layer(exp_lid)
+            if is_generic_global:
+                exp_glob = True
+            else:
+                assert exp_layers is not None
+                exp_glob = is_global_layer(exp_layers[idx])
         pos += desc_size
 
-        if lid != exp_lid:
-            raise MongrelKVValidationError(
-                f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
-            )
-        if strict_bolt_geometry:
+        if is_generic_global:
+            if lid <= prev_lid:
+                raise MongrelKVValidationError(
+                    f"MKKV generic_global layer[{idx}] id ({lid}) must be strictly ascending after {prev_lid}"
+                )
+            prev_lid = lid
+        else:
+            assert exp_layers is not None
+            exp_lid = exp_layers[idx]
+            if lid != exp_lid:
+                raise MongrelKVValidationError(
+                    f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
+                )
+        if not is_generic_global and strict_bolt_geometry:
             exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_glob else BOLT_LOCAL_HEAD_DIM
             if hd != exp_hd:
                 raise MongrelKVValidationError(
@@ -5186,6 +5260,8 @@ def describe_mongrelkv_capabilities(model: Optional[Any]) -> MongrelKVCapabiliti
             st = tuple(scope_layers)
             if all_attn and st == all_attn and scope_name not in matched_scopes:
                 matched_scopes.append(scope_name)
+        if 1 <= len(global_ids) <= MAX_GENERIC_GLOBAL_LAYERS:
+            matched_scopes.append(GENERIC_GLOBAL_SCOPE)
 
     if looped:
         arch = "looped_unsupported"
@@ -5616,6 +5692,12 @@ def _hydrate_mkkv(
                 raise MongrelKVCompatibilityError(
                     f"Partial scope {page.scope!r} leaves {kind} layers at inconsistent offsets {sorted(offs)}"
                 )
+        if "full_attention" in final_offsets_by_type and (
+            pos_offset + page.n_tokens
+        ) not in final_offsets_by_type["full_attention"]:
+            raise MongrelKVCompatibilityError(
+                f"MKKV page scope {page.scope!r} does not populate global attention layers"
+            )
 
     # Phase 2 transactional commit with full rollback including RotatingKVCache._idx.
     # Evaluate all staged tensors + finiteness predicates in ONE batched sync.
@@ -6534,9 +6616,16 @@ def extract_mkkv_page(
             f"Model arch {caps.arch_family!r} does not support MKKV extraction"
         )
     eff_scope = scope or caps.supported_mkkv_scopes[0]
-    if eff_scope not in SCOPE_LAYERS:
+    if eff_scope == GENERIC_GLOBAL_SCOPE:
+        target_lids = caps.global_layers
+        if not (1 <= len(target_lids) <= MAX_GENERIC_GLOBAL_LAYERS):
+            raise MongrelKVCompatibilityError(
+                f"Model global layer count {len(target_lids)} invalid for generic_global"
+            )
+    elif eff_scope in SCOPE_LAYERS:
+        target_lids = SCOPE_LAYERS[eff_scope]
+    else:
         raise MongrelKVCompatibilityError(f"Unknown MKKV scope {eff_scope!r}")
-    target_lids = SCOPE_LAYERS[eff_scope]
     eff_quant = (
         quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(str(quant))
     )

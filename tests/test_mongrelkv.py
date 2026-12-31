@@ -3808,6 +3808,60 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
                     require_checksum=True,
                 )
 
+    def test_gemma4_30l_60l_e2b_scope8_generic_global_and_24l_fail_closed(self):
+        from types import SimpleNamespace
+
+        for n_layers, n_shared, nkv, lids, ver in (
+            (30, 0, 2, (5, 11, 17, 23, 29), 2),
+            (60, 0, 4, (5, 11, 17, 23, 29, 35, 41, 47, 53, 59), 1),
+            (35, 20, 1, (4, 9, 14), 2),
+        ):
+            layers = [
+                SimpleNamespace(
+                    layer_type="full_attention" if i in lids else "sliding_attention",
+                    self_attn=SimpleNamespace(
+                        is_sliding=(i not in lids),
+                        n_kv_heads=nkv if i in lids else nkv * 4,
+                        head_dim=512 if i in lids else 256,
+                    ),
+                )
+                for i in range(n_layers)
+            ]
+            model = SimpleNamespace(
+                model_type="gemma4",
+                layers=layers,
+                args=SimpleNamespace(num_kv_shared_layers=n_shared, model_type="gemma4"),
+            )
+            caps = describe_mongrelkv_capabilities(model)
+            self.assertTrue(caps.supports_mkkv)
+            self.assertIn("generic_global", caps.supported_mkkv_scopes)
+            self.assertEqual(caps.global_layers, lids)
+
+            lmap = {
+                lid: (
+                    np.ones((4, nkv, 64), dtype=np.float32),
+                    np.ones((4, nkv, 64), dtype=np.float32) * 0.5,
+                )
+                for lid in lids
+            }
+            if ver == 1:
+                blob = encode_mkkv_v1(scope="generic_global", quant="bf16", n_tokens=4, layers_kv=lmap, n_kv_heads=nkv)
+            else:
+                blob = encode_mkkv_v2(
+                    scope="generic_global",
+                    n_tokens=4,
+                    layers_kv=lmap,
+                    layer_quants={lid: "bf16" for lid in lids},
+                    n_kv_heads=nkv,
+                )
+            parsed = parse_mkkv(blob, strict_bolt_geometry=False)
+            self.assertEqual(parsed.scope, "generic_global")
+            self.assertEqual(parsed.layer_ids, lids)
+            self.assertFalse(parsed.has_local_layers)
+            self.assertFalse(scope_has_local_layers("generic_global"))
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(blob, strict_bolt_geometry=True)
+
 
 if __name__ == "__main__":
     unittest.main()
