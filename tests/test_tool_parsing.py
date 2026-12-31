@@ -909,6 +909,24 @@ class TestToolParsing(unittest.TestCase):
         tool_call = qwen3_coder.parse_tool_call(test_case, tools)
         self.assertEqual(tool_call["arguments"], {"path": "a>b"})
 
+    def test_longcat_zero_arg_and_missing_name(self):
+        self.assertEqual(
+            longcat.parse_tool_call("get_current_time", None),
+            {"name": "get_current_time", "arguments": {}},
+        )
+        self.assertEqual(
+            longcat.parse_tool_call("  get_current_time  ", None),
+            {"name": "get_current_time", "arguments": {}},
+        )
+        for bad in (
+            "",
+            "   ",
+            "<longcat_arg_key>a</longcat_arg_key><longcat_arg_value>1</longcat_arg_value>",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    longcat.parse_tool_call(bad, None)
+
 
 if __name__ == "__main__":
     unittest.main()
