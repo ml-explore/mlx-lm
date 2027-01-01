@@ -4449,6 +4449,309 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             },
         )
 
+    def test_stat_verified_hydrated_first_fast_path(self):
+        import time
+        from unittest.mock import patch
+
+        import mlx_lm.models.mongrelkv as _mk_mod
+        from mlx_lm.models.mongrelkv import (
+            DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+            MongrelKVIntegrityError,
+            MongrelKVPageCache,
+            MongrelKVSecurityError,
+            MongrelKVValidationError,
+        )
+
+        rng = np.random.default_rng(73)
+        lmap1 = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+            )
+        }
+        lmap2 = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.7,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.7,
+            )
+        }
+        blob1 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap1,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        blob2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap2,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        self.assertEqual(len(blob1), len(blob2))
+        sha1 = compute_sha256_hex(blob1)
+        crc1 = compute_crc32(blob1)
+        sha2 = compute_sha256_hex(blob2)
+        self.assertNotEqual(sha1, sha2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_path = root / "doc1.mkkv"
+            p_path.write_bytes(blob1)
+
+            pc = MongrelKVPageCache()
+            self.assertFalse(pc.immutable_page_cache)
+            self.assertFalse(pc.strict_disk_reverify)
+            self.assertEqual(
+                pc.path_meta_cache.max_entries, DEFAULT_PATH_META_CACHE_MAX_ENTRIES
+            )
+
+            # Cold load reads disk, populates path_meta_cache (blob-free!), then hydrates.
+            s1, raw1, pd1 = pc.load_verified_summary(
+                "doc1.mkkv",
+                allowed_dir=root,
+                tenant_id="t1",
+                expected_sha256=sha1,
+                expected_crc32=crc1,
+            )
+            self.assertIsNotNone(raw1)
+            self.assertEqual(pc.stats["stat_fast_path_hits"], 0)
+            self.assertEqual(pc.stats["stat_fast_path_misses"], 1)
+            self.assertEqual(len(pc.path_meta_cache), 1)
+            meta_vals = [v[0] for v in pc.path_meta_cache._entries.values()]
+            self.assertTrue(
+                all(
+                    lv._k is None and lv.k_data is None
+                    for lv in meta_vals[0].summary.page_metadata.layers
+                )
+            )
+
+            c_cold = [KVCache()]
+            hr_cold = hydrate_prompt_cache(
+                None,
+                c_cold,
+                s1.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=raw1,
+                tenant_id="t1",
+                policy_digest=pd1,
+            )
+            self.assertFalse(hr_cold.extra_metadata["hydrated_cache_hit"])
+
+            # 1. Warm hydrated hit under default immutable_page_cache=False performs
+            #    ZERO blob read and ZERO SHA-256 re-hash, returning exact hydrated state!
+            read_calls = 0
+            hash_calls = 0
+            orig_read = MongrelKVPageCache._read_page_bundle_with_id
+            orig_sha = _mk_mod.compute_sha256_hex
+
+            def _counting_read(*a, **kw):
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read(*a, **kw)
+
+            def _counting_sha(data):
+                nonlocal hash_calls
+                hash_calls += 1
+                return orig_sha(data)
+
+            with patch.object(
+                MongrelKVPageCache, "_read_page_bundle_with_id", side_effect=_counting_read
+            ), patch.object(_mk_mod, "compute_sha256_hex", side_effect=_counting_sha):
+                s_warm, raw_warm, pd_warm = pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                    expected_crc32=crc1,
+                )
+                self.assertIsNone(raw_warm)
+                self.assertEqual(s_warm.sha256, sha1)
+                self.assertEqual(s_warm.crc32, crc1)
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(hash_calls, 0)
+                self.assertEqual(pc.stats["stat_fast_path_hits"], 1)
+
+                c_warm = [KVCache()]
+                hr_warm = hydrate_prompt_cache(
+                    None,
+                    c_warm,
+                    s_warm.to_loaded_page(),
+                    dtype=mx.float32,
+                    page_cache=pc,
+                    raw_blob=raw_warm,
+                    raw_blob_loader=lambda: pc.load_pinned_blob(
+                        "doc1.mkkv", s_warm, allowed_dir=root
+                    ),
+                    tenant_id="t1",
+                    policy_digest=pd_warm,
+                )
+                self.assertTrue(hr_warm.extra_metadata["hydrated_cache_hit"])
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(hash_calls, 0)
+
+            np.testing.assert_array_equal(
+                np.asarray(c_warm[0].keys, dtype=np.float32),
+                np.asarray(c_cold[0].keys, dtype=np.float32),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(c_warm[0].values, dtype=np.float32),
+                np.asarray(c_cold[0].values, dtype=np.float32),
+            )
+
+            # 2. Fail-closed digest-pin mismatch rejection on a warm stat-verified hit!
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256="0" * 64,
+                )
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_crc32=(crc1 ^ 0x1),
+                )
+
+            # 3. strict_disk_reverify=True (kwarg and env var) forces full re-read!
+            read_calls = 0
+            with patch.object(
+                MongrelKVPageCache, "_read_page_bundle_with_id", side_effect=_counting_read
+            ):
+                s_strict, raw_strict, _ = pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                    strict_disk_reverify=True,
+                )
+                self.assertIsNotNone(raw_strict)
+                self.assertEqual(s_strict.sha256, sha1)
+                self.assertEqual(read_calls, 1)
+
+            with patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "1"}):
+                pc_env = MongrelKVPageCache()
+                self.assertTrue(pc_env.strict_disk_reverify)
+                read_calls = 0
+                with patch.object(
+                    MongrelKVPageCache,
+                    "_read_page_bundle_with_id",
+                    side_effect=_counting_read,
+                ):
+                    _, raw_env, _ = pc_env.load_verified_summary(
+                        "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+                    )
+                    self.assertIsNotNone(raw_env)
+                    self.assertEqual(read_calls, 1)
+                    self.assertEqual(len(pc_env.path_meta_cache), 0)
+
+            # Tenant isolation + invalidate_tenant leaves other tenants intact.
+            s_t2, raw_t2, pd_t2 = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t2"
+            )
+            self.assertIsNotNone(raw_t2)
+            hydrate_prompt_cache(
+                None,
+                [KVCache()],
+                s_t2.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=raw_t2,
+                tenant_id="t2",
+                policy_digest=pd_t2,
+            )
+            pc.invalidate_tenant("t2")
+            self.assertEqual(len(pc.path_meta_cache), 1)
+            s_t1_still, raw_t1_still, _ = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            self.assertIsNone(raw_t1_still)
+            self.assertEqual(s_t1_still.sha256, sha1)
+
+            # 4. Symlink rejection (O_NOFOLLOW / follow_symlinks=False) in stat path!
+            sym_path = root / "sym_doc.mkkv"
+            os.symlink(p_path, sym_path)
+            with self.assertRaises(MongrelKVSecurityError):
+                pc.load_verified_summary("sym_doc.mkkv", allowed_dir=root, tenant_id="t1")
+            with self.assertRaises(MongrelKVSecurityError):
+                pc.load_verified_summary(sym_path, tenant_id="t1")
+
+            # 5. Same-size in-place overwrite + mtime restore (os.utime) changing ctime
+            #    MUST detect corrupted/mutated bytes fail-closed!
+            st_orig = os.stat(p_path)
+            time.sleep(0.02)
+            corrupt_blob = bytearray(blob2)
+            corrupt_blob[0:4] = b"XXXX"
+            self.assertEqual(len(corrupt_blob), len(blob1))
+            wfd = os.open(str(p_path), os.O_WRONLY)
+            try:
+                os.write(wfd, bytes(corrupt_blob))
+            finally:
+                os.close(wfd)
+            os.utime(p_path, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+            st_after = os.stat(p_path)
+            self.assertEqual(st_after.st_ino, st_orig.st_ino)
+            self.assertEqual(st_after.st_size, st_orig.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_orig.st_mtime_ns)
+            self.assertNotEqual(st_after.st_ctime_ns, st_orig.st_ctime_ns)
+
+            evictions_before = pc.stats["stat_stale_evictions"]
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                )
+            self.assertEqual(pc.stats["stat_stale_evictions"], evictions_before + 1)
+            self.assertEqual(len(pc.path_meta_cache), 0)
+
+            with self.assertRaises(MongrelKVValidationError):
+                pc.load_verified_summary("doc1.mkkv", allowed_dir=root, tenant_id="t1")
+
+            # Valid same-size overwrite + mtime restore serves NEW page (never stale!).
+            p_path.write_bytes(blob1)
+            s_re, raw_re, pd_re = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            hydrate_prompt_cache(
+                None,
+                [KVCache()],
+                s_re.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=raw_re,
+                tenant_id="t1",
+                policy_digest=pd_re,
+            )
+            st_re = os.stat(p_path)
+            time.sleep(0.02)
+            wfd2 = os.open(str(p_path), os.O_WRONLY)
+            try:
+                os.write(wfd2, blob2)
+            finally:
+                os.close(wfd2)
+            os.utime(p_path, ns=(st_re.st_atime_ns, st_re.st_mtime_ns))
+            s_new, raw_new, _ = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            self.assertIsNotNone(raw_new)
+            self.assertEqual(s_new.sha256, sha2)
+
+            stats_all = pc.get_cache_stats()
+            self.assertIn("path_meta_cache", stats_all)
+            self.assertIn("stat_fast_path", stats_all)
+            self.assertGreaterEqual(stats_all["stat_fast_path"]["hits"], 1)
+            self.assertGreaterEqual(stats_all["stat_fast_path"]["stale_evictions"], 2)
+            s_cli = setup_server_arg_parser().parse_args(
+                ["--mongrel-kv-strict-disk-reverify"]
+            )
+            self.assertTrue(s_cli.mongrel_kv_strict_disk_reverify)
+
 
 if __name__ == "__main__":
     unittest.main()

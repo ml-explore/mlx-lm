@@ -622,6 +622,9 @@ class ResponseGenerator:
                 immutable_page_cache=bool(
                     getattr(cli, "mongrel_kv_immutable_page_cache", False)
                 ),
+                strict_disk_reverify=getattr(
+                    cli, "mongrel_kv_strict_disk_reverify", None
+                ),
                 hydrated_cache_max_bytes=int(
                     getattr(
                         cli,
@@ -645,6 +648,9 @@ class ResponseGenerator:
 
     def invalidate_immutable_page_cache(self) -> int:
         return self._get_mongrel_kv_cache().invalidate_immutable_page_cache()
+
+    def invalidate_path_meta_cache(self) -> int:
+        return self._get_mongrel_kv_cache().invalidate_path_meta_cache()
 
     def invalidate_hydrated_cache(self) -> int:
         return self._get_mongrel_kv_cache().invalidate_hydrated_cache()
@@ -2760,6 +2766,12 @@ def setup_arg_parser():
         "--mongrel-kv-immutable-page-cache",
         action="store_true",
         help="Opt-in: treat MongrelKV page paths as immutable snapshots (default: False, TOCTOU-safe).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-strict-disk-reverify",
+        action="store_true",
+        default=None,
+        help="Force full disk re-read and SHA-256/CRC32 re-verification on every request (env: MONGRELKV_STRICT_DISK_REVERIFY=1).",
     )
     parser.add_argument(
         "--mongrel-kv-hydrated-cache-bytes",
