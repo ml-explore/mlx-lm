@@ -4845,15 +4845,32 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             loaded_4k = load_mongrelkv_page(p4k, decode_tensors=False)
             self.assertEqual(loaded_4k.page.n_tokens, 4004)
 
-            # Reproduce the old 256 MiB cap explicitly and verify helpful error hint.
+            # Reproduce the old 256 MiB cap explicitly and verify the error prints the
+            # FULL-PAGE decoded size (656,015,360 — NOT a mid-loop partial layer sum!)
+            # so retrying with the exact value printed in the error immediately succeeds!
+            import re
+
             with self.assertRaises(MongrelKVValidationError) as ctx_old:
                 load_mongrelkv_page(
                     p4k, decode_tensors=False, max_decoded_bytes=256 * 1024 * 1024
                 )
             msg_old = str(ctx_old.exception)
-            self.assertIn("328007680", msg_old)
-            self.assertIn("MONGRELKV_MAX_DECODED_BYTES", msg_old)
-            self.assertIn("max_decoded_bytes=", msg_old)
+            self.assertNotIn("328007680", msg_old)
+            m_dec = re.search(
+                r"set MONGRELKV_MAX_DECODED_BYTES to at least (\d+) or pass max_decoded_bytes=(\d+)",
+                msg_old,
+            )
+            self.assertIsNotNone(m_dec, msg_old)
+            assert m_dec is not None
+            self.assertEqual(m_dec.group(1), m_dec.group(2))
+            suggested_dec = int(m_dec.group(1))
+            self.assertEqual(suggested_dec, expected_4k_fp32)
+            # Setting MONGRELKV_MAX_DECODED_BYTES to the exact printed integer succeeds on retry!
+            with patch.dict(
+                os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(suggested_dec)}
+            ):
+                retried_dec = load_mongrelkv_page(p4k, decode_tensors=False)
+                self.assertEqual(retried_dec.page.n_tokens, 4004)
 
             # Verify env var override also enforces bounds on load_mongrelkv_page.
             with patch.dict(
@@ -4861,20 +4878,35 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             ):
                 with self.assertRaises(MongrelKVValidationError) as ctx_env_dec:
                     load_mongrelkv_page(p4k, decode_tensors=False)
-                self.assertIn("MONGRELKV_MAX_DECODED_BYTES", str(ctx_env_dec.exception))
+                self.assertIn(
+                    f"to at least {expected_4k_fp32}", str(ctx_env_dec.exception)
+                )
                 # Explicit kwarg takes precedence over env var.
                 loaded_override = load_mongrelkv_page(
                     p4k, decode_tensors=False, max_decoded_bytes=expected_4k_fp32
                 )
                 self.assertEqual(loaded_override.page.n_tokens, 4004)
 
-            # Verify blob byte cap via kwarg and env var across load/resolve/cache.
+            # Verify blob byte cap via kwarg and env var across load/resolve/cache
+            # prints exact full blob size and succeeds immediately on retry.
             with self.assertRaises(MongrelKVValidationError) as ctx_blob:
                 load_mongrelkv_page(
                     p4k, decode_tensors=False, max_blob_bytes=len(g4_4k_blob) - 1
                 )
-            self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_blob.exception))
-            self.assertIn("max_blob_bytes=", str(ctx_blob.exception))
+            msg_blob = str(ctx_blob.exception)
+            m_blob = re.search(
+                r"set MONGRELKV_MAX_BLOB_BYTES to at least (\d+) or pass max_blob_bytes=(\d+)",
+                msg_blob,
+            )
+            self.assertIsNotNone(m_blob, msg_blob)
+            assert m_blob is not None
+            self.assertEqual(int(m_blob.group(1)), len(g4_4k_blob))
+            self.assertEqual(int(m_blob.group(2)), len(g4_4k_blob))
+            with patch.dict(
+                os.environ, {"MONGRELKV_MAX_BLOB_BYTES": m_blob.group(1)}
+            ):
+                retried_blob = load_mongrelkv_page(p4k, decode_tensors=False)
+                self.assertEqual(retried_blob.page.n_tokens, 4004)
 
             with self.assertRaises(MongrelKVValidationError) as ctx_res:
                 resolve_mongrelkv_page_path(
@@ -4882,7 +4914,27 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
                     td,
                     max_blob_bytes=len(g4_4k_blob) - 1,
                 )
-            self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_res.exception))
+            self.assertIn(
+                f"set MONGRELKV_MAX_BLOB_BYTES to at least {len(g4_4k_blob)}",
+                str(ctx_res.exception),
+            )
+
+            # Hard upper bound never suggests an impossible env value.
+            from mlx_lm.models.mongrelkv import (
+                _MAX_CONFIGURABLE_BYTE_LIMIT,
+                _blob_limit_override_hint,
+                _decoded_limit_override_hint,
+            )
+            hard_dec_hint = _decoded_limit_override_hint(
+                _MAX_CONFIGURABLE_BYTE_LIMIT + 1
+            )
+            self.assertIn("hard maximum", hard_dec_hint)
+            self.assertNotIn("MONGRELKV_MAX_DECODED_BYTES", hard_dec_hint)
+            hard_blob_hint = _blob_limit_override_hint(
+                _MAX_CONFIGURABLE_BYTE_LIMIT + 1
+            )
+            self.assertIn("hard maximum", hard_blob_hint)
+            self.assertNotIn("MONGRELKV_MAX_BLOB_BYTES", hard_blob_hint)
 
             with patch.dict(
                 os.environ, {"MONGRELKV_MAX_BLOB_BYTES": str(len(g4_4k_blob) - 1)}
