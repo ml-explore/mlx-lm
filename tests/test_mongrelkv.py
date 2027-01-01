@@ -4416,11 +4416,13 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
         )
 
         two_gib = 2 * 1024 * 1024 * 1024
+        one_gib = 1 * 1024 * 1024 * 1024
+        four_gib = 4 * 1024 * 1024 * 1024
         self.assertEqual(DEFAULT_HYDRATED_CACHE_MAX_BYTES, two_gib)
         self.assertEqual(DEFAULT_HYDRATED_CACHE_MAX_ENTRIES, 16)
-        self.assertEqual(MAX_MONGREL_KV_BLOB_BYTES, 256 * 1024 * 1024)
-        self.assertEqual(MAX_DECODED_BYTES, 256 * 1024 * 1024)
-        self.assertEqual(MAX_HYBRID_PAGE_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(MAX_MONGREL_KV_BLOB_BYTES, one_gib)
+        self.assertEqual(MAX_DECODED_BYTES, four_gib)
+        self.assertEqual(MAX_HYBRID_PAGE_BYTES, one_gib)
 
         pc = MongrelKVPageCache()
         self.assertEqual(pc.hydrated_cache.max_bytes, two_gib)
@@ -4751,6 +4753,261 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
                 ["--mongrel-kv-strict-disk-reverify"]
             )
             self.assertTrue(s_cli.mongrel_kv_strict_disk_reverify)
+
+    def test_mkkv_byte_caps_gemma4_31b_and_configurable_overrides(self):
+        from unittest.mock import patch
+
+        from mlx_lm.models.mongrelkv import (
+            MAX_DECODED_BYTES,
+            MAX_MONGREL_KV_BLOB_BYTES,
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_QUANT_MIXED_V2,
+            MKKV_V2_LAYER_DESC_FMT,
+            MKKV_VERSION_V2,
+            SCOPE_TO_WIRE_ID,
+            resolve_max_blob_bytes,
+            resolve_max_decoded_bytes,
+            resolve_mongrelkv_page_path,
+        )
+
+        self.assertEqual(MAX_MONGREL_KV_BLOB_BYTES, 1 * 1024 * 1024 * 1024)
+        self.assertEqual(MAX_DECODED_BYTES, 4 * 1024 * 1024 * 1024)
+        self.assertEqual(resolve_max_blob_bytes(), 1 * 1024 * 1024 * 1024)
+        self.assertEqual(resolve_max_decoded_bytes(), 4 * 1024 * 1024 * 1024)
+
+        def _build_zero_gemma4_31b_v2_blob(n_tokens: int) -> bytes:
+            # Gemma-4-31B global geometry: 10 global layers, 4 KV heads, head_dim=512,
+            # 9 x int4_g32 + last layer int8_g32. All-zero quants + FP16 1.0 scales.
+            lids = (5, 11, 17, 23, 29, 35, 41, 47, 53, 59)
+            n_kv_heads = 4
+            hd = 512
+            n_el = n_tokens * n_kv_heads * hd
+            scales_len = (n_el // 32) * 2
+            scales_one = b"\x00\x3c" * (scales_len // 2)
+            q4_len = n_el // 2
+            q8_len = n_el
+            q4_zeros = bytes(q4_len)
+            q8_zeros = bytes(q8_len)
+            buf = bytearray()
+            buf.extend(
+                struct.pack(
+                    MKKV_HEADER_FMT,
+                    MKKV_MAGIC,
+                    MKKV_VERSION_V2,
+                    SCOPE_TO_WIRE_ID["generic_global"],
+                    MKKV_QUANT_MIXED_V2,
+                    0,
+                    n_kv_heads,
+                    n_tokens,
+                    len(lids),
+                    0,
+                )
+            )
+            for lid in lids:
+                is_last = lid == lids[-1]
+                lq = KvQuantKind.INT8_G32 if is_last else KvQuantKind.INT4_G32
+                d_bytes = q8_zeros if is_last else q4_zeros
+                buf.extend(
+                    struct.pack(
+                        MKKV_V2_LAYER_DESC_FMT,
+                        lid,
+                        hd,
+                        lq.as_v2_u8(),
+                        lq.group_size,
+                        0,
+                        0,
+                        len(d_bytes),
+                        len(d_bytes),
+                        scales_len,
+                        scales_len,
+                    )
+                )
+                buf.extend(d_bytes)
+                buf.extend(d_bytes)
+                buf.extend(scales_one)
+                buf.extend(scales_one)
+            return bytes(buf)
+
+        # 1. Exact Gemma-4-31B 4,004-token page (~95.8 MiB wire, 625.6 MiB worst-case FP32)
+        #    used to fail at layer 5 (328,007,680 > 268,435,456); must succeed by default!
+        g4_4k_blob = _build_zero_gemma4_31b_v2_blob(4004)
+        self.assertGreater(len(g4_4k_blob), 95 * 1024 * 1024)
+        expected_4k_fp32 = 10 * 4004 * 4 * 512 * 2 * 4
+        self.assertEqual(expected_4k_fp32, 656_015_360)
+        parsed_4k = parse_mkkv(g4_4k_blob, validate_numeric=True, decode_tensors=False)
+        self.assertEqual(parsed_4k.n_tokens, 4004)
+        self.assertEqual(len(parsed_4k.layers), 10)
+
+        with tempfile.TemporaryDirectory() as td:
+            p4k = Path(td) / "gemma4_31b_4004.mkkv"
+            p4k.write_bytes(g4_4k_blob)
+            loaded_4k = load_mongrelkv_page(p4k, decode_tensors=False)
+            self.assertEqual(loaded_4k.page.n_tokens, 4004)
+
+            # Reproduce the old 256 MiB cap explicitly and verify helpful error hint.
+            with self.assertRaises(MongrelKVValidationError) as ctx_old:
+                load_mongrelkv_page(
+                    p4k, decode_tensors=False, max_decoded_bytes=256 * 1024 * 1024
+                )
+            msg_old = str(ctx_old.exception)
+            self.assertIn("328007680", msg_old)
+            self.assertIn("MONGRELKV_MAX_DECODED_BYTES", msg_old)
+            self.assertIn("max_decoded_bytes=", msg_old)
+
+            # Verify env var override also enforces bounds on load_mongrelkv_page.
+            with patch.dict(
+                os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(256 * 1024 * 1024)}
+            ):
+                with self.assertRaises(MongrelKVValidationError) as ctx_env_dec:
+                    load_mongrelkv_page(p4k, decode_tensors=False)
+                self.assertIn("MONGRELKV_MAX_DECODED_BYTES", str(ctx_env_dec.exception))
+                # Explicit kwarg takes precedence over env var.
+                loaded_override = load_mongrelkv_page(
+                    p4k, decode_tensors=False, max_decoded_bytes=expected_4k_fp32
+                )
+                self.assertEqual(loaded_override.page.n_tokens, 4004)
+
+            # Verify blob byte cap via kwarg and env var across load/resolve/cache.
+            with self.assertRaises(MongrelKVValidationError) as ctx_blob:
+                load_mongrelkv_page(
+                    p4k, decode_tensors=False, max_blob_bytes=len(g4_4k_blob) - 1
+                )
+            self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_blob.exception))
+            self.assertIn("max_blob_bytes=", str(ctx_blob.exception))
+
+            with self.assertRaises(MongrelKVValidationError) as ctx_res:
+                resolve_mongrelkv_page_path(
+                    "gemma4_31b_4004.mkkv",
+                    td,
+                    max_blob_bytes=len(g4_4k_blob) - 1,
+                )
+            self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_res.exception))
+
+            with patch.dict(
+                os.environ, {"MONGRELKV_MAX_BLOB_BYTES": str(len(g4_4k_blob) - 1)}
+            ):
+                with self.assertRaises(MongrelKVValidationError):
+                    resolve_mongrelkv_page_path("gemma4_31b_4004.mkkv", td)
+                with self.assertRaises(MongrelKVValidationError):
+                    load_mongrelkv_page(p4k, decode_tensors=False)
+                # Explicit kwarg overrides stricter env var.
+                self.assertEqual(
+                    resolve_mongrelkv_page_path(
+                        "gemma4_31b_4004.mkkv", td, max_blob_bytes=len(g4_4k_blob)
+                    ),
+                    p4k.resolve(),
+                )
+
+            # Verify MongrelKVPageCache enforces stricter caps even on cached hits.
+            pc = MongrelKVPageCache()
+            summary, _, _ = pc.load_verified_summary(
+                "gemma4_31b_4004.mkkv", allowed_dir=td, tenant_id="t1"
+            )
+            self.assertEqual(summary.page_metadata.n_tokens, 4004)
+            with self.assertRaises(MongrelKVValidationError) as ctx_cache_dec:
+                pc.load_verified_summary(
+                    "gemma4_31b_4004.mkkv",
+                    allowed_dir=td,
+                    tenant_id="t1",
+                    max_decoded_bytes=256 * 1024 * 1024,
+                )
+            self.assertIn("MONGRELKV_MAX_DECODED_BYTES", str(ctx_cache_dec.exception))
+            with self.assertRaises(MongrelKVValidationError) as ctx_cache_blob:
+                pc.load_verified_summary(
+                    "gemma4_31b_4004.mkkv",
+                    allowed_dir=td,
+                    tenant_id="t1",
+                    max_blob_bytes=len(g4_4k_blob) - 1,
+                )
+            self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_cache_blob.exception))
+
+        # 2. Small real encoded page tests encode_mkkv_v1/v2 & parse_mkkv bounds.
+        rng = np.random.default_rng(17)
+        small_kv = {
+            0: (
+                rng.standard_normal((8, 2, 32)).astype(np.float32) * 0.2,
+                rng.standard_normal((8, 2, 32)).astype(np.float32) * 0.2,
+            )
+        }
+        small_v1 = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.INT8_G32,
+            n_tokens=8,
+            layers_kv=small_kv,
+            n_kv_heads=2,
+        )
+        small_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=8,
+            layers_kv=small_kv,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        with self.assertRaises(MongrelKVValidationError) as ctx_ev1:
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.INT8_G32,
+                n_tokens=8,
+                layers_kv=small_kv,
+                n_kv_heads=2,
+                max_blob_bytes=len(small_v1) - 1,
+            )
+        self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_ev1.exception))
+        with self.assertRaises(MongrelKVValidationError) as ctx_ev2:
+            encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=8,
+                layers_kv=small_kv,
+                layer_quants={0: KvQuantKind.INT8_G32},
+                n_kv_heads=2,
+                max_blob_bytes=len(small_v2) - 1,
+            )
+        self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_ev2.exception))
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(small_v2, max_blob_bytes=len(small_v2) - 1)
+        # Decoded FP32 size of small_v2 is 8 * 2 * 32 * 2 * 4 = 4096 bytes.
+        self.assertEqual(parse_mkkv(small_v2, max_decoded_bytes=4096).n_tokens, 8)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(small_v2, max_decoded_bytes=4095)
+
+        # 3. Fail-closed validation of malformed/non-positive env vars and kwargs.
+        bad_env_vals = [
+            "",
+            "   ",
+            "0",
+            "-1",
+            "+1024",
+            " 1024 ",
+            "100MB",
+            "1.5",
+            "0x1000",
+            "abc",
+            str((1 << 40) + 1),
+        ]
+        for bad in bad_env_vals:
+            with patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": bad}):
+                with self.assertRaises(MongrelKVValidationError):
+                    resolve_max_blob_bytes()
+            with patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": bad}):
+                with self.assertRaises(MongrelKVValidationError):
+                    resolve_max_decoded_bytes()
+
+        with patch.dict(
+            os.environ,
+            {
+                "MONGRELKV_MAX_BLOB_BYTES": "1048576",
+                "MLX_MONGRELKV_MAX_BLOB_BYTES": "2097152",
+            },
+        ):
+            with self.assertRaises(MongrelKVValidationError):
+                resolve_max_blob_bytes()
+
+        for bad_kw in (0, -1, True, False, "1024", 1.5, (1 << 40) + 1):
+            with self.assertRaises(MongrelKVValidationError):
+                resolve_max_blob_bytes(bad_kw)  # type: ignore[arg-type]
+            with self.assertRaises(MongrelKVValidationError):
+                resolve_max_decoded_bytes(bad_kw)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
