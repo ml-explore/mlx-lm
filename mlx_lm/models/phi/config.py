@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 from mlx_lm.models.base import BaseModelArgs
 
@@ -22,6 +23,7 @@ class ModelArgs(BaseModelArgs):
     intermediate_size: int = 10240
     layer_norm_eps: float = 1e-5
     rope_theta: float = 10000.0
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
 
     def __post_init__(self):
         if self.num_key_value_heads is None:

@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.stablelm.config import ModelArgs
 
 __all__ = [
@@ -66,10 +67,12 @@ class Attention(nn.Module):
             self.num_heads * self.head_dim, self.hidden_size, bias=False
         )
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             int(self.partial_rotary_factor * self.head_dim),
-            traditional=False,
-            base=self.rope_theta,
+            self.rope_theta,
+            False,
+            config.rope_scaling,
+            config.max_position_embeddings,
         )
 
         self.qk_layernorm = config.qk_layernorm

@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.attention import scaled_dot_product_attention
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.phi.config import ModelArgs
 
 __all__ = [
@@ -46,10 +47,12 @@ class PhiAttention(nn.Module):
             self.num_heads * self.head_dim, self.hidden_size, bias=True
         )
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             int(self.partial_rotary_factor * self.head_dim),
-            traditional=False,
-            base=self.rope_theta,
+            self.rope_theta,
+            False,
+            config.rope_scaling,
+            config.max_position_embeddings,
         )
 
     def __call__(self, x, mask=None, cache=None):

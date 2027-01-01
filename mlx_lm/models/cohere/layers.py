@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.cohere.config import ModelArgs
 
 __all__ = [
@@ -54,7 +55,13 @@ class Attention(nn.Module):
                 self.n_kv_heads, head_dim, eps=args.layer_norm_eps
             )
 
-        self.rope = nn.RoPE(head_dim, traditional=True, base=args.rope_theta)
+        self.rope = initialize_rope(
+            head_dim,
+            args.rope_theta,
+            True,
+            args.rope_scaling,
+            args.max_position_embeddings,
+        )
 
     def __call__(
         self,

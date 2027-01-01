@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.mixtral.config import ModelArgs
 
 __all__ = [
@@ -40,10 +41,12 @@ class MixtralAttention(nn.Module):
             self.num_heads * self.head_dim, self.hidden_size, bias=False
         )
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             self.head_dim,
-            traditional=args.rope_traditional,
-            base=args.rope_theta,
+            args.rope_theta,
+            args.rope_traditional,
+            args.rope_scaling,
+            args.max_position_embeddings,
         )
 
     def __call__(
