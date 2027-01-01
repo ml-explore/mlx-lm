@@ -4404,6 +4404,51 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
         self.assertIsNone(c1.values)
         self.assertEqual(c1.offset, 0)
 
+    def test_hydrated_cache_2gib_default_and_lru_stats(self):
+        from mlx_lm.models.mongrelkv import (
+            DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+            DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+            MAX_DECODED_BYTES,
+            MAX_HYBRID_PAGE_BYTES,
+            MAX_MONGREL_KV_BLOB_BYTES,
+            MongrelKVPageCache,
+            _BoundedLruCache,
+        )
+
+        two_gib = 2 * 1024 * 1024 * 1024
+        self.assertEqual(DEFAULT_HYDRATED_CACHE_MAX_BYTES, two_gib)
+        self.assertEqual(DEFAULT_HYDRATED_CACHE_MAX_ENTRIES, 16)
+        self.assertEqual(MAX_MONGREL_KV_BLOB_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(MAX_DECODED_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(MAX_HYBRID_PAGE_BYTES, 256 * 1024 * 1024)
+
+        pc = MongrelKVPageCache()
+        self.assertEqual(pc.hydrated_cache.max_bytes, two_gib)
+        self.assertEqual(pc.hydrated_cache.max_entries, 16)
+        all_stats = pc.get_cache_stats()
+        self.assertEqual(all_stats["hydrated_cache"]["max_bytes"], two_gib)
+        self.assertEqual(all_stats["hydrated_cache"]["max_entries"], 16)
+
+        cache = _BoundedLruCache(max_entries=2, max_bytes=100)
+        self.assertIsNone(cache.get("a"))
+        self.assertTrue(cache.put("a", "va", 60))
+        self.assertEqual(cache.get("a"), "va")
+        self.assertTrue(cache.put("b", "vb", 60))
+        self.assertIsNone(cache.get("a"))
+        self.assertEqual(cache.get("b"), "vb")
+        self.assertEqual(
+            cache.stats(),
+            {
+                "entries": 1,
+                "resident_bytes": 60,
+                "max_entries": 2,
+                "max_bytes": 100,
+                "hits": 2,
+                "misses": 2,
+                "evictions": 1,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

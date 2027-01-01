@@ -44,7 +44,7 @@ DEFAULT_DIGEST_CACHE_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES = 256
 DEFAULT_IMMUTABLE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_HYDRATED_CACHE_MAX_ENTRIES = 16
-DEFAULT_HYDRATED_CACHE_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_HYDRATED_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 __all__ = [
     "BASE_FINGERPRINT_FILENAME",
@@ -6427,6 +6427,9 @@ class _BoundedLruCache:
         self._lock = threading.RLock()
         self._entries: "OrderedDict[Any, Tuple[Any, int]]" = OrderedDict()
         self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
 
     @property
     def total_bytes(self) -> int:
@@ -6441,6 +6444,33 @@ class _BoundedLruCache:
     def max_entries(self) -> int:
         return self._max_entries
 
+    @property
+    def hits(self) -> int:
+        with self._lock:
+            return self._hits
+
+    @property
+    def misses(self) -> int:
+        with self._lock:
+            return self._misses
+
+    @property
+    def evictions(self) -> int:
+        with self._lock:
+            return self._evictions
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "resident_bytes": self._total_bytes,
+                "max_entries": self._max_entries,
+                "max_bytes": self._max_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+            }
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
@@ -6449,7 +6479,9 @@ class _BoundedLruCache:
         with self._lock:
             item = self._entries.get(key)
             if item is None:
+                self._misses += 1
                 return None
+            self._hits += 1
             self._entries.move_to_end(key)
             return item[0]
 
@@ -6471,6 +6503,7 @@ class _BoundedLruCache:
             ):
                 _, (_, old_sz) = self._entries.popitem(last=False)
                 self._total_bytes -= old_sz
+                self._evictions += 1
             self._entries[key] = (value, size)
             self._total_bytes += size
             return True
@@ -6659,6 +6692,14 @@ class MongrelKVPageCache:
         self.digest_cache.clear()
         self.invalidate_immutable_page_cache()
         self.invalidate_hydrated_cache()
+
+    def get_cache_stats(self) -> Dict[str, Dict[str, int]]:
+        """Return bounded LRU hit/miss/eviction/byte telemetry for all caches."""
+        return {
+            "digest_cache": self.digest_cache.stats(),
+            "immutable_path_cache": self.immutable_path_cache.stats(),
+            "hydrated_cache": self.hydrated_cache.stats(),
+        }
 
     @staticmethod
     def _read_page_bundle(

@@ -2765,7 +2765,7 @@ def setup_arg_parser():
         "--mongrel-kv-hydrated-cache-bytes",
         type=int,
         default=DEFAULT_HYDRATED_CACHE_MAX_BYTES,
-        help="Max bytes for the tenant-isolated hydrated MLX page cache (default: 256 MiB).",
+        help="Max bytes for the tenant-isolated hydrated MLX page cache (default: 2 GiB).",
     )
     parser.add_argument(
         "--mongrel-kv-hydrated-cache-entries",
