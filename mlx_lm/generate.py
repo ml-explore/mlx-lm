@@ -37,6 +37,14 @@ from .models.cache import (
     make_prompt_cache,
     trim_prompt_cache,
 )
+from .models.mongrelkv import (
+    enforce_mongrel_kv_thinking_disabled,
+    load_hmac_key_file,
+    load_mongrelkv_page,
+    prepare_and_hydrate_prompt_cache,
+    verify_effective_system_prompt,
+    verify_local_model_base_fingerprint,
+)
 from .processors import load_processor
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
@@ -200,6 +208,36 @@ def setup_arg_parser():
         type=str,
         default=None,
         help="A file containing saved KV caches to avoid recomputing them",
+    )
+    parser.add_argument(
+        "--mongrel-kv-page",
+        type=str,
+        default=None,
+        help="Optional Mindfall MongrelKV (.mkkv/.mhsp/.chsp) binary page to hydrate into the cache.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-pos-offset",
+        type=int,
+        default=0,
+        help="Non-negative RoPE position offset for sparse .mkkv injection (default: 0).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-system-prompt-sha256",
+        type=str,
+        default=None,
+        help="Expected system_prompt_sha256 hex digest for --mongrel-kv-page (fail closed).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-base-fingerprint",
+        type=str,
+        default=None,
+        help="Expected base/model fingerprint hex digest for --mongrel-kv-page (fail closed).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        type=str,
+        default=None,
+        help="Optional path to a regular file holding the HMAC-SHA256 key for sidecar manifests.",
     )
     parser.add_argument(
         "--quantize-activations",
@@ -2113,6 +2151,47 @@ def main():
 
     # Load the prompt cache and metadata if a cache file is provided
     using_cache = args.prompt_cache_file is not None
+    using_mongrel_kv = args.mongrel_kv_page is not None
+    if using_cache and using_mongrel_kv:
+        raise ValueError(
+            "Cannot specify both --prompt-cache-file and --mongrel-kv-page."
+        )
+    if using_mongrel_kv and args.draft_model is not None:
+        raise ValueError("Cannot specify both --draft-model and --mongrel-kv-page.")
+    if not using_mongrel_kv and (
+        args.mongrel_kv_pos_offset != 0
+        or args.mongrel_kv_system_prompt_sha256 is not None
+        or args.mongrel_kv_base_fingerprint is not None
+    ):
+        raise ValueError(
+            "--mongrel-kv-pos-offset, --mongrel-kv-system-prompt-sha256, and "
+            "--mongrel-kv-base-fingerprint require --mongrel-kv-page."
+        )
+    loaded_mongrel_kv = None
+    if using_mongrel_kv:
+        if args.mongrel_kv_pos_offset < 0:
+            raise ValueError("--mongrel-kv-pos-offset must be >= 0.")
+        hmac_key = (
+            load_hmac_key_file(args.mongrel_kv_hmac_key_file)
+            if args.mongrel_kv_hmac_key_file
+            else None
+        )
+        loaded_mongrel_kv = load_mongrelkv_page(
+            args.mongrel_kv_page,
+            expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
+            expected_base_fingerprint=args.mongrel_kv_base_fingerprint,
+            hmac_key=hmac_key,
+        )
+        verify_effective_system_prompt(
+            loaded_mongrel_kv,
+            args.system_prompt,
+            expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
+        )
+        verify_local_model_base_fingerprint(
+            loaded_mongrel_kv,
+            args.model,
+            expected_base_fingerprint=args.mongrel_kv_base_fingerprint,
+        )
     if using_cache:
         prompt_cache, metadata = load_prompt_cache(
             args.prompt_cache_file,
@@ -2160,6 +2239,10 @@ def main():
     template_kwargs = {}
     if args.chat_template_config is not None:
         template_kwargs = json.loads(args.chat_template_config)
+    if using_mongrel_kv:
+        template_kwargs = enforce_mongrel_kv_thinking_disabled(
+            chat_template_kwargs=template_kwargs
+        )
 
     prompt = args.prompt.replace("\\n", "\n").replace("\\t", "\t")
     prompt = sys.stdin.read() if prompt == "-" else prompt
@@ -2229,6 +2312,17 @@ def main():
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
     )
+    if using_mongrel_kv:
+        prompt_cache, prompt, _ = prepare_and_hydrate_prompt_cache(
+            model,
+            prompt,
+            loaded_mongrel_kv,
+            pos_offset=args.mongrel_kv_pos_offset,
+            max_kv_size=args.max_kv_size,
+            input_embeddings=input_embeddings,
+            prefill_step_size=args.prefill_step_size,
+        )
+
     response = generate(
         model,
         tokenizer,
@@ -2238,7 +2332,7 @@ def main():
         sampler=sampler,
         max_kv_size=args.max_kv_size,
         prefill_step_size=args.prefill_step_size,
-        prompt_cache=prompt_cache if using_cache else None,
+        prompt_cache=prompt_cache if (using_cache or using_mongrel_kv) else None,
         kv_bits=args.kv_bits,
         kv_group_size=args.kv_group_size,
         quantized_kv_start=args.quantized_kv_start,
