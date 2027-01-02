@@ -35,6 +35,12 @@ To generate text with an LLM use:
 mlx_lm.generate --prompt "How tall is Mt Everest?"
 ```
 
+When the model's `generation_config.json` sets `do_sample` to `true`,
+`mlx_lm.generate` uses the model's temperature (1.0 if omitted), top-p,
+top-k and min-p. Otherwise it defaults to greedy decoding. Use `--temp`,
+`--top-p`, `--top-k` or `--min-p` to override individual settings.
+For greedy decoding with any model, use `--temp 0`.
+
 To chat with an LLM use:
 
 ```bash

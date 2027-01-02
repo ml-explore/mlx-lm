@@ -331,21 +331,50 @@ def _encode_tagged_floats(obj: Any) -> Any:
     return obj
 
 
+def _read_generation_config(path: Path) -> dict:
+    config = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(config, dict):
+        raise ValueError("The file is not a JSON object.")
+    return config
+
+
+def load_sampling_config(path: Path) -> dict[str, Any]:
+    """The sampling values of generation_config.json, if the file samples."""
+    config = _read_generation_config(path)
+    do_sample = config.get("do_sample")
+    if do_sample is None or do_sample is False:
+        return {}
+    if do_sample is not True:
+        raise ValueError("do_sample must be a boolean")
+
+    temperature = config.get("temperature")
+    values = {
+        # Sampling without a temperature uses 1.0.
+        "temperature": 1.0 if temperature is None else temperature,
+        "top_p": config.get("top_p"),
+        "top_k": config.get("top_k"),
+        "min_p": config.get("min_p"),
+        "repetition_penalty": config.get("repetition_penalty"),
+    }
+    # Some configs turn top-k off with -1; here that is 0.
+    if values["top_k"] == -1:
+        values["top_k"] = 0
+    return {k: v for k, v in values.items() if v is not None}
+
+
 def load_config(model_path: Path) -> dict:
     with open(model_path / "config.json", "r") as f:
         config = _decode_tagged_floats(json.load(f))
 
-    generation_config_file = model_path / "generation_config.json"
-    if generation_config_file.exists():
+    try:
+        generation_config = _read_generation_config(
+            model_path / "generation_config.json"
+        )
+    except ValueError:
         generation_config = {}
-        try:
-            with open(generation_config_file, "r") as f:
-                generation_config = json.load(f)
-        except json.JSONDecodeError:
-            pass
 
-        if eos_token_id := generation_config.get("eos_token_id", False):
-            config["eos_token_id"] = eos_token_id
+    if eos_token_id := generation_config.get("eos_token_id"):
+        config["eos_token_id"] = eos_token_id
 
     return config
 

@@ -5,6 +5,8 @@ import contextlib
 import copy
 import functools
 import json
+import logging
+import math
 import sys
 import time
 from collections import deque
@@ -41,8 +43,10 @@ from .processors import load_processor
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
+    _download,
     does_model_support_input_embeddings,
     load,
+    load_sampling_config,
     maybe_set_recommended_wired_limit,
 )
 
@@ -125,17 +129,11 @@ def setup_arg_parser():
         help="Maximum number of tokens to generate",
     )
     parser.add_argument(
-        "--temp", type=float, default=DEFAULT_TEMP, help="Sampling temperature"
+        "--temp", type=float, help="Sampling temperature (0 for greedy decoding)"
     )
-    parser.add_argument(
-        "--top-p", type=float, default=DEFAULT_TOP_P, help="Sampling top-p"
-    )
-    parser.add_argument(
-        "--min-p", type=float, default=DEFAULT_MIN_P, help="Sampling min-p"
-    )
-    parser.add_argument(
-        "--top-k", type=int, default=DEFAULT_TOP_K, help="Sampling top-k"
-    )
+    parser.add_argument("--top-p", type=float, help="Sampling top-p")
+    parser.add_argument("--min-p", type=float, help="Sampling min-p")
+    parser.add_argument("--top-k", type=int, help="Sampling top-k")
     parser.add_argument(
         "--xtc-probability",
         type=float,
@@ -2104,6 +2102,57 @@ def batch_generate(
     return BatchResponse(texts, stats, caches, token_ids, logprobs)
 
 
+def _make_cli_sampler(args, model_path, **kwargs):
+    """Use explicit flags, then model sampling settings, then CLI defaults."""
+    defaults = dict(
+        temp=DEFAULT_TEMP, top_p=DEFAULT_TOP_P, top_k=DEFAULT_TOP_K, min_p=DEFAULT_MIN_P
+    )
+    flags = {k: v for k in defaults if (v := getattr(args, k)) is not None}
+    path = model_path / "generation_config.json"
+    try:
+        config = load_sampling_config(path)
+        if "temperature" in config:
+            config["temp"] = config["temperature"]
+        values = {k: config[k] for k in defaults if k in config and k not in flags}
+        for key, value in values.items():
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{key} must be a finite number")
+            if value < 0:
+                raise ValueError(f"{key} must be non-negative")
+            if key == "top_p" and not 0 < value <= 1:
+                raise ValueError(f"Invalid top_p: {value}")
+            if key == "min_p" and value > 1:
+                raise ValueError(f"Invalid {key}: {value}")
+            if key == "top_k" and not isinstance(value, int):
+                raise ValueError("top_k must be an integer")
+            if key != "top_k":
+                values[key] = float(value)
+    except (ValueError, OverflowError) as e:
+        logging.warning("Ignoring sampling values from %s: %s", path, e)
+        values = {}
+
+    defaults.update(flags)
+    if not (top_k := values.get("top_k")):
+        return make_sampler(**(defaults | values), **kwargs)
+
+    # The draft and target can have different output vocabularies even when
+    # they share a tokenizer. Check the scores each model actually produces.
+    @functools.cache
+    def sampler_for(vocab_size):
+        if top_k >= vocab_size:
+            logging.warning(
+                "Ignoring sampling values from %s: top_k (%d) must be less than "
+                "the output vocabulary size (%d)",
+                path,
+                top_k,
+                vocab_size,
+            )
+            return make_sampler(**defaults, **kwargs)
+        return make_sampler(**(defaults | values), **kwargs)
+
+    return lambda logprobs: sampler_for(logprobs.shape[-1])(logprobs)
+
+
 def main():
     parser = setup_arg_parser()
     args = parser.parse_args()
@@ -2145,9 +2194,10 @@ def main():
                 "is an error."
             )
     model_path = model_path or DEFAULT_MODEL
+    local_path = _download(model_path)
 
     model, tokenizer, config = load(
-        model_path,
+        str(local_path),
         adapter_path=args.adapter_path,
         tokenizer_config=tokenizer_config,
         model_config={"quantize_activations": args.quantize_activations},
@@ -2219,12 +2269,10 @@ def main():
             raise ValueError("Draft model tokenizer does not match model tokenizer.")
     else:
         draft_model = None
-    sampler = make_sampler(
-        args.temp,
-        args.top_p,
-        args.min_p,
-        args.min_tokens_to_keep,
-        top_k=args.top_k,
+    sampler = _make_cli_sampler(
+        args,
+        local_path,
+        min_tokens_to_keep=args.min_tokens_to_keep,
         xtc_probability=args.xtc_probability,
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),

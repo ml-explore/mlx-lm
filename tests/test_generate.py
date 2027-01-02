@@ -1,9 +1,13 @@
 # Copyright © 2024 Apple Inc.
 
 import concurrent.futures
+import json
 import random
+import tempfile
 import unittest
+from pathlib import Path
 from typing import List
+from unittest import mock
 
 import mlx.core as mx
 
@@ -14,12 +18,13 @@ from mlx_lm.generate import (
     batch_generate,
     generate,
     generate_step,
+    main,
     speculative_generate_step,
     stream_generate,
 )
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
-from mlx_lm.utils import load
+from mlx_lm.utils import load, load_config
 
 
 class TestGenerate(unittest.TestCase):
@@ -1085,6 +1090,109 @@ class TestGenerate(unittest.TestCase):
             stats.wall_time,
             places=6,
         )
+
+
+class TestGenerateCLI(unittest.TestCase):
+    def setUp(self):
+        self.model_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.model_dir / "config.json").write_text('{"vocab_size": 100}')
+        self.config = self.model_dir / "generation_config.json"
+
+    def _sampler(self, *flags):
+        tokenizer = mock.Mock(has_chat_template=False, eos_token_ids={2})
+        tokenizer.encode.return_value = [1]
+        loaded = (None, tokenizer, load_config(self.model_dir))
+        argv = ["mlx_lm.generate", "--model", str(self.model_dir), *flags]
+        with (
+            mock.patch("sys.argv", argv),
+            mock.patch("mlx_lm.generate.load", return_value=loaded),
+            mock.patch("mlx_lm.generate.generate") as generate,
+        ):
+            main()
+        return generate.call_args.kwargs["sampler"]
+
+    def _sampler_params(self, *flags, vocab_size=100):
+        with mock.patch("mlx_lm.generate.make_sampler", wraps=make_sampler) as sampler:
+            sample = self._sampler(*flags)
+            mx.eval(sample(mx.zeros((1, vocab_size))))
+        params = sampler.call_args.kwargs
+        return tuple(params[key] for key in ("temp", "top_p", "top_k", "min_p"))
+
+    def test_greedy_defaults(self):
+        greedy = (0.0, 1.0, 0, 0.0)
+        self.assertEqual(self._sampler_params(), greedy)
+        for config in [{"temperature": 0.8}, {"do_sample": False, "top_k": 50}]:
+            self.config.write_text(json.dumps(config))
+            self.assertEqual(self._sampler_params(), greedy)
+
+    def test_sampling_defaults_and_overrides(self):
+        config = dict(do_sample=True, temperature=0.8, top_p=0.95, top_k=50, min_p=0.1)
+        self.config.write_text(json.dumps(config))
+        self.assertEqual(self._sampler_params(), (0.8, 0.95, 50, 0.1))
+        self.assertEqual(self._sampler_params("--temp", "0"), (0.0, 0.95, 50, 0.1))
+        self.assertEqual(
+            self._sampler_params("--top-p", "0.7", "--top-k", "0", "--min-p", "0"),
+            (0.8, 0.7, 0, 0.0),
+        )
+
+    def test_sampling_without_temperature(self):
+        for config in [{}, {"temperature": None, "top_k": -1, "min_p": None}]:
+            self.config.write_text(json.dumps({"do_sample": True, **config}))
+            self.assertEqual(self._sampler_params(), (1.0, 1.0, 0, 0.0))
+
+    def test_integer_temperature(self):
+        # MLX cannot pass integers outside the signed 64-bit range to the sampler.
+        temperature = 2**63
+        self.config.write_text(
+            json.dumps(dict(do_sample=True, temperature=temperature))
+        )
+        temp, *_ = self._sampler_params()
+        self.assertIsInstance(temp, float)
+        self.assertEqual(temp, float(temperature))
+
+    def test_top_k_without_vocab_size_in_config(self):
+        (self.model_dir / "config.json").write_text("{}")
+        self.config.write_text(json.dumps(dict(do_sample=True, top_k=100)))
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self._sampler_params(), (0.0, 1.0, 0, 0.0))
+        self.assertEqual(self._sampler_params("--top-k", "0"), (1.0, 1.0, 0, 0.0))
+
+    def test_top_k_uses_output_vocab_size(self):
+        self.config.write_text(json.dumps(dict(do_sample=True, top_k=59)))
+        self.assertEqual(self._sampler_params(vocab_size=60), (1.0, 1.0, 59, 0.0))
+        self.config.write_text(json.dumps(dict(do_sample=True, top_k=60)))
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self._sampler_params(vocab_size=60), (0.0, 1.0, 0, 0.0))
+
+    def test_top_k_with_different_draft_and_target_vocabularies(self):
+        # Speculative decoding passes both models' scores to the same sampler.
+        self.config.write_text(json.dumps(dict(do_sample=True, top_k=60)))
+        with (
+            mock.patch("mlx_lm.generate.make_sampler", wraps=make_sampler) as sampler,
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            sample = self._sampler()
+            for size in (60, 100, 60, 100):
+                mx.eval(sample(mx.zeros((1, size))))
+        self.assertEqual([c.kwargs["top_k"] for c in sampler.call_args_list], [0, 60])
+        self.assertEqual(len(logs.output), 1)
+
+    def test_bad_generation_config_keeps_flags(self):
+        for text in [
+            '{"do_sample": "false", "top_k": 20}',
+            '{"do_sample": true, "top_p": 0.0, "top_k": 20}',
+            '{"do_sample": true, "top_k": 100}',
+            '{"do_sample": true, "top_k": "20"}',
+            '{"do_sample": true, "min_p": false}',
+            "{",
+            "[1]",
+            "null",
+        ]:
+            with self.subTest(text=text), self.assertLogs(level="WARNING"):
+                self.config.write_text(text)
+                self.assertEqual(
+                    self._sampler_params("--temp", "0.2"), (0.2, 1.0, 0, 0.0)
+                )
 
 
 if __name__ == "__main__":

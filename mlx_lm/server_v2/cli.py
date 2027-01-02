@@ -236,36 +236,13 @@ def _default_params(
     flags = _sampling_flags(args)
     path = model_path / "generation_config.json"
     try:
-        values = _file_params(path)
+        values = utils.load_sampling_config(path)
         values.update(flags)
         return settings.GenerationParams(**values)
     except ValueError as e:
         # A bad file does not stop the server; main() checked the flags.
         _logger.warning("The server ignores the sampling values of %s: %s", path, e)
         return settings.GenerationParams(**flags)
-
-
-def _file_params(path: pathlib.Path) -> dict[str, Any]:
-    """The sampling values of generation_config.json, if the file samples."""
-    config = json.loads(path.read_text()) if path.exists() else {}
-    if not isinstance(config, dict):
-        raise ValueError("The file is not a JSON object.")
-    if not config.get("do_sample"):
-        return {}
-
-    temperature = config.get("temperature")
-    values = {
-        # Sampling without a temperature uses 1.0.
-        "temperature": 1.0 if temperature is None else temperature,
-        "top_p": config.get("top_p"),
-        "top_k": config.get("top_k"),
-        "min_p": config.get("min_p"),
-        "repetition_penalty": config.get("repetition_penalty"),
-    }
-    # Some configs turn top-k off with -1; here that is 0.
-    if values["top_k"] == -1:
-        values["top_k"] = 0
-    return {k: v for k, v in values.items() if v is not None}
 
 
 def _sampling_flags(args: argparse.Namespace) -> dict[str, float | int]:
