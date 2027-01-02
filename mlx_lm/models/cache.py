@@ -119,7 +119,24 @@ def can_trim_prompt_cache(cache: List[Any]) -> bool:
     return all(c.is_trimmable() for c in cache)
 
 
-def trim_prompt_cache(cache: List[Any], num_tokens: int) -> List[Any]:
+def _trimmable_tokens(cache: Any) -> Optional[int]:
+    if isinstance(cache, ChunkedKVCache):
+        return cache.offset - cache.start_position
+    if isinstance(cache, (BatchKVCache, BatchRotatingKVCache)):
+        return cache._idx
+    if isinstance(cache, CacheList):
+        if not cache.caches:
+            return 0
+        limits = [
+            limit for c in cache.caches if (limit := _trimmable_tokens(c)) is not None
+        ]
+        return min(limits) if limits else None
+    if isinstance(getattr(cache, "offset", None), int):
+        return cache.offset
+    return None
+
+
+def trim_prompt_cache(cache: List[Any], num_tokens: int) -> int:
     """
     Trim the model's cache by the given number of tokens.
 
@@ -135,7 +152,10 @@ def trim_prompt_cache(cache: List[Any], num_tokens: int) -> List[Any]:
     """
     if not can_trim_prompt_cache(cache) or len(cache) == 0:
         return 0
-    return [c.trim(num_tokens) for c in cache][0]
+    limits = [limit for c in cache if (limit := _trimmable_tokens(c)) is not None]
+    if limits:
+        num_tokens = min(num_tokens, min(limits))
+    return min(c.trim(num_tokens) for c in cache)
 
 
 def create_attention_mask(
@@ -811,9 +831,14 @@ class CacheList(_BaseCache):
         return all(c.is_trimmable() for c in self.caches)
 
     def trim(self, n):
-        for c in self.caches:
-            m = c.trim(n)
-        return m
+        if not self.caches:
+            return 0
+        limits = [
+            limit for c in self.caches if (limit := _trimmable_tokens(c)) is not None
+        ]
+        if limits:
+            n = min(n, min(limits))
+        return min(c.trim(n) for c in self.caches)
 
     @property
     def state(self):
@@ -1668,8 +1693,8 @@ class LRUPromptCache:
                 cache = copy.deepcopy(cache_entry.prompt_cache)
                 prefix = min(len(tokens) - 1, result.common_prefix)
                 num_to_trim = len(result.longer) - prefix
-                trim_prompt_cache(cache, num_to_trim)
-                return cache, tokens[prefix:]
+                if trim_prompt_cache(cache, num_to_trim) == num_to_trim:
+                    return cache, tokens[prefix:]
 
         if short_length > 0:
             cache_entry = self._trie.get(result.model, result.shorter)
