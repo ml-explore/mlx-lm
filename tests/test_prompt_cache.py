@@ -17,6 +17,7 @@ from mlx_lm.models.cache import (
     CacheList,
     ChunkedKVCache,
     KVCache,
+    LRUPromptCache,
     QuantizedKVCache,
     RotatingKVCache,
     load_prompt_cache,
@@ -834,6 +835,98 @@ class TestPromptCache(unittest.TestCase):
         mask = create_attention_mask(h, c, window_size=4)
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
+
+
+class TestPromptCachePartialTrim(unittest.TestCase):
+    @staticmethod
+    def _make_slid_chunked_cache(chunk_size: int = 4, num_tokens: int = 8):
+        cache = ChunkedKVCache(chunk_size)
+        x = mx.zeros((1, 2, num_tokens, 4))
+        cache.update_and_fetch(x, x)
+        cache.maybe_trim_front()
+        return cache
+
+    @staticmethod
+    def _make_kv_cache(num_tokens: int = 8):
+        cache = KVCache()
+        x = mx.zeros((1, 2, num_tokens, 4))
+        cache.update_and_fetch(x, x)
+        return cache
+
+    def test_trim_prompt_cache_aligns_mixed_layers(self):
+        cache = [self._make_kv_cache(8), self._make_slid_chunked_cache(4, 8)]
+        self.assertEqual(trim_prompt_cache(cache, 6), 4)
+        self.assertEqual(cache[0].offset, 4)
+        self.assertEqual(cache[1].offset, 4)
+
+    def test_cache_list_trim_aligns_subcaches(self):
+        cache_list = CacheList(
+            self._make_slid_chunked_cache(4, 8),
+            self._make_kv_cache(8),
+        )
+        self.assertEqual(cache_list.trim(6), 4)
+        self.assertEqual(cache_list[0].offset, 4)
+        self.assertEqual(cache_list[1].offset, 4)
+        self.assertEqual(CacheList().trim(3), 0)
+
+    def test_lru_prompt_cache_rejects_partial_trim_mixed_layers(self):
+        model = ("test", None, None)
+        long_tokens = list(range(1, 9))
+
+        for layers in (
+            [self._make_kv_cache(8), self._make_slid_chunked_cache(4, 8)],
+            [self._make_slid_chunked_cache(4, 8), self._make_kv_cache(8)],
+            [
+                self._make_kv_cache(8),
+                CacheList(self._make_slid_chunked_cache(4, 8), self._make_kv_cache(8)),
+            ],
+        ):
+            lru = LRUPromptCache(max_size=4)
+            lru.insert_cache(model, long_tokens, layers)
+
+            # Prefix of length 2 requires trimming 6 tokens, but ChunkedKVCache
+            # with start_position=4 can only trim 4 tokens.
+            cached, rest = lru.fetch_nearest_cache(model, [1, 2, 99])
+            self.assertIsNone(cached)
+            self.assertEqual(rest, [1, 2, 99])
+
+            # Stored entry remains untouched.
+            exact, exact_rest = lru.fetch_nearest_cache(model, long_tokens)
+            self.assertIsNotNone(exact)
+            self.assertEqual(exact_rest, [])
+            self.assertEqual(exact[0].offset, 8)
+
+            # Prefix of length 6 requires trimming 2 tokens, within capacity.
+            cached, rest = lru.fetch_nearest_cache(model, [1, 2, 3, 4, 5, 6, 99])
+            self.assertIsNotNone(cached)
+            self.assertEqual(rest, [99])
+            self.assertEqual(cached[0].offset, 6)
+            if isinstance(cached[1], CacheList):
+                self.assertEqual(cached[1][0].offset, 6)
+                self.assertEqual(cached[1][1].offset, 6)
+            else:
+                self.assertEqual(cached[1].offset, 6)
+
+    def test_lru_prompt_cache_falls_back_to_shorter_entry_on_partial_trim(self):
+        model = ("test", None, None)
+        lru = LRUPromptCache(max_size=4)
+
+        long_layers = [self._make_kv_cache(8), self._make_slid_chunked_cache(4, 8)]
+        short_layers = [self._make_kv_cache(2), ChunkedKVCache(4)]
+        x = mx.zeros((1, 2, 2, 4))
+        short_layers[1].update_and_fetch(x, x)
+
+        lru.insert_cache(model, list(range(1, 9)), long_layers)
+        lru.insert_cache(model, [1, 2], short_layers)
+
+        # Shares 3 tokens with the longer entry (> short_length 2), so the
+        # longer branch runs first, fails full trim (5 > 4), and must fall back
+        # to the shorter entry of length 2.
+        cached, rest = lru.fetch_nearest_cache(model, [1, 2, 3, 99])
+        self.assertIsNotNone(cached)
+        self.assertEqual(rest, [3, 99])
+        self.assertEqual(cached[0].offset, 2)
+        self.assertEqual(cached[1].offset, 2)
 
 
 if __name__ == "__main__":
