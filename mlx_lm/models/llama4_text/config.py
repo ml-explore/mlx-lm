@@ -1,6 +1,7 @@
 # Copyright © 2025 Apple Inc.
 
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 from mlx_lm.models.base import BaseModelArgs
 
@@ -25,3 +26,6 @@ class ModelArgs(BaseModelArgs):
     tie_word_embeddings: bool
     no_rope_layers: list
     use_qk_norm: bool
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
+    # Same default as Llama4TextConfig in Transformers.
+    max_position_embeddings: int = 131072

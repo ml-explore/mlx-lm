@@ -1499,6 +1499,19 @@ class TestModels(unittest.TestCase):
             "starcoder2": ({}, 16, False),
             "gemma": ({"head_dim": 16, "rms_norm_eps": 1e-5}, 16, False),
             "cohere": ({}, 16, True),
+            "llama4_text": (
+                {
+                    "intermediate_size_mlp": 128,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "head_dim": 16,
+                    "tie_word_embeddings": False,
+                    "no_rope_layers": [1],
+                    "use_qk_norm": True,
+                },
+                16,
+                True,
+            ),
         }
 
         def rope_of(module, config):

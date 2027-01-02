@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.common import swiglu
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.llama4_text.config import ModelArgs
 
 __all__ = [
@@ -39,7 +40,13 @@ class Attention(nn.Module):
         )
         self.use_rope = use_rope
         if use_rope:
-            self.rope = nn.RoPE(self.head_dim, traditional=True, base=args.rope_theta)
+            self.rope = initialize_rope(
+                self.head_dim,
+                args.rope_theta,
+                traditional=True,
+                scaling_config=args.rope_scaling,
+                max_position_embeddings=args.max_position_embeddings,
+            )
         self.use_qk_norm = args.use_qk_norm
         self.rms_norm_eps = args.rms_norm_eps
 
