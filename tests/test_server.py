@@ -1110,5 +1110,66 @@ class TestGenerationThreadDeath(unittest.TestCase):
             rg._await_response(Queue())
 
 
+class TestChatTemplateKwargsValidation(unittest.TestCase):
+    def _make_handler(self, chat_template_kwargs):
+        handler = APIHandler.__new__(APIHandler)
+        handler.stream = False
+        handler.max_tokens = 16
+        handler.temperature = 0.0
+        handler.top_p = 1.0
+        handler.top_k = 0
+        handler.min_p = 0.0
+        handler.num_draft_tokens = 0
+        handler.repetition_penalty = 0.0
+        handler.repetition_context_size = 20
+        handler.presence_penalty = 0.0
+        handler.presence_context_size = 20
+        handler.frequency_penalty = 0.0
+        handler.frequency_context_size = 20
+        handler.logprobs = False
+        handler.top_logprobs = -1
+        handler.xtc_probability = 0.0
+        handler.xtc_threshold = 0.1
+        handler.requested_model = "default_model"
+        handler.adapter = None
+        handler.seed = None
+        handler.logit_bias = None
+        handler.stop = None
+        handler.chat_template_kwargs = chat_template_kwargs
+        return handler
+
+    def test_allows_none_and_non_reserved_dict(self):
+        self._make_handler(None).validate_model_parameters()
+        self._make_handler({"enable_thinking": False}).validate_model_parameters()
+
+    def test_rejects_non_dict_chat_template_kwargs(self):
+        for bad in ("invalid", ["enable_thinking"], 123, True):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                    ValueError, "chat_template_kwargs must be of type dict"
+                ):
+                    self._make_handler(bad).validate_model_parameters()
+
+    def test_rejects_reserved_chat_template_kwargs(self):
+        for key in (
+            "add_generation_prompt",
+            "chat_template",
+            "conversation",
+            "max_length",
+            "messages",
+            "padding",
+            "return_tensors",
+            "tokenize",
+            "tokenizer_kwargs",
+            "tools",
+            "truncation",
+        ):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    ValueError, rf"chat_template_kwargs cannot set \['{key}'\]\."
+                ):
+                    self._make_handler({key: True}).validate_model_parameters()
+
+
 if __name__ == "__main__":
     unittest.main()

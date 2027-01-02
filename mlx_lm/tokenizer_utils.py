@@ -9,12 +9,33 @@ import json
 import warnings
 from functools import partial
 from json import JSONDecodeError
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from mlx_lm.plugins.discovery import TOOL_PARSERS, UnknownNameError
+
+RESERVED_CHAT_TEMPLATE_KWARGS = frozenset(
+    {
+        "add_generation_prompt",
+        "chat_template",
+        "conversation",
+        "max_length",
+        "messages",
+        "padding",
+        "return_tensors",
+        "tokenize",
+        "tokenizer_kwargs",
+        "tools",
+        "truncation",
+    }
+)
+
+
+def reserved_chat_template_kwargs(kwargs: Mapping[str, Any]) -> list[str]:
+    """Return sorted client-supplied chat template keys reserved by the server."""
+    return sorted(RESERVED_CHAT_TEMPLATE_KWARGS & kwargs.keys())
 
 
 class StreamingDetokenizer(abc.ABC):

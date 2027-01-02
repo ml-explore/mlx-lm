@@ -25,20 +25,7 @@ _SYSTEM_MARKERS = ("mlx-lm first system marker", "mlx-lm later system marker")
 def reserved_kwargs(kwargs: Mapping[str, Any]) -> list[str]:
     """The names in ``kwargs`` that a client may not set, sorted."""
     # They replace the template or change the tokens.
-    reserved = {
-        "add_generation_prompt",
-        "chat_template",
-        "conversation",
-        "max_length",
-        "messages",
-        "padding",
-        "return_tensors",
-        "tokenize",
-        "tokenizer_kwargs",
-        "tools",
-        "truncation",
-    }
-    return sorted(reserved & kwargs.keys())
+    return tokenizer_utils.reserved_chat_template_kwargs(kwargs)
 
 
 # Clients choose the effort, so the cache has a limit.
