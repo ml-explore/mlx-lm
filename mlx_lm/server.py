@@ -48,6 +48,7 @@ from .generate import (
 from .models.cache import LRUPromptCache, make_prompt_cache
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
+from .tokenizer_utils import reserved_chat_template_kwargs
 from .utils import (
     _parse_size,
     load,
@@ -1419,6 +1420,7 @@ class APIHandler(BaseHTTPRequestHandler):
         self._validate("seed", int, optional=True)
         self._validate("logit_bias", dict, optional=True)
         self._validate("stop", (str, list), optional=True)
+        self._validate("chat_template_kwargs", dict, optional=True)
 
         if self.logit_bias is not None:
             try:
@@ -1430,6 +1432,10 @@ class APIHandler(BaseHTTPRequestHandler):
             isinstance(w, str) for w in self.stop
         ):
             raise ValueError("stop must be a list of strings")
+
+        if self.chat_template_kwargs is not None:
+            if reserved := reserved_chat_template_kwargs(self.chat_template_kwargs):
+                raise ValueError(f"chat_template_kwargs cannot set {reserved}.")
 
     def generate_response(
         self,
